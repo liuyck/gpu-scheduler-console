@@ -125,7 +125,20 @@ curl -s localhost:8080/api/jobs | grep -o '"name":"[^"]*"\|"reasonCode":"[^"]*"'
 | `train-multimodal` | 配额不足 | dept-a `allocated` 8 = `capability` 8 |
 | `ocr-batch-01` | gang 无法满足 | `minMember` 4 > 集群空闲 2 |
 | `affinity-miss` | 亲和性不满足 | `nodeSelector: topology.zone=az3`，无候选节点 |
-| `eval-suite` | 队列冻结 | `Queue.spec.state = Closed` |
+| `eval-suite` | 队列冻结 | 队列 `status.state = Closed` |
+
+**真集群上有一处行为差异（v1.12 实测，必须知道）**：Volcano 1.12 把队列状态校验从 Pod 创建提前到了
+PodGroup 创建（准入），所以「冻结」后**新建作业会被 webhook 直接拒绝**：
+
+```
+admission webhook "validatejob.volcano.sh" denied the request:
+can only submit job to queue with state `Open`, queue `dept-d` status is `Closed`
+```
+
+也就是说在这个版本上，冻结的真正语义是「新任务根本进不来」，`eval-suite` 连对象都不会存在；
+控制台的 `frozen` 分类覆盖的是「关闭之前已经存在、还没入队」的残留对象。
+另外 `Queue.spec.state` 在 1.12 已经不存在（CRD 里删掉了），要 patch 的是 `status` 子资源
+`{"status":{"state":"Closed"}}`，写 `spec.state` 会被静默丢弃——详见 `docs/06`。
 
 **边界**：分类器只输出**一个**结论，顺序是 已调度 → 冻结 → 亲和性 → gang → 配额（代码里最先命中的一条直接返回）。
 也就是说四类原因同时成立时，你只会看到"冻结"，不会再看到"配额不足"。这是刻意的取舍：一个作业给出四种解释
@@ -146,7 +159,7 @@ curl -s localhost:8080/api/jobs | grep -o '"name":"[^"]*"\|"reasonCode":"[^"]*"'
 curl -X POST localhost:8080/api/jobs/gpu-pool/g-low-2/priority -d '{"priorityClass":"gpu-urgent"}'
 # ② 驱逐：删该作业的 Pod，由 controller 重建后重新排队
 curl -X POST localhost:8080/api/jobs/gpu-pool/d-c-borrow/evict
-# ③ 冻结：patch Queue.spec.state
+# ③ 冻结：patch Queue 的 status 子资源（v1.12 起 spec.state 已移除）
 curl -X POST localhost:8080/api/queues/dept-c/state -d '{"state":"Closed"}'
 ```
 

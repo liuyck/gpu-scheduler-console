@@ -92,21 +92,27 @@ Scheduler/                  原始作业包（index.html + README.md），只读
 
 ## 5. 环境与限制（如实说明）
 
-- 这套东西的**集群行为**（kind + Volcano + Kueue）是在 Linux 上跑的，交付前本机（Windows，无 Docker、
-  未启用虚拟化）无法起 kind，因此集群侧的实测需要在 Linux 机器上执行 `make up`；本文档中标注
-  「预期输出」的地方即为需要在现场核对的部分。
-- 已经在本机验证过的部分：后端与 device plugin 的 `GOOS=linux` 编译、`zoneaware` 插件在 volcano
-  v1.12.0 源码树内的编译（含完整 `volcano-scheduler` 二进制产出）、以及 Volcano 1.12 源码里
-  `factory.go` / `framework` / TDM 参数与注解的真实语义（按源码核对，不凭记忆）。
+- **已经在真集群上实机验证过**：用一台真实的 k3s 三节点集群（3 × 2C/8G，原生 0 张卡）装了 Volcano
+  1.12.0、投送 24 张假 `nvidia.com/gpu`，把 A/B/C/D/E/F/G/J 逐段跑通，并抓到 4 个只在真 apiserver 面前
+  才会暴露的 bug（label 中文取值、`spec.guarantee` 嵌套结构、`deserved` 在 `spec` 且叶子队列不回写、
+  队列关闭从 `spec.state` 搬到 `status.state`）。完整记录见 **`docs/06-live-cluster-verification.md`**。
+- **两个模块只在设计层面成立、没有实机证据**：H（`zoneaware` 需要自建 scheduler 镜像，验证环境没有
+  Docker/镜像仓库）和 I（TDM，启用时的时间窗会与演示时刻冲突，会把 az1 两台直接关掉）。
+  这两块有代码、有构建脚本、有本地逻辑自测，但汇报时不应说成"已验证"。
+- 本机（Windows，无 Docker、未启用虚拟化）起不了 kind，因此**集群侧一键复现**仍需在 Linux 机器上
+  `make up`；真集群复现步骤见 `docs/06` 第 6 节（含 `tls-server-name` 绕过证书 SAN 不匹配的写法、
+  无 Docker 时用 ConfigMap 分片投送 device plugin 二进制的做法）。
 - **本机自测（不需要集群、不需要 Docker）**：`make check` 会跑 `backend/localtest_test.go`——用 client-go
   的 fake apiserver 把 `deploy/` 里的真实清单灌进去，再跑真实后端（真实 YAML 解析 → 真实快照聚合 →
   真实 HTTP 路由 → 真实原因分类器），断言「4 节点 / 24 卡 / 已用 22 卡 / 4 队列 capability 8·4·6·4 /
   四类排队原因各自命中 / 全部接口 200」，并把一份真实响应落到 `_build/local-test/overview.json`。
-  这条自测抓出过一个真 bug：Queue 的 `capability/allocated/deserved` 之前用 `unstructured.NestedInt64`
-  直读，而 apiserver 存的是 Quantity 字符串，真集群里会静默读成 0（已改为统一的 `nestedInt64`）。
-  它验证的是**控制台这一侧**的代码，不能替代集群侧 A~J 的实测。
-- 版本锁定：Volcano `v1.12.0`（源码 + 镜像 + chart 三者对齐），Kueue `v0.21.1`，K8s 由 kind 决定（1.31）。
-  插件与 scheduler 版本强耦合，升级要走 `VOLCANO_VERSION=x.y.z make plugin` 重新编译验证。
+  这条自测抓出过两个真 bug：Queue 的 `capability/allocated/deserved` 之前用 `unstructured.NestedInt64`
+  直读（apiserver 存的是 Quantity 字符串，真集群里静默读成 0）；`explain()` 把"冻结"判定放在"已调度"
+  之前，导致冻结队列里已运行的任务被标成"队列冻结"，与"冻结不影响已运行任务"自相矛盾。
+  它验证的是**控制台这一侧**的代码，不能替代集群侧实测。
+- 版本锁定：Volcano `v1.12.0`（源码 + 镜像 + chart 三者对齐），Kueue 清单按 **`v1beta2`** 写
+  （Kueue 0.10 之后只 served 该版本；老集群若只有 `v1beta1` 需回改，字段结构一致），
+  K8s 由 kind 决定（1.31）。插件与 scheduler 版本强耦合，升级要走 `VOLCANO_VERSION=x.y.z make plugin` 重新编译验证。
 
 ---
 

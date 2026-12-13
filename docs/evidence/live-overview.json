@@ -1,0 +1,233 @@
+{
+  "events": [
+    {
+      "id": "k8s-8e131057-df19-4aba-be3d-f4308fd50e04",
+      "time": "2026-12-13T16:15:30+08:00",
+      "level": "info",
+      "kind": "job",
+      "subject": "volcano-admission-init",
+      "message": "<b>volcano-admission-init</b> Job completed",
+      "meta": "Job/volcano-admission-init · reason=Completed · source=job-controller",
+      "source": "k8s-event"
+    },
+    {
+      "id": "k8s-31f4c6f9-8fda-46f5-ad40-34c73c7f18cf",
+      "time": "2026-12-13T16:12:36+08:00",
+      "level": "info",
+      "kind": "job",
+      "subject": "volcano-admission-init",
+      "message": "<b>volcano-admission-init</b> Created pod: volcano-admission-init-mjwpt",
+      "meta": "Job/volcano-admission-init · reason=SuccessfulCreate · source=job-controller",
+      "source": "k8s-event"
+    },
+    {
+      "id": "k8s-124e9845-a4c3-4cd0-b327-cc449dac9919",
+      "time": "2026-12-13T17:01:10+08:00",
+      "level": "ok",
+      "kind": "podgroup",
+      "subject": "podgroup-a12d1146-e4af-404f-9629-0e236a18a01c",
+      "message": "<b>podgroup-a12d1146-e4af-404f-9629-0e236a18a01c</b> pod group is ready",
+      "meta": "PodGroup/podgroup-a12d1146-e4af-404f-9629-0e236a18a01c · reason=Scheduled · source=volcano",
+      "source": "k8s-event"
+    },
+    {
+      "id": "k8s-23f951c4-c8b6-4228-84cc-7bf158ebce91",
+      "time": "0001-01-01T00:00:00Z",
+      "level": "ok",
+      "kind": "job",
+      "subject": "kueue-overquota",
+      "message": "<b>kueue-overquota</b> Created Workload: gpu-pool/job-kueue-overquota-998d6",
+      "meta": "Job/kueue-overquota · reason=CreatedWorkload · source=",
+      "source": "k8s-event"
+    },
+    {
+      "id": "k8s-ba18cb67-4754-476d-bcab-e7d126e5ee48",
+      "time": "2026-12-13T17:01:35+08:00",
+      "level": "info",
+      "kind": "job",
+      "subject": "kueue-overquota",
+      "message": "<b>kueue-overquota</b> Job suspended",
+      "meta": "Job/kueue-overquota · reason=Suspended · source=job-controller",
+      "source": "k8s-event"
+    },
+    {
+      "id": "k8s-5a9edc56-b3fc-43cb-947d-53740b1fa133",
+      "time": "2026-12-13T17:01:09+08:00",
+      "level": "info",
+      "kind": "job",
+      "subject": "kueue-infer-4p",
+      "message": "<b>kueue-infer-4p</b> Job resumed",
+      "meta": "Job/kueue-infer-4p · reason=Resumed · source=job-controller",
+      "source": "k8s-event"
+    },
+    {
+      "id": "k8s-4a227955-11b3-48b7-9c7b-a4584e417cdf",
+      "time": "2026-12-13T17:01:09+08:00",
+      "level": "info",
+      "kind": "job",
+      "subject": "kueue-infer-4p",
+      "message": "<b>kueue-infer-4p</b> Created pod: kueue-infer-4p-zgmnb",
+      "meta": "Job/kueue-infer-4p · reason=SuccessfulCreate · source=job-controller",
+      "source": "k8s-event"
+    },
+    {
+      "id": "k8s-d50d785a-fadd-402b-b1be-ed24aa5a5968",
+      "time": "2026-12-13T17:01:09+08:00",
+      "level": "info",
+      "kind": "job",
+      "subject": "kueue-infer-4p",
+      "message": "<b>kueue-infer-4p</b> Created pod: kueue-infer-4p-886ln",
+      "meta": "Job/kueue-infer-4p · reason=SuccessfulCreate · source=job-controller",
+      "source": "k8s-event"
+    }
+  ],
+  "jobs": [
+    {
+      "name": "podgroup-a12d1146-e4af-404f-9629-0e236a18a01c",
+      "namespace": "gpu-pool",
+      "queue": "default",
+      "kind": "PodGroup",
+      "gpuPerPod": 1,
+      "replicas": 0,
+      "minMember": 1,
+      "gpuRequired": 1,
+      "priority": 0,
+      "priorityClass": "",
+      "state": "Running",
+      "nodes": null,
+      "pods": null,
+      "running": 4,
+      "pending": -3,
+      "createdAt": "12-13 17:01",
+      "ageSeconds": 418,
+      "reason": "gang 已满足，Pod 已绑定到节点",
+      "reasonCode": "running"
+    }
+  ],
+  "queues": [
+    {
+      "name": "default",
+      "dept": "",
+      "capability": 0,
+      "guarantee": 0,
+      "used": 8,
+      "deserved": 0,
+      "borrowed": 8,
+      "lendable": 0,
+      "pending": 0,
+      "running": 0,
+      "inqueue": 0,
+      "state": "Open",
+      "reclaimable": true,
+      "weight": 1,
+      "queued": 0
+    },
+    {
+      "name": "dept-a",
+      "dept": "大模型应用部",
+      "capability": 8,
+      "guarantee": 4,
+      "used": 0,
+      "deserved": 4,
+      "borrowed": 0,
+      "lendable": 4,
+      "pending": 0,
+      "running": 0,
+      "inqueue": 0,
+      "state": "Open",
+      "reclaimable": true,
+      "weight": 1,
+      "queued": 0
+    },
+    {
+      "name": "dept-b",
+      "dept": "智能计算平台部",
+      "capability": 4,
+      "guarantee": 2,
+      "used": 0,
+      "deserved": 2,
+      "borrowed": 0,
+      "lendable": 2,
+      "pending": 0,
+      "running": 0,
+      "inqueue": 0,
+      "state": "Open",
+      "reclaimable": true,
+      "weight": 1,
+      "queued": 0
+    },
+    {
+      "name": "dept-c",
+      "dept": "视觉检索部",
+      "capability": 6,
+      "guarantee": 3,
+      "used": 0,
+      "deserved": 3,
+      "borrowed": 0,
+      "lendable": 3,
+      "pending": 0,
+      "running": 0,
+      "inqueue": 0,
+      "state": "Open",
+      "reclaimable": true,
+      "weight": 1,
+      "queued": 0
+    },
+    {
+      "name": "dept-d",
+      "dept": "数据平台部",
+      "capability": 4,
+      "guarantee": 2,
+      "used": 0,
+      "deserved": 2,
+      "borrowed": 0,
+      "lendable": 2,
+      "pending": 0,
+      "running": 0,
+      "inqueue": 0,
+      "state": "Open",
+      "reclaimable": true,
+      "weight": 1,
+      "queued": 0
+    },
+    {
+      "name": "root",
+      "dept": "",
+      "capability": 0,
+      "guarantee": 0,
+      "used": 8,
+      "deserved": 24,
+      "borrowed": 0,
+      "lendable": 0,
+      "pending": 0,
+      "running": 0,
+      "inqueue": 0,
+      "state": "Open",
+      "reclaimable": false,
+      "weight": 1,
+      "queued": 0
+    }
+  ],
+  "scheduler": {
+    "name": "volcano",
+    "version": "docker.io/volcanosh/vc-scheduler:v1.12.0",
+    "pods": [
+      "volcano-scheduler-78877db545-2mqcc(ready=true)"
+    ],
+    "healthy": true
+  },
+  "totals": {
+    "gpu": 24,
+    "used": 8,
+    "free": 16,
+    "nodes": 3,
+    "cardsPerNode": 8,
+    "utilization": 0.3333333333333333,
+    "queuedJobs": 0,
+    "queuedGpu": 0,
+    "borrowed": 8,
+    "lendable": 11
+  },
+  "updatedAt": "2026-12-13T17:08:07+08:00",
+  "warnings": null
+}

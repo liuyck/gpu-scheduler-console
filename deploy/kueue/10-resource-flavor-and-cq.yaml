@@ -8,7 +8,9 @@
 #   spec:
 #     nodeLabels:
 #       node.kubernetes.io/instance-type: gpu-node-8x
-apiVersion: kueue.x-k8s.io/v1beta1
+# 注意 API 版本：Kueue 0.10 之后只 served v1beta2（v1beta1 已被移除）。
+# 只 served v1beta1 的老集群要把下面两处 API 版本换回 v1beta1（字段结构一致）。
+apiVersion: kueue.x-k8s.io/v1beta2
 kind: ResourceFlavor
 metadata:
   name: gpu-flavor
@@ -18,7 +20,7 @@ spec: {}
 # 注意它和 Volcano Queue 的 capability 是两套账（模块 J 的重点）：
 #   - Kueue 只在准入时刻算账：把 Workload 的 requests 扣下来，不关心 Pod 最终落在哪台机器
 #   - Volcano 在放置时刻算账：PodGroup 的 gang 是否满足、节点是否有空闲卡
-apiVersion: kueue.x-k8s.io/v1beta1
+apiVersion: kueue.x-k8s.io/v1beta2
 kind: ClusterQueue
 metadata:
   name: cq-gpu-platform

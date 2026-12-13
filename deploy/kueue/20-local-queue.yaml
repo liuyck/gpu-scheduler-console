@@ -2,7 +2,7 @@
 #   labels: kueue.x-k8s.io/queue-name: lq-team-a
 # Kueue 就会接管这个作业：生成 Workload → 等 ClusterQueue 准入 → 准入通过才把
 # Job 从 suspend 状态放开，Pod 才会被创建。
-apiVersion: kueue.x-k8s.io/v1beta1
+apiVersion: kueue.x-k8s.io/v1beta2
 kind: LocalQueue
 metadata:
   name: lq-team-a

@@ -216,7 +216,7 @@ func (c *cluster) snapshot(ctx context.Context) (*snapshot, error) {
 			ni.Pods = append(ni.Pods, p.Namespace+"/"+p.Name)
 			ni.UsedGPU += podGPU(p)
 			s.Pods = append(s.Pods, podSnapshot{
-				Name: p.Name, Namespace: p.Namespace, Node: p.Name, GPU: podGPU(p),
+				Name: p.Name, Namespace: p.Namespace, Node: p.Spec.NodeName, GPU: podGPU(p),
 				Phase: string(p.Status.Phase), Job: p.Labels["volcano.sh/job-name"], CreatedAt: p.CreationTimestamp.Time,
 			})
 		}
@@ -251,7 +251,13 @@ func (c *cluster) loadQueues(ctx context.Context, s *snapshot) {
 	for _, item := range list.Items {
 		q := queueInfo{Name: item.GetName(), State: "Unknown", Weight: 1}
 		q.Capability = nestedInt64(item.Object, "spec", "capability", gpuResource)
-		q.Guarantee = nestedInt64(item.Object, "spec", "guarantee", gpuResource)
+		// Queue.spec.guarantee 在 v1.12 的 schema 里是 {resource: {<resource>: 数量}}，
+		// 直接写 guarantee: {nvidia.com/gpu: 4} 会被 apiserver 当 unknown field 丢掉，
+		// 所以这里先按新结构读，再退回平铺写法兼容老版本。
+		q.Guarantee = nestedInt64(item.Object, "spec", "guarantee", "resource", gpuResource)
+		if q.Guarantee == 0 {
+			q.Guarantee = nestedInt64(item.Object, "spec", "guarantee", gpuResource)
+		}
 		q.Weight = nestedInt64(item.Object, "spec", "weight")
 		if q.Weight == 0 {
 			q.Weight = 1
@@ -268,13 +274,19 @@ func (c *cluster) loadQueues(ctx context.Context, s *snapshot) {
 			q.State = v
 		}
 		q.Allocated = nestedInt64(item.Object, "status", "allocated", gpuResource)
-		q.Deserved = nestedInt64(item.Object, "status", "deserved", gpuResource)
+		// deserved 是 proportion 插件回写的「应得份额」，位置在 spec 而不是 status
+		// （v1.12 QueueStatus 只有 allocated/allocated 相关与 inqueue/pending/running）。
+		q.Deserved = nestedInt64(item.Object, "spec", "deserved", gpuResource)
+		if q.Deserved == 0 {
+			q.Deserved = nestedInt64(item.Object, "status", "deserved", gpuResource)
+		}
 		q.Pending = nestedInt64(item.Object, "status", "pending")
 		q.Running = nestedInt64(item.Object, "status", "running")
 		q.Inqueue = nestedInt64(item.Object, "status", "inqueue")
-		q.Dept = item.GetLabels()["console.department"]
+		// 部门名放 annotation（中文不能做 label 值），label 里的是 ASCII slug
+		q.Dept = item.GetAnnotations()["console.department"]
 		if q.Dept == "" {
-			q.Dept = item.GetAnnotations()["console.department"]
+			q.Dept = item.GetLabels()["console.department"]
 		}
 		s.Queues = append(s.Queues, q)
 	}
@@ -317,10 +329,24 @@ func (c *cluster) loadJobs(ctx context.Context, s *snapshot) {
 	if err == nil {
 		for _, item := range pgList.Items {
 			name := item.GetName()
-			// vcjob 的 PodGroup 与 Job 同名同 ns，直接复用 Job 记录
+			// 真实 Volcano 里 vcjob 的 PodGroup 名是 "<job>-<uid>"（不是同名），
+			// 归属关系写在 ownerReferences 上（kind=Job, name=<job>），
+			// 所以先按 owner 找宿主 Job，找不到再退回同名匹配。
+			owner := ""
+			for _, ref := range item.GetOwnerReferences() {
+				if ref.Kind == "Job" {
+					owner = ref.Name
+					break
+				}
+			}
+			if owner == "" {
+				owner = item.GetLabels()["volcano.sh/job-name"]
+			}
 			merged := false
 			for i := range s.Jobs {
-				if s.Jobs[i].Name == name && s.Jobs[i].Namespace == item.GetNamespace() {
+				same := s.Jobs[i].Namespace == item.GetNamespace() &&
+					(s.Jobs[i].Name == owner || (owner == "" && s.Jobs[i].Name == name))
+				if same {
 					merged = true
 					if s.Jobs[i].MinMember == 0 {
 						s.Jobs[i].MinMember = nestedInt64(item.Object, "spec", "minMember")

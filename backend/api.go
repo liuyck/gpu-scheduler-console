@@ -152,11 +152,20 @@ func (a *App) queueViews(s *snapshot) []apiQueue {
 		}
 		// borrowed/lendable 不是 Volcano 直接暴露的字段，这里用 deserved 做基准推导，
 		// 推导规则写在 docs/02-prototype-gaps.md，前端会标注为「推导值」。
-		if q.Allocated > q.Deserved && q.Deserved >= 0 {
-			v.Borrowed = q.Allocated - q.Deserved
+		//
+		// 真实集群上的坑（v1.12 实测）：proportion 只把 deserved 回写到 root 队列，
+		// 叶子队列的 spec/status.deserved 一直是空的。没有基准就把所有在跑的卡都算成
+		// 「借用」，语义是错的，所以这里用保底份额 guarantee 兜底。
+		deserved := q.Deserved
+		if deserved == 0 {
+			deserved = q.Guarantee
 		}
-		if q.Deserved > q.Allocated {
-			v.Lendable = q.Deserved - q.Allocated
+		v.Deserved = deserved
+		if q.Allocated > deserved {
+			v.Borrowed = q.Allocated - deserved
+		}
+		if q.Capability > deserved {
+			v.Lendable = q.Capability - deserved
 		}
 		for _, j := range s.Jobs {
 			if j.Queue == q.Name && j.Phase != "Completed" && j.Phase != "Failed" && j.Phase != "Aborted" {
@@ -406,11 +415,14 @@ func (a *App) handlePriority(w http.ResponseWriter, r *http.Request) {
 		metav1.PatchOptions{}); err == nil {
 		actions = append(actions, "vcjob.spec.priorityClassName="+body.PriorityClass)
 	}
-	if _, err := a.cluster.dyn.Resource(gvrPodGroup).Namespace(ns).Patch(ctx, name,
-		types.MergePatchType,
-		[]byte(fmt.Sprintf(`{"spec":{"priority":%d}}`, body.Priority)),
-		metav1.PatchOptions{}); err == nil {
-		actions = append(actions, fmt.Sprintf("podgroup.spec.priority=%d", body.Priority))
+	// PodGroup 名不是 job 名（真实集群里是 "<job>-<uid>"），所以按 ownerReferences 找宿主 PodGroup
+	if pgName, ok := a.podGroupOfJob(ctx, ns, name); ok {
+		if _, err := a.cluster.dyn.Resource(gvrPodGroup).Namespace(ns).Patch(ctx, pgName,
+			types.MergePatchType,
+			[]byte(fmt.Sprintf(`{"spec":{"priority":%d}}`, body.Priority)),
+			metav1.PatchOptions{}); err == nil {
+			actions = append(actions, fmt.Sprintf("podgroup.spec.priority=%d", body.Priority))
+		}
 	}
 	if len(actions) == 0 {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "patch failed"})
@@ -446,6 +458,27 @@ func (a *App) handleEvict(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "deleted": deleted})
 }
 
+// podGroupOfJob 找出某个 vcjob 对应的 PodGroup 名
+func (a *App) podGroupOfJob(ctx context.Context, ns, job string) (string, bool) {
+	list, err := a.cluster.dyn.Resource(gvrPodGroup).Namespace(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return "", false
+	}
+	for _, item := range list.Items {
+		for _, ref := range item.GetOwnerReferences() {
+			if ref.Kind == "Job" && ref.Name == job {
+				return item.GetName(), true
+			}
+		}
+	}
+	for _, item := range list.Items {
+		if item.GetName() == job {
+			return job, true
+		}
+	}
+	return "", false
+}
+
 // 冻结 / 解冻队列
 func (a *App) handleQueueState(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
@@ -458,8 +491,11 @@ func (a *App) handleQueueState(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+	// Volcano v1.12 把队列状态搬到了 status 子资源（spec.state 已从 CRD 里删掉，
+	// 直接 patch spec.state 会被 apiserver 当 unknown field 静默丢弃，看起来"操作成功但没生效"）。
+	// 所以这里走 status 子资源，并在关闭时给出真实反馈。
 	_, err := a.cluster.dyn.Resource(gvrQueue).Patch(ctx, name, types.MergePatchType,
-		[]byte(fmt.Sprintf(`{"spec":{"state":%q}}`, body.State)), metav1.PatchOptions{})
+		[]byte(fmt.Sprintf(`{"status":{"state":%q}}`, body.State)), metav1.PatchOptions{}, "status")
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return

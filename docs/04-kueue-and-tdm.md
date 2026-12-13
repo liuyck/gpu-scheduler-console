@@ -1,5 +1,10 @@
 # 04 · TDM 潮汐调度 与 Kueue × Volcano 分工
 
+> **Kueue API 版本**：本仓库清单按 `kueue.x-k8s.io/v1beta2` 写（Kueue 0.10 之后只 served 这个版本）。
+> 真集群实测如果发现 CRD 只 served `v1beta1`（老版本），把 `deploy/kueue/*.yaml` 里三处 apiVersion
+> 换回 `v1beta1` 即可，字段结构一致。查现场版本：
+> `kubectl get crd workloads.kueue.x-k8s.io -o jsonpath='{.spec.versions[*].name}'`。
+
 ## 1. TDM 的真实语义（先纠正两个常见误解）
 
 读 `volcano/pkg/scheduler/plugins/tdm/tdm.go`（v1.12.0）可以确认三件事：

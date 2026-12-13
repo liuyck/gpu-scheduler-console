@@ -82,10 +82,15 @@ func stringifyQuantity(obj map[string]interface{}) {
 		}
 	}
 	if spec, ok := obj["spec"].(map[string]interface{}); ok {
-		for _, f := range []string{"capability", "guarantee"} {
-			if rl, ok := spec[f].(map[string]interface{}); ok {
+		if rl, ok := spec["capability"].(map[string]interface{}); ok {
+			conv(rl)
+		}
+		// v1.12 的 Queue.spec.guarantee 是 {resource: {...}}
+		if g, ok := spec["guarantee"].(map[string]interface{}); ok {
+			if rl, ok := g["resource"].(map[string]interface{}); ok {
 				conv(rl)
 			}
+			conv(g)
 		}
 		tasks, _ := spec["tasks"].([]interface{})
 		for _, tk := range tasks {
@@ -327,8 +332,11 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 	for _, q := range w.queues {
 		name := q.GetName()
 		_ = unstructured.SetNestedField(q.Object, alloc[name], "status", "allocated", gpuResource)
-		deserved := nestedInt64(q.Object, "spec", "guarantee", gpuResource)
-		_ = unstructured.SetNestedField(q.Object, deserved, "status", "deserved", gpuResource)
+		deserved := nestedInt64(q.Object, "spec", "guarantee", "resource", gpuResource)
+		if deserved == 0 {
+			deserved = nestedInt64(q.Object, "spec", "guarantee", gpuResource)
+		}
+		_ = unstructured.SetNestedField(q.Object, deserved, "spec", "deserved", gpuResource)
 		state := "Open"
 		if frozen[name] {
 			state = "Closed"

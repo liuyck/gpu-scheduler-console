@@ -47,9 +47,9 @@
 |---|---|---|
 | `JOBS[].gpu` | 语义混用：`train-llm-01 gpu:8 pods:1` 是"每 Pod 8 卡"，`ft-0918 gpu:4 pods:4` 是"总 4 卡" | 拆成 `gpuPerPod` + `gpuRequired (= minMember × gpuPerPod)`，界面同时展示 |
 | `JOBS[].min` | 只有数字，没有对应实体 | 映射到 `PodGroup.spec.minMember`（真实对象），详情页可直接 `kubectl get podgroup` 核对 |
-| `QUEUES[].state` | 只有"正常" | 映射到 `Queue.spec.state ∈ {Open, Closed}`，冻结时前端整条变灰并标注"冻结中" |
+| `QUEUES[].state` | 只有"正常" | 映射到队列 `status.state ∈ {Open, Closed}`（v1.12 起 `spec.state` 已从 CRD 移除），冻结时前端整条变灰并标注"冻结中" |
 | `QUEUES[].queued` | 手填数字 | 由快照统计：该队列下 `Running < minMember` 的作业数 |
-| `QUEUES[].borrow/lend` | 假设存在该字段 | 按 `allocated vs deserved` 推导，标「推导」 |
+| `QUEUES[].borrow/lend` | 假设存在该字段 | 按 `allocated vs deserved` 推导，标「推导」；**v1.12 的 proportion 只回写 `root` 的 `spec.deserved`，叶子队列为空，此时用 `guarantee` 兜底**（真集群实测，见 `docs/06`） |
 | `EVENTS[].t` | 固定字符串时间 | 真实时间戳（快照 diff / 原生 Event / console-action 三源合并） |
 | `NODES[].model` | "Ascend 910B 64G" 写在数据里 | 从节点 label `node.kubernetes.io/instance-type` 取，取不到就显示 `-`（假卡环境里我们打了 `gpu-node-8x`） |
 
