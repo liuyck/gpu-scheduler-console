@@ -17,6 +17,8 @@ const (
 	ReasonFrozen   = "frozen"
 	ReasonWaiting  = "waiting"
 	ReasonRunning  = "running"
+	ReasonSuspend  = "suspend" // Kueue 侧未准入 / 作业 suspend，Pod 还没被创建
+	ReasonOrphan   = "orphan"  // 只有 PodGroup，找不到宿主 Job，字段无法反算
 )
 
 type reasonResult struct {
@@ -33,15 +35,55 @@ var reasonLabels = map[string]string{
 	ReasonFrozen:   "队列冻结",
 	ReasonWaiting:  "资源等待",
 	ReasonRunning:  "已调度",
+	ReasonSuspend:  "Kueue 准入等待",
+	ReasonOrphan:   "无宿主 PodGroup",
 }
 
 // explain 对单个任务给出排队/调度原因。
+//
+// 外面这层只做一件事：把 Label 与最终的 Code 对齐。
+// 早期版本在函数开头就把 Label 初始化成「资源等待」，之后只改 Code 不改 Label，
+// 于是每一个结论（包括「已调度」）在弹窗里都显示成「资源等待（running）」——
+// 报告里 P1-1 抓到的正是这个问题。
 func explain(job jobInfo, s *snapshot) reasonResult {
+	res := explainInner(job, s)
+	if lb, ok := reasonLabels[res.Code]; ok {
+		res.Label = lb
+	}
+	return res
+}
+
+func explainInner(job jobInfo, s *snapshot) reasonResult {
 	res := reasonResult{Code: ReasonWaiting, Label: reasonLabels[ReasonWaiting]}
 
 	q, ok := findQueue(s, job.Queue)
 
-	// 0. 已经在跑的任务不参与排队归因。
+	// 0. 没有宿主 Job 的 PodGroup：它本身不是「一个任务」，字段也无法从 Pod 反算，
+	// 与其给一个看着像正常任务的结论，不如直接说明它的处境（这是报告的 P0-1 里最误导人的一种）。
+	if job.Orphan {
+		res.Code = ReasonOrphan
+		res.Detail = "这个 PodGroup 没有宿主 Job（ownerReferences 里找不到 kind=Job），通常是控制器临时组件或已被删除的作业残留"
+		res.Evidence = append(res.Evidence,
+			fmt.Sprintf("PodGroup %s/%s：phase=%s running=%d minMember=%d", job.Namespace, job.Name, job.Phase, job.Running, job.MinMember),
+			"副本数 / 单 Pod 卡数 / 绑定节点只能从 Pod 反算，没有宿主 Job 就没有可归属的 Pod",
+		)
+		return res
+	}
+
+	// 0.1 Kueue 管控的 batch Job 处于 suspend：Pod 根本还没被创建，
+	// 这时去归因到 gang / 配额都是在解释一个不存在的调度过程。
+	if job.Kind == "Job" && job.Phase == "Pending" && len(job.Pods) == 0 {
+		res.Code = ReasonSuspend
+		res.Detail = fmt.Sprintf("作业 %s 处于 suspend，Pod 尚未创建：等 Kueue 把 Workload 准入（QuotaReserved）后才会放开", job.Name)
+		res.Evidence = append(res.Evidence,
+			fmt.Sprintf("batch Job %s/%s：phase=%s，已有 Pod 0 个", job.Namespace, job.Name, job.Phase),
+			"Kueue 的准入单位是 Workload，不是 Volcano 的 PodGroup；准入前 Volcano 侧没有可调度的 Pod",
+			"若一直不放开，先看 ClusterQueue 的配额与 LocalQueue 的映射（/api/workloads 可见 admitted / quotaReserved）",
+		)
+		return res
+	}
+
+	// 1. 已经在跑的任务不参与排队归因。
 	// 这一条必须在「队列冻结」之前：冻结只拦新任务入队，如果放后面，
 	// dept-d 一冻结，正在跑的 feature-store 也会被标成「队列冻结」，
 	// 恰好把 I/G 段要演示的「已运行任务不受影响」讲反了。
@@ -56,7 +98,7 @@ func explain(job jobInfo, s *snapshot) reasonResult {
 	}
 
 	// 1. 队列冻结优先级最高：只要队列不 Open，新任务什么都不用谈
-	if ok && q.State != "" && q.State != "Open" {
+	if ok && queueFrozen(q.State) {
 		res.Code = ReasonFrozen
 		res.Detail = fmt.Sprintf("队列 %s 处于 %s 状态，enqueue 直接跳过该队列的所有 PodGroup", q.Name, q.State)
 		res.Evidence = append(res.Evidence,
@@ -107,13 +149,16 @@ func explain(job jobInfo, s *snapshot) reasonResult {
 		return res
 	}
 
-	// 4. 队列配额（capability 硬上限）
+	// 4. 队列配额（capability 硬上限）。
+	// 注意按「整组需求」比，不是按单 Pod：一个 6 Pod × 1 卡的作业塞进 capability=4 的队列，
+	// 第一个 Pod 放得进去，整组永远放不进去 —— 这正是配额不足的典型形态。
 	if ok && q.Capability > 0 {
-		nextAlloc := q.Allocated + gpuPerPod
+		need := minMember * gpuPerPod
+		nextAlloc := q.Allocated + need
 		if q.Allocated >= q.Capability || nextAlloc > q.Capability {
 			res.Code = ReasonQuota
-			res.Detail = fmt.Sprintf("队列 %s 的 capability=%d 张，已分配 %d 张，再放入一个 %d 卡 Pod 会超过硬上限",
-				q.Name, q.Capability, q.Allocated, gpuPerPod)
+			res.Detail = fmt.Sprintf("队列 %s 的 capability=%d 张，已分配 %d 张，这个作业整组需要 %d 张（%d Pod × %d 卡），放不下",
+				q.Name, q.Capability, q.Allocated, need, minMember, gpuPerPod)
 			res.Evidence = append(res.Evidence,
 				fmt.Sprintf("Queue/%s capability=%d allocated=%d deserved=%d", q.Name, q.Capability, q.Allocated, q.Deserved),
 				fmt.Sprintf("借用判定：allocated(%d) %s deserved(%d)，deserved 之内的部分才是本队列的保底份额", q.Allocated, cmp(q.Allocated, q.Deserved), q.Deserved),
@@ -121,7 +166,7 @@ func explain(job jobInfo, s *snapshot) reasonResult {
 			)
 			return res
 		}
-		res.Detail = fmt.Sprintf("队列剩余额度 %d 张，仍可继续分配；当前等待属于正常调度周期", q.Capability-q.Allocated)
+		res.Detail = fmt.Sprintf("队列剩余额度 %d 张，作业需要 %d 张；当前等待属于正常调度周期", q.Capability-q.Allocated, need)
 		res.Evidence = append(res.Evidence,
 			fmt.Sprintf("Queue/%s capability=%d allocated=%d", q.Name, q.Capability, q.Allocated))
 		return res

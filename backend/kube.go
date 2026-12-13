@@ -6,6 +6,7 @@ import (
 	"sort"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -25,8 +26,16 @@ var (
 	gvrVcJob    = schema.GroupVersionResource{Group: "batch.volcano.sh", Version: "v1alpha1", Resource: "jobs"}
 	gvrPodGroup = schema.GroupVersionResource{Group: "scheduling.volcano.sh", Version: "v1beta1", Resource: "podgroups"}
 	gvrQueue    = schema.GroupVersionResource{Group: "scheduling.volcano.sh", Version: "v1beta1", Resource: "queues"}
-	gvrWorkload = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "workloads"}
 )
+
+// Kueue 的 Workload 在 v0.6+/v0.9+ 只 served v1beta2（v1beta1 已从 CRD 里删掉）。
+// 早期版本把版本号写死成 v1beta1，结果在真实集群上 List 直接报错被静默吞掉，
+// /api/meta 的 workloads 恒为 0 —— 表现为「Kueue 明明在管事，控制台什么都没看见」。
+// 现在按顺序探测，哪个版本被 served 就用哪个。
+var gvrWorkloadCandidates = []schema.GroupVersionResource{
+	{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "workloads"},
+	{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "workloads"},
+}
 
 type cluster struct {
 	cs  kubernetes.Interface
@@ -94,7 +103,9 @@ type jobInfo struct {
 	Namespace     string
 	Queue         string
 	Phase         string
-	Kind          string // VolcanoJob / PodGroup
+	Kind          string // VolcanoJob / Job / PodGroup
+	Orphan        bool   // Kind=PodGroup 且没有宿主 Job：字段无法反算，界面上必须显式标注
+	PodGroup      string // 归属的 PodGroup 名（真实集群里是 "<job>-<uid>" 或 "podgroup-<uid>"）
 	Priority      int64
 	PriorityCls   string
 	MinMember     int64
@@ -145,6 +156,9 @@ type workloadInfo struct {
 	Namespace  string
 	Queue      string
 	ClusterQ   string
+	OwnerKind  string
+	OwnerName  string
+	GPU        int64
 	Admitted   bool
 	QuotaRes   bool
 	Conditions []conditionInfo
@@ -153,15 +167,16 @@ type workloadInfo struct {
 }
 
 type snapshot struct {
-	At            time.Time
-	Nodes         []nodeInfo
-	Jobs          []jobInfo
-	Queues        []queueInfo
-	Pods          []podSnapshot
-	Workloads     []workloadInfo
-	SchedulerVer  string
-	SchedulerPods []string
-	Problems      []string
+	At             time.Time
+	Nodes          []nodeInfo
+	Jobs           []jobInfo
+	Queues         []queueInfo
+	Pods           []podSnapshot
+	Workloads      []workloadInfo
+	WorkloadAPIVer string
+	SchedulerVer   string
+	SchedulerPods  []string
+	Problems       []string
 }
 
 // ---------------------------------------------------------------- 采集
@@ -236,10 +251,87 @@ func (c *cluster) snapshot(ctx context.Context) (*snapshot, error) {
 	}
 
 	c.loadQueues(ctx, s)
-	c.loadJobs(ctx, s)
+	// batch/v1 Job 必须在 PodGroup 之前加载：Kueue 管控的作业是普通 batch Job，
+	// 它的 PodGroup 由 volcano podgroup controller 生成（名 podgroup-<uid>）。
+	// 不先加载宿主 Job，PodGroup 就只能被当成一个「没有名字的任务」输出。
+	c.loadBatchJobs(ctx, s)
+	c.loadJobs(ctx, s, podList.Items)
 	c.loadWorkloads(ctx, s)
 	c.loadSchedulerInfo(ctx, s)
 	return s, nil
+}
+
+// loadBatchJobs 采集非 Volcano 的普通 Job（最典型的是 Kueue 准入后的 batch/v1 Job）。
+//
+// 只收「有加速卡需求」的 Job：算力池控制台不关心调度器之外的纯 CPU 批处理，
+// 否则 kube-system 里的一堆 Job 会把任务列表冲掉。
+func (c *cluster) loadBatchJobs(ctx context.Context, s *snapshot) {
+	list, err := c.cs.BatchV1().Jobs("").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		s.Problems = append(s.Problems, "读取 batch/v1 Job 失败: "+err.Error())
+		return
+	}
+	for _, it := range list.Items {
+		if it.DeletionTimestamp != nil {
+			continue
+		}
+		var gpuPerPod int64
+		for _, ctr := range it.Spec.Template.Spec.Containers {
+			var v int64
+			if q, ok := ctr.Resources.Requests[corev1.ResourceName(gpuResource)]; ok {
+				v = q.Value()
+			} else if q, ok := ctr.Resources.Limits[corev1.ResourceName(gpuResource)]; ok {
+				v = q.Value()
+			}
+			if v > gpuPerPod {
+				gpuPerPod = v
+			}
+		}
+		if gpuPerPod == 0 {
+			continue
+		}
+		replicas := int64(1)
+		if it.Spec.Parallelism != nil && *it.Spec.Parallelism > 0 {
+			replicas = int64(*it.Spec.Parallelism)
+		} else if it.Spec.Completions != nil && *it.Spec.Completions > 0 {
+			replicas = int64(*it.Spec.Completions)
+		}
+		j := jobInfo{
+			Name: it.Name, Namespace: it.Namespace, Kind: "Job",
+			Phase: batchJobPhase(it.Status), PriorityCls: it.Spec.Template.Spec.PriorityClassName,
+			Replicas: replicas, GPUPerPod: gpuPerPod, GPUTotal: replicas * gpuPerPod,
+			Succeeded:   int64(it.Status.Succeeded),
+			CreatedAt:   it.CreationTimestamp.Time,
+			Annotations: it.Annotations,
+		}
+		// Kueue 的 LocalQueue 不是 Volcano 的 Queue，但 Volcano 侧真正生效的是
+		// Pod 上的 volcano.sh/queue-name 注解；作业层这里两处都读，便于对账。
+		j.Queue = it.Annotations["volcano.sh/queue-name"]
+		if j.Queue == "" {
+			j.Queue = it.Annotations["kueue.x-k8s.io/queue-name"]
+		}
+		s.Jobs = append(s.Jobs, j)
+	}
+}
+
+// batchJobPhase 把 Job.status 折算成与 VolcanoJob 同构的 phase 语义。
+// suspend=true（Kueue 未准入 / 配额不足）必须落成 Pending，否则界面上会显示成「已调度」。
+func batchJobPhase(st batchv1.JobStatus) string {
+	for _, cond := range st.Conditions {
+		if cond.Type == "Failed" && cond.Status == corev1.ConditionTrue {
+			return "Failed"
+		}
+		if cond.Type == "Complete" && cond.Status == corev1.ConditionTrue {
+			return "Completed"
+		}
+		if cond.Type == "Suspended" && cond.Status == corev1.ConditionTrue {
+			return "Pending"
+		}
+	}
+	if st.Active > 0 {
+		return "Running"
+	}
+	return "Pending"
 }
 
 func (c *cluster) loadQueues(ctx context.Context, s *snapshot) {
@@ -249,51 +341,64 @@ func (c *cluster) loadQueues(ctx context.Context, s *snapshot) {
 		return
 	}
 	for _, item := range list.Items {
-		q := queueInfo{Name: item.GetName(), State: "Unknown", Weight: 1}
-		q.Capability = nestedInt64(item.Object, "spec", "capability", gpuResource)
-		// Queue.spec.guarantee 在 v1.12 的 schema 里是 {resource: {<resource>: 数量}}，
-		// 直接写 guarantee: {nvidia.com/gpu: 4} 会被 apiserver 当 unknown field 丢掉，
-		// 所以这里先按新结构读，再退回平铺写法兼容老版本。
-		q.Guarantee = nestedInt64(item.Object, "spec", "guarantee", "resource", gpuResource)
-		if q.Guarantee == 0 {
-			q.Guarantee = nestedInt64(item.Object, "spec", "guarantee", gpuResource)
-		}
-		q.Weight = nestedInt64(item.Object, "spec", "weight")
-		if q.Weight == 0 {
-			q.Weight = 1
-		}
-		if v, ok, _ := unstructured.NestedBool(item.Object, "spec", "reclaimable"); ok {
-			q.Reclaimable = v
-		} else {
-			q.Reclaimable = true
-		}
-		if v, ok, _ := unstructured.NestedString(item.Object, "spec", "state"); ok && v != "" {
-			q.State = v
-		}
-		if v, ok, _ := unstructured.NestedString(item.Object, "status", "state"); ok && v != "" {
-			q.State = v
-		}
-		q.Allocated = nestedInt64(item.Object, "status", "allocated", gpuResource)
-		// deserved 是 proportion 插件回写的「应得份额」，位置在 spec 而不是 status
-		// （v1.12 QueueStatus 只有 allocated/allocated 相关与 inqueue/pending/running）。
-		q.Deserved = nestedInt64(item.Object, "spec", "deserved", gpuResource)
-		if q.Deserved == 0 {
-			q.Deserved = nestedInt64(item.Object, "status", "deserved", gpuResource)
-		}
-		q.Pending = nestedInt64(item.Object, "status", "pending")
-		q.Running = nestedInt64(item.Object, "status", "running")
-		q.Inqueue = nestedInt64(item.Object, "status", "inqueue")
-		// 部门名放 annotation（中文不能做 label 值），label 里的是 ASCII slug
-		q.Dept = item.GetAnnotations()["console.department"]
-		if q.Dept == "" {
-			q.Dept = item.GetLabels()["console.department"]
-		}
-		s.Queues = append(s.Queues, q)
+		s.Queues = append(s.Queues, parseQueue(&item))
 	}
 	sort.Slice(s.Queues, func(i, j int) bool { return s.Queues[i].Name < s.Queues[j].Name })
 }
 
-func (c *cluster) loadJobs(ctx context.Context, s *snapshot) {
+// queueFrozen 判断队列是否处于「不接收新作业」的状态。
+// 只有 Closed / Closing 算冻结：新建的队列在控制器补 status 之前是 Unknown，
+// 那不是冻结，按冻结处理会把「刚建好的队列」判成不可提交。
+func queueFrozen(state string) bool {
+	return state == "Closed" || state == "Closing"
+}
+
+// parseQueue 把 Queue 对象翻译成内部模型。抽出来是为了让「列表」与「按名读取」共用同一套解析，
+// 避免刚新建/刚改完配额的队列在缓存刷新前被报成 404。
+func parseQueue(item *unstructured.Unstructured) queueInfo {
+	q := queueInfo{Name: item.GetName(), State: "Unknown", Weight: 1}
+	q.Capability = nestedInt64(item.Object, "spec", "capability", gpuResource)
+	// Queue.spec.guarantee 在 v1.12 的 schema 里是 {resource: {<resource>: 数量}}，
+	// 直接写 guarantee: {nvidia.com/gpu: 4} 会被 apiserver 当 unknown field 丢掉，
+	// 所以这里先按新结构读，再退回平铺写法兼容老版本。
+	q.Guarantee = nestedInt64(item.Object, "spec", "guarantee", "resource", gpuResource)
+	if q.Guarantee == 0 {
+		q.Guarantee = nestedInt64(item.Object, "spec", "guarantee", gpuResource)
+	}
+	q.Weight = nestedInt64(item.Object, "spec", "weight")
+	if q.Weight == 0 {
+		q.Weight = 1
+	}
+	if v, ok, _ := unstructured.NestedBool(item.Object, "spec", "reclaimable"); ok {
+		q.Reclaimable = v
+	} else {
+		q.Reclaimable = true
+	}
+	if v, ok, _ := unstructured.NestedString(item.Object, "spec", "state"); ok && v != "" {
+		q.State = v
+	}
+	if v, ok, _ := unstructured.NestedString(item.Object, "status", "state"); ok && v != "" {
+		q.State = v
+	}
+	q.Allocated = nestedInt64(item.Object, "status", "allocated", gpuResource)
+	// deserved 是 proportion 插件回写的「应得份额」，位置在 spec 而不是 status
+	// （v1.12 QueueStatus 只有 allocated/allocated 相关与 inqueue/pending/running）。
+	q.Deserved = nestedInt64(item.Object, "spec", "deserved", gpuResource)
+	if q.Deserved == 0 {
+		q.Deserved = nestedInt64(item.Object, "status", "deserved", gpuResource)
+	}
+	q.Pending = nestedInt64(item.Object, "status", "pending")
+	q.Running = nestedInt64(item.Object, "status", "running")
+	q.Inqueue = nestedInt64(item.Object, "status", "inqueue")
+	// 部门名放 annotation（中文不能做 label 值），label 里的是 ASCII slug
+	q.Dept = item.GetAnnotations()["console.department"]
+	if q.Dept == "" {
+		q.Dept = item.GetLabels()["console.department"]
+	}
+	return q
+}
+
+func (c *cluster) loadJobs(ctx context.Context, s *snapshot, allPods []corev1.Pod) {
 	// Volcano Job
 	list, err := c.dyn.Resource(gvrVcJob).List(ctx, metav1.ListOptions{})
 	if err == nil {
@@ -306,11 +411,6 @@ func (c *cluster) loadJobs(ctx context.Context, s *snapshot) {
 			j.PriorityCls, _, _ = unstructured.NestedString(item.Object, "spec", "priorityClassName")
 			j.MinMember = nestedInt64(item.Object, "spec", "minAvailable")
 			j.Priority = nestedInt64(item.Object, "spec", "priority")
-			if j.Priority == 0 {
-				for _, sched := range []string{"status", "state"} {
-					_ = sched
-				}
-			}
 			j.Phase, _, _ = unstructured.NestedString(item.Object, "status", "state", "phase")
 			j.Running = nestedInt64(item.Object, "status", "running")
 			j.Pending = nestedInt64(item.Object, "status", "pending")
@@ -324,14 +424,16 @@ func (c *cluster) loadJobs(ctx context.Context, s *snapshot) {
 		s.Problems = append(s.Problems, "读取 VolcanoJob 失败: "+err.Error())
 	}
 
-	// PodGroup：补齐 Deployment/Pod 之类由 webhook 生成的组信息
+	// PodGroup：只作为「gang 状态 + 优先级」的补充信息归并到宿主 Job 上。
+	// 真实集群里 PodGroup 名既不是 job 名，也不是稳定可解析的：
+	//   - vcjob 由 job controller 建："<job>-<uid>"
+	//   - Kueue 准入的 batch Job 由 podgroup controller 按 Pod 注解建："podgroup-<uid>"
+	// 所以归属只能看 ownerReferences（kind=Job, name=<job>），找不到再退回同名匹配，
+	// 两者都没有才当作「无宿主 PodGroup」，并在界面上显式标注，绝不伪装成正常任务。
 	pgList, err := c.dyn.Resource(gvrPodGroup).List(ctx, metav1.ListOptions{})
 	if err == nil {
 		for _, item := range pgList.Items {
 			name := item.GetName()
-			// 真实 Volcano 里 vcjob 的 PodGroup 名是 "<job>-<uid>"（不是同名），
-			// 归属关系写在 ownerReferences 上（kind=Job, name=<job>），
-			// 所以先按 owner 找宿主 Job，找不到再退回同名匹配。
 			owner := ""
 			for _, ref := range item.GetOwnerReferences() {
 				if ref.Kind == "Job" {
@@ -344,28 +446,36 @@ func (c *cluster) loadJobs(ctx context.Context, s *snapshot) {
 			}
 			merged := false
 			for i := range s.Jobs {
-				same := s.Jobs[i].Namespace == item.GetNamespace() &&
-					(s.Jobs[i].Name == owner || (owner == "" && s.Jobs[i].Name == name))
-				if same {
-					merged = true
-					if s.Jobs[i].MinMember == 0 {
-						s.Jobs[i].MinMember = nestedInt64(item.Object, "spec", "minMember")
-					}
-					if s.Jobs[i].Queue == "" {
-						s.Jobs[i].Queue, _, _ = unstructured.NestedString(item.Object, "spec", "queue")
-					}
-					if s.Jobs[i].Phase == "" {
-						s.Jobs[i].Phase, _, _ = unstructured.NestedString(item.Object, "status", "phase")
-					}
-					s.Jobs[i].Conditions = append(s.Jobs[i].Conditions, parseConditions(item.Object, "status", "conditions")...)
-					break
+				if s.Jobs[i].Namespace != item.GetNamespace() {
+					continue
 				}
+				same := s.Jobs[i].Name == owner || (owner == "" && s.Jobs[i].Name == name)
+				if !same {
+					continue
+				}
+				merged = true
+				s.Jobs[i].PodGroup = name
+				if s.Jobs[i].MinMember == 0 {
+					s.Jobs[i].MinMember = nestedInt64(item.Object, "spec", "minMember")
+				}
+				if s.Jobs[i].Queue == "" {
+					s.Jobs[i].Queue, _, _ = unstructured.NestedString(item.Object, "spec", "queue")
+				}
+				if s.Jobs[i].Phase == "" {
+					s.Jobs[i].Phase, _, _ = unstructured.NestedString(item.Object, "status", "phase")
+				}
+				if s.Jobs[i].Priority == 0 {
+					s.Jobs[i].Priority = nestedInt64(item.Object, "spec", "priority")
+				}
+				s.Jobs[i].Conditions = append(s.Jobs[i].Conditions, parseConditions(item.Object, "status", "conditions")...)
+				break
 			}
 			if merged {
 				continue
 			}
 			j := jobInfo{
-				Name: name, Namespace: item.GetNamespace(), Kind: "PodGroup",
+				Name: name, Namespace: item.GetNamespace(), Kind: "PodGroup", Orphan: true,
+				PodGroup:  name,
 				CreatedAt: item.GetCreationTimestamp().Time, Annotations: item.GetAnnotations(),
 			}
 			j.Queue, _, _ = unstructured.NestedString(item.Object, "spec", "queue")
@@ -374,41 +484,119 @@ func (c *cluster) loadJobs(ctx context.Context, s *snapshot) {
 			j.Phase, _, _ = unstructured.NestedString(item.Object, "status", "phase")
 			j.Running = nestedInt64(item.Object, "status", "running")
 			j.Pending = j.MinMember - j.Running
+			if j.Pending < 0 {
+				// 早期版本这里会算成负数（minMember=1 / running=4 → -3），
+				// 界面上出现「排队 -3 个」这种不可能的数字。排队数只能是 0 以上。
+				j.Pending = 0
+			}
 			j.Conditions = parseConditions(item.Object, "status", "conditions")
 			s.Jobs = append(s.Jobs, j)
 		}
+	} else {
+		s.Problems = append(s.Problems, "读取 PodGroup 失败: "+err.Error())
 	}
 
-	// 绑定 Pod 与节点的关系
-	podsByJob := map[string][]podSnapshot{}
-	for _, p := range s.Pods {
-		if p.Job == "" {
+	// Pod 归属：三条路都要走一遍，因为不同控制器打的标不一样
+	//   - Volcano Job 的 Pod：label volcano.sh/job-name
+	//   - batch Job 的 Pod：label job-name（job controller 打）
+	//   - 兜底：ownerReferences kind=Job
+	// 少走任何一条，任务详情就会出现「有 Pod 在跑但任务是 0 卡、绑定节点为空」。
+	podsByJob := map[string][]corev1.Pod{}
+	for _, p := range allPods {
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		key := p.Namespace + "/" + p.Job
+		jobName := p.Labels["volcano.sh/job-name"]
+		if jobName == "" {
+			jobName = p.Labels["job-name"]
+		}
+		if jobName == "" {
+			for _, ref := range p.OwnerReferences {
+				if ref.Kind == "Job" {
+					jobName = ref.Name
+					break
+				}
+			}
+		}
+		if jobName == "" {
+			continue
+		}
+		key := p.Namespace + "/" + jobName
 		podsByJob[key] = append(podsByJob[key], p)
 	}
+
 	for i := range s.Jobs {
 		key := s.Jobs[i].Namespace + "/" + s.Jobs[i].Name
-		for _, p := range podsByJob[key] {
+		pods := podsByJob[key]
+		if len(pods) == 0 {
+			if s.Jobs[i].Pending < 0 {
+				s.Jobs[i].Pending = 0
+			}
+			continue
+		}
+		sort.Slice(pods, func(a, b int) bool { return pods[a].Name < pods[b].Name })
+		var running, pending, totalGPU, maxPer int64
+		for _, p := range pods {
 			s.Jobs[i].Pods = append(s.Jobs[i].Pods, p.Name)
-			if p.Node != "" {
-				s.Jobs[i].NodeNames = appendUnique(s.Jobs[i].NodeNames, p.Node)
+			if p.Spec.NodeName != "" {
+				s.Jobs[i].NodeNames = appendUnique(s.Jobs[i].NodeNames, p.Spec.NodeName)
 			}
-			if s.Jobs[i].Replicas == 0 {
-				s.Jobs[i].Replicas = int64(len(podsByJob[key]))
-				s.Jobs[i].GPUPerPod = p.GPU
-				s.Jobs[i].GPUTotal = s.Jobs[i].Replicas * s.Jobs[i].GPUPerPod
+			g := podGPU(p)
+			totalGPU += g
+			if g > maxPer {
+				maxPer = g
 			}
+			switch p.Status.Phase {
+			case corev1.PodRunning:
+				if p.Spec.NodeName != "" {
+					running++
+				}
+			case corev1.PodPending:
+				pending++
+			}
+		}
+		// 副本数、单 Pod 卡数、绑定节点一律以 Pod 为准：Pod 是唯一「真的在占卡」的对象。
+		s.Jobs[i].Replicas = int64(len(pods))
+		if maxPer > 0 {
+			s.Jobs[i].GPUPerPod = maxPer
+		}
+		if totalGPU > 0 {
+			s.Jobs[i].GPUTotal = totalGPU
+		}
+		if running > 0 || pending > 0 {
+			s.Jobs[i].Running = running
+			s.Jobs[i].Pending = pending
+		}
+		if s.Jobs[i].GPUTotal == 0 {
+			s.Jobs[i].GPUTotal = s.Jobs[i].Replicas * s.Jobs[i].GPUPerPod
+		}
+		if s.Jobs[i].Running >= s.Jobs[i].MinMember && s.Jobs[i].MinMember > 0 && s.Jobs[i].Phase == "" {
+			s.Jobs[i].Phase = "Running"
 		}
 	}
 	sort.Slice(s.Jobs, func(i, j int) bool { return s.Jobs[i].CreatedAt.After(s.Jobs[j].CreatedAt) })
 }
 
 func (c *cluster) loadWorkloads(ctx context.Context, s *snapshot) {
-	list, err := c.dyn.Resource(gvrWorkload).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return // 没有安装 Kueue 时静默跳过
+	var (
+		list    *unstructured.UnstructuredList
+		lastErr error
+		usedGVR schema.GroupVersionResource
+	)
+	for _, gvr := range gvrWorkloadCandidates {
+		l, err := c.dyn.Resource(gvr).List(ctx, metav1.ListOptions{})
+		if err == nil {
+			list, usedGVR = l, gvr
+			break
+		}
+		lastErr = err
+	}
+	if list == nil {
+		// 没装 Kueue 时两个版本都 404，属于正常情况，只记一条可读的告警，不刷屏。
+		if lastErr != nil {
+			s.Problems = append(s.Problems, fmt.Sprintf("Kueue Workload 不可读（尝试 %d 个版本均失败）", len(gvrWorkloadCandidates)))
+		}
+		return
 	}
 	for _, item := range list.Items {
 		w := workloadInfo{
@@ -416,7 +604,19 @@ func (c *cluster) loadWorkloads(ctx context.Context, s *snapshot) {
 			CreatedAt: item.GetCreationTimestamp().Time,
 		}
 		w.Queue, _, _ = unstructured.NestedString(item.Object, "spec", "queueName")
-		w.ClusterQ, _, _ = unstructured.NestedString(item.Object, "status", "clusterQueue")
+		// v1beta2 把分配结果放在 status.admission：clusterQueue 与资源用量都在这里，
+		// 老版本才写 status.clusterQueue。两处都读，避免 KPI 空白。
+		w.ClusterQ, _, _ = unstructured.NestedString(item.Object, "status", "admission", "clusterQueue")
+		if w.ClusterQ == "" {
+			w.ClusterQ, _, _ = unstructured.NestedString(item.Object, "status", "clusterQueue")
+		}
+		if sets, ok, _ := unstructured.NestedSlice(item.Object, "status", "admission", "podSetAssignments"); ok {
+			for _, raw := range sets {
+				if m, ok := raw.(map[string]interface{}); ok {
+					w.GPU += nestedInt64(m, "resourceUsage", gpuResource)
+				}
+			}
+		}
 		w.Conditions = parseConditions(item.Object, "status", "conditions")
 		for _, c := range w.Conditions {
 			if c.Type == "Admitted" && c.Status == "True" {
@@ -426,8 +626,16 @@ func (c *cluster) loadWorkloads(ctx context.Context, s *snapshot) {
 				w.QuotaRes = true
 			}
 		}
+		// Workload 指向的作业名写在 ownerReferences 里（batch Job / vcjob），
+		// 用它把 Workload 与任务列表里的同一作业对上号。
+		for _, ref := range item.GetOwnerReferences() {
+			w.OwnerKind = ref.Kind
+			w.OwnerName = ref.Name
+			break
+		}
 		s.Workloads = append(s.Workloads, w)
 	}
+	s.WorkloadAPIVer = usedGVR.Version
 }
 
 func (c *cluster) loadSchedulerInfo(ctx context.Context, s *snapshot) {

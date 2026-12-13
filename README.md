@@ -34,7 +34,7 @@ bash scripts/up.sh && bash scripts/demo.sh all && bash scripts/down.sh
 ```
 backend/                    Go 后端（单二进制，内嵌前端）
   kube.go                   客户端 + 快照采集（nodes/pods/queues/vcjobs/podgroups/workloads）
-  api.go                    视图模型 + HTTP handler（含置顶/驱逐/冻结三个写操作）
+  api.go                    视图模型 + HTTP handler（置顶/驱逐/冻结 + 新建队列/改配额/提交作业）
   reason.go                 四类排队原因分类器（带证据链）
   events.go                 事件时间线（快照 diff + 原生 Event 归并）
   web/index.html            真实数据前端（未修改原型文件）
@@ -48,7 +48,7 @@ deploy/
   tdm/                      可撤销（preemptable）训练作业
 scheduler-plugin/zoneaware/ 自定义 Volcano 插件（nodeOrderFn 打分）+ 构建脚本 + Dockerfile
 scripts/                    up.sh / down.sh / demo.sh / tdm.sh / lib.sh
-docs/                       设计文档（架构、原型诊断、A~J 逐模块、Kueue 与 TDM、运维手册）
+docs/                       设计文档（架构、原型诊断、A~J 逐模块、Kueue 与 TDM、运维手册、评审修复记录）
 Scheduler/                  原始作业包（index.html + README.md），只读参考
 ```
 
@@ -116,7 +116,27 @@ Scheduler/                  原始作业包（index.html + README.md），只读
 
 ---
 
-## 6. 常见问题
+## 6. 第三方评审报告的 15 项缺陷与修复
+
+一份独立用户视角的测试报告（`算力池调度控制台-用户测试报告.md`）指出「集群侧是真的，任务侧是错的」。
+结论成立，已全部修掉，逐条对照见 **`docs/07-review-fixes.md`**。根因是三层的同一个缺口：
+
+1. 只加载 `VolcanoJob` 与 `PodGroup`，**从未加载 `batch/v1 Job`** → Kueue 准入的作业没有宿主记录，
+   其 PodGroup（名 `podgroup-<uid>`）被当成独立任务输出，出现 UUID 名 / `replicas=0` / `pending=-3` / 0 卡；
+2. 字段靠 Pod 标签单路归属，Kueue 的 Pod 只有 `job-name` 标签 → 全部绑不上；
+3. `gvrWorkload` 写死 `v1beta1`，真集群只 served `v1beta2` → Workload 静默为空。
+
+修复后：任务 = 宿主作业（VolcanoJob / batch Job），PodGroup 只提供 gang 与优先级；
+`replicas / gpuPerPod / gpuTotal / nodes / pending` 全部从 Pod 实算；队列状态、驱逐、置顶、配额改动
+按 400/404/409 语义返回；事件按时间倒序且不再出现零值时间；Kueue Workload 有独立面板；
+原型里的「新建队列 / 提交任务 / 改配额」入口恢复并接真实写接口。
+
+顺带发现的部署侧问题（不属于控制台）：Kueue 准入的 Pod 没有带 `volcano.sh/queue-name`，
+作业落进 Volcano 的 `default` 队列，**部门配额对它完全失效**。控制台已把它显式暴露成告警。
+
+---
+
+## 7. 常见问题
 
 - **控制台打开是空白/接口 503**：`.run/console.log` 看后端有没有拿到快照；`kubectl get nodes` 是否可用。
 - **节点没有 nvidia.com/gpu**：`kubectl -n kube-system logs ds/fake-gpu-plugin`，确认挂了

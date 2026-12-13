@@ -1,0 +1,802 @@
+{
+  "capturedAt": "2026-12-13T18:22:27.8361215+08:00",
+  "overview": {
+    "events": [
+      {
+        "id": "1797157335199201700-k3s-server",
+        "time": "2026-12-13T18:22:15.1992017+08:00",
+        "level": "info",
+        "kind": "node",
+        "subject": "k3s-server",
+        "message": "节点 <b>k3s-server</b> 卡位占用 1/8 → 0/8",
+        "meta": "zone=az1 network.class=rdma",
+        "source": "console-diff"
+      },
+      {
+        "id": "1797157335199201700-work02",
+        "time": "2026-12-13T18:22:15.1992017+08:00",
+        "level": "info",
+        "kind": "node",
+        "subject": "work02",
+        "message": "节点 <b>work02</b> 卡位占用 5/8 → 4/8",
+        "meta": "zone=az2 network.class=rdma",
+        "source": "console-diff"
+      },
+      {
+        "id": "1797157313198207000-dept-b",
+        "time": "2026-12-13T18:21:53.198207+08:00",
+        "level": "info",
+        "kind": "queue",
+        "subject": "dept-b",
+        "message": "队列 <b>dept-b</b> 已分配 2 → 0 张卡",
+        "meta": "capability=4 deserved=0 allocated=0",
+        "source": "console-diff"
+      },
+      {
+        "id": "1797157313198207000-root",
+        "time": "2026-12-13T18:21:53.198207+08:00",
+        "level": "info",
+        "kind": "queue",
+        "subject": "root",
+        "message": "队列 <b>root</b> 已分配 10 → 8 张卡",
+        "meta": "capability=0 deserved=24 allocated=8",
+        "source": "console-diff"
+      },
+      {
+        "id": "k8s-7870f8bc-fe90-40f7-9d3b-ef63c11ea0f3",
+        "time": "2026-12-13T18:11:02+08:00",
+        "level": "ok",
+        "kind": "pod",
+        "subject": "verify-run-worker-0",
+        "message": "<b>verify-run-worker-0</b> Successfully assigned gpu-pool/verify-run-worker-0 to k3s-server",
+        "meta": "Pod/verify-run-worker-0 · reason=Scheduled · source=volcano",
+        "source": "k8s-event"
+      },
+      {
+        "id": "k8s-78115269-71ed-4b2b-826c-2bda5e220306",
+        "time": "2026-12-13T18:11:02+08:00",
+        "level": "ok",
+        "kind": "pod",
+        "subject": "verify-run-worker-1",
+        "message": "<b>verify-run-worker-1</b> Successfully assigned gpu-pool/verify-run-worker-1 to work02",
+        "meta": "Pod/verify-run-worker-1 · reason=Scheduled · source=volcano",
+        "source": "k8s-event"
+      },
+      {
+        "id": "1797156507202541100-verify-quota",
+        "time": "2026-12-13T18:08:27.2025411+08:00",
+        "level": "warn",
+        "kind": "job",
+        "subject": "verify-quota",
+        "message": "<b>verify-quota</b> 状态 Pending → Terminated",
+        "meta": "queue=dept-e · minMember=6 · 1 卡/Pod",
+        "source": "console-diff"
+      },
+      {
+        "id": "k8s-55ce9226-ab46-49d2-81d2-a96ee9c4591d",
+        "time": "2026-12-13T18:08:25+08:00",
+        "level": "info",
+        "kind": "job",
+        "subject": "verify-quota",
+        "message": "<b>verify-quota</b> Job failed on action SyncJob for retry limit reached",
+        "meta": "Job/verify-quota · reason=ExecuteAction · source=vc-controller-manager",
+        "source": "k8s-event"
+      }
+    ],
+    "jobs": [
+      {
+        "name": "kueue-overquota",
+        "namespace": "gpu-pool",
+        "queue": "",
+        "kind": "Job",
+        "orphan": false,
+        "podGroup": "",
+        "gpuPerPod": 2,
+        "replicas": 8,
+        "minMember": 8,
+        "gpuRequired": 16,
+        "gpuTotal": 16,
+        "priority": 0,
+        "priorityClass": "",
+        "state": "Pending",
+        "nodes": null,
+        "pods": null,
+        "running": 0,
+        "pending": 0,
+        "createdAt": "12-13 17:01",
+        "createdISO": "2026-12-13T17:01:35+08:00",
+        "ageSeconds": 4852,
+        "reason": "作业 kueue-overquota 处于 suspend，Pod 尚未创建：等 Kueue 把 Workload 准入（QuotaReserved）后才会放开",
+        "reasonCode": "suspend",
+        "reasonLabel": "Kueue 准入等待"
+      },
+      {
+        "name": "kueue-infer-4p",
+        "namespace": "gpu-pool",
+        "queue": "default",
+        "kind": "Job",
+        "orphan": false,
+        "podGroup": "podgroup-a12d1146-e4af-404f-9629-0e236a18a01c",
+        "gpuPerPod": 2,
+        "replicas": 4,
+        "minMember": 1,
+        "gpuRequired": 2,
+        "gpuTotal": 8,
+        "priority": 0,
+        "priorityClass": "",
+        "state": "Running",
+        "nodes": [
+          "work02",
+          "work01"
+        ],
+        "pods": [
+          "kueue-infer-4p-78p4q",
+          "kueue-infer-4p-886ln",
+          "kueue-infer-4p-pcvvl",
+          "kueue-infer-4p-zgmnb"
+        ],
+        "running": 4,
+        "pending": 0,
+        "createdAt": "12-13 17:01",
+        "createdISO": "2026-12-13T17:01:08+08:00",
+        "ageSeconds": 4879,
+        "reason": "gang 已满足，Pod 已绑定到节点",
+        "reasonCode": "running",
+        "reasonLabel": "已调度"
+      }
+    ],
+    "queues": [
+      {
+        "name": "default",
+        "dept": "平台自用（Volcano 默认队列）",
+        "capability": 0,
+        "guarantee": 0,
+        "used": 8,
+        "deserved": 0,
+        "borrowed": 0,
+        "lendable": 0,
+        "pending": 0,
+        "running": 0,
+        "inqueue": 0,
+        "state": "Open",
+        "reclaimable": true,
+        "weight": 1,
+        "queued": 0,
+        "system": true,
+        "role": "system-default"
+      },
+      {
+        "name": "dept-a",
+        "dept": "大模型应用部",
+        "capability": 8,
+        "guarantee": 4,
+        "used": 0,
+        "deserved": 4,
+        "borrowed": 0,
+        "lendable": 4,
+        "pending": 0,
+        "running": 0,
+        "inqueue": 0,
+        "state": "Open",
+        "reclaimable": true,
+        "weight": 1,
+        "queued": 0,
+        "system": false,
+        "role": "dept"
+      },
+      {
+        "name": "dept-b",
+        "dept": "智能计算平台部",
+        "capability": 4,
+        "guarantee": 2,
+        "used": 0,
+        "deserved": 2,
+        "borrowed": 0,
+        "lendable": 2,
+        "pending": 0,
+        "running": 0,
+        "inqueue": 0,
+        "state": "Open",
+        "reclaimable": true,
+        "weight": 1,
+        "queued": 0,
+        "system": false,
+        "role": "dept"
+      },
+      {
+        "name": "dept-c",
+        "dept": "视觉检索部",
+        "capability": 6,
+        "guarantee": 3,
+        "used": 0,
+        "deserved": 3,
+        "borrowed": 0,
+        "lendable": 3,
+        "pending": 0,
+        "running": 0,
+        "inqueue": 0,
+        "state": "Open",
+        "reclaimable": true,
+        "weight": 1,
+        "queued": 0,
+        "system": false,
+        "role": "dept"
+      },
+      {
+        "name": "dept-d",
+        "dept": "数据平台部",
+        "capability": 4,
+        "guarantee": 2,
+        "used": 0,
+        "deserved": 2,
+        "borrowed": 0,
+        "lendable": 2,
+        "pending": 0,
+        "running": 0,
+        "inqueue": 0,
+        "state": "Open",
+        "reclaimable": true,
+        "weight": 1,
+        "queued": 0,
+        "system": false,
+        "role": "dept"
+      }
+    ],
+    "scheduler": {
+      "name": "volcano",
+      "version": "docker.io/volcanosh/vc-scheduler:v1.12.0",
+      "pods": [
+        "volcano-scheduler-78877db545-2mqcc(ready=true)"
+      ],
+      "healthy": true
+    },
+    "totals": {
+      "gpu": 24,
+      "used": 8,
+      "free": 16,
+      "nodes": 3,
+      "cardsPerNode": 8,
+      "utilization": 0.3333333333333333,
+      "queuedJobs": 1,
+      "queuedGpu": 16,
+      "borrowed": 0,
+      "lendable": 11
+    },
+    "updatedAt": "2026-12-13T18:22:27+08:00",
+    "warnings": [
+      "系统默认队列占用 8 张卡：有工作负载没绑定部门队列（Kueue 准入的 Pod 需带 volcano.sh/queue-name 注解），部门配额对它们不生效"
+    ],
+    "workloads": [
+      {
+        "admitted": true,
+        "clusterQueue": "cq-gpu-platform",
+        "conditions": [
+          {
+            "Type": "QuotaReserved",
+            "Status": "True",
+            "Reason": "QuotaReserved",
+            "Message": "Quota reserved in ClusterQueue cq-gpu-platform",
+            "Since": "2026-12-13T09:01:09Z"
+          },
+          {
+            "Type": "Admitted",
+            "Status": "True",
+            "Reason": "Admitted",
+            "Message": "The workload is admitted",
+            "Since": "2026-12-13T09:01:09Z"
+          },
+          {
+            "Type": "PodsReady",
+            "Status": "True",
+            "Reason": "Started",
+            "Message": "All pods reached readiness and the workload is running",
+            "Since": "2026-12-13T09:01:11Z"
+          }
+        ],
+        "createdAt": "12-13 17:01",
+        "gpuAllocated": 8,
+        "localQueue": "lq-team-a",
+        "name": "job-kueue-infer-4p-3dc97",
+        "namespace": "gpu-pool",
+        "ownerKind": "Job",
+        "ownerName": "kueue-infer-4p",
+        "quotaReserved": true
+      },
+      {
+        "admitted": false,
+        "clusterQueue": "",
+        "conditions": [
+          {
+            "Type": "QuotaReserved",
+            "Status": "False",
+            "Reason": "ExceedsMaxQuota",
+            "Message": "couldn't assign flavors to pod set main: insufficient quota for nvidia.com/gpu in flavor gpu-flavor, previously considered podsets requests (0) + current podset request (16) > maximum capacity (8)",
+            "Since": "2026-12-13T09:01:35Z"
+          },
+          {
+            "Type": "Admitted",
+            "Status": "False",
+            "Reason": "NoReservation",
+            "Message": "The workload has no reservation",
+            "Since": "2026-12-13T09:01:35Z"
+          },
+          {
+            "Type": "PodsReady",
+            "Status": "False",
+            "Reason": "WaitForStart",
+            "Message": "Not all pods are ready or succeeded",
+            "Since": "2026-12-13T09:01:35Z"
+          }
+        ],
+        "createdAt": "12-13 17:01",
+        "gpuAllocated": 0,
+        "localQueue": "lq-team-a",
+        "name": "job-kueue-overquota-998d6",
+        "namespace": "gpu-pool",
+        "ownerKind": "Job",
+        "ownerName": "kueue-overquota",
+        "quotaReserved": false
+      }
+    ]
+  },
+  "jobs": {
+    "jobs": [
+      {
+        "name": "kueue-overquota",
+        "namespace": "gpu-pool",
+        "queue": "",
+        "kind": "Job",
+        "orphan": false,
+        "podGroup": "",
+        "gpuPerPod": 2,
+        "replicas": 8,
+        "minMember": 8,
+        "gpuRequired": 16,
+        "gpuTotal": 16,
+        "priority": 0,
+        "priorityClass": "",
+        "state": "Pending",
+        "nodes": null,
+        "pods": null,
+        "running": 0,
+        "pending": 0,
+        "createdAt": "12-13 17:01",
+        "createdISO": "2026-12-13T17:01:35+08:00",
+        "ageSeconds": 4852,
+        "reason": "作业 kueue-overquota 处于 suspend，Pod 尚未创建：等 Kueue 把 Workload 准入（QuotaReserved）后才会放开",
+        "reasonCode": "suspend",
+        "reasonLabel": "Kueue 准入等待"
+      },
+      {
+        "name": "kueue-infer-4p",
+        "namespace": "gpu-pool",
+        "queue": "default",
+        "kind": "Job",
+        "orphan": false,
+        "podGroup": "podgroup-a12d1146-e4af-404f-9629-0e236a18a01c",
+        "gpuPerPod": 2,
+        "replicas": 4,
+        "minMember": 1,
+        "gpuRequired": 2,
+        "gpuTotal": 8,
+        "priority": 0,
+        "priorityClass": "",
+        "state": "Running",
+        "nodes": [
+          "work02",
+          "work01"
+        ],
+        "pods": [
+          "kueue-infer-4p-78p4q",
+          "kueue-infer-4p-886ln",
+          "kueue-infer-4p-pcvvl",
+          "kueue-infer-4p-zgmnb"
+        ],
+        "running": 4,
+        "pending": 0,
+        "createdAt": "12-13 17:01",
+        "createdISO": "2026-12-13T17:01:08+08:00",
+        "ageSeconds": 4879,
+        "reason": "gang 已满足，Pod 已绑定到节点",
+        "reasonCode": "running",
+        "reasonLabel": "已调度"
+      }
+    ],
+    "total": 2
+  },
+  "queues": {
+    "queues": [
+      {
+        "name": "default",
+        "dept": "平台自用（Volcano 默认队列）",
+        "capability": 0,
+        "guarantee": 0,
+        "used": 8,
+        "deserved": 0,
+        "borrowed": 0,
+        "lendable": 0,
+        "pending": 0,
+        "running": 0,
+        "inqueue": 0,
+        "state": "Open",
+        "reclaimable": true,
+        "weight": 1,
+        "queued": 0,
+        "system": true,
+        "role": "system-default"
+      },
+      {
+        "name": "dept-a",
+        "dept": "大模型应用部",
+        "capability": 8,
+        "guarantee": 4,
+        "used": 0,
+        "deserved": 4,
+        "borrowed": 0,
+        "lendable": 4,
+        "pending": 0,
+        "running": 0,
+        "inqueue": 0,
+        "state": "Open",
+        "reclaimable": true,
+        "weight": 1,
+        "queued": 0,
+        "system": false,
+        "role": "dept"
+      },
+      {
+        "name": "dept-b",
+        "dept": "智能计算平台部",
+        "capability": 4,
+        "guarantee": 2,
+        "used": 0,
+        "deserved": 2,
+        "borrowed": 0,
+        "lendable": 2,
+        "pending": 0,
+        "running": 0,
+        "inqueue": 0,
+        "state": "Open",
+        "reclaimable": true,
+        "weight": 1,
+        "queued": 0,
+        "system": false,
+        "role": "dept"
+      },
+      {
+        "name": "dept-c",
+        "dept": "视觉检索部",
+        "capability": 6,
+        "guarantee": 3,
+        "used": 0,
+        "deserved": 3,
+        "borrowed": 0,
+        "lendable": 3,
+        "pending": 0,
+        "running": 0,
+        "inqueue": 0,
+        "state": "Open",
+        "reclaimable": true,
+        "weight": 1,
+        "queued": 0,
+        "system": false,
+        "role": "dept"
+      },
+      {
+        "name": "dept-d",
+        "dept": "数据平台部",
+        "capability": 4,
+        "guarantee": 2,
+        "used": 0,
+        "deserved": 2,
+        "borrowed": 0,
+        "lendable": 2,
+        "pending": 0,
+        "running": 0,
+        "inqueue": 0,
+        "state": "Open",
+        "reclaimable": true,
+        "weight": 1,
+        "queued": 0,
+        "system": false,
+        "role": "dept"
+      }
+    ]
+  },
+  "workloads": {
+    "apiVersion": "v1beta2",
+    "workloads": [
+      {
+        "admitted": true,
+        "clusterQueue": "cq-gpu-platform",
+        "conditions": [
+          {
+            "Type": "QuotaReserved",
+            "Status": "True",
+            "Reason": "QuotaReserved",
+            "Message": "Quota reserved in ClusterQueue cq-gpu-platform",
+            "Since": "2026-12-13T09:01:09Z"
+          },
+          {
+            "Type": "Admitted",
+            "Status": "True",
+            "Reason": "Admitted",
+            "Message": "The workload is admitted",
+            "Since": "2026-12-13T09:01:09Z"
+          },
+          {
+            "Type": "PodsReady",
+            "Status": "True",
+            "Reason": "Started",
+            "Message": "All pods reached readiness and the workload is running",
+            "Since": "2026-12-13T09:01:11Z"
+          }
+        ],
+        "createdAt": "12-13 17:01",
+        "gpuAllocated": 8,
+        "localQueue": "lq-team-a",
+        "name": "job-kueue-infer-4p-3dc97",
+        "namespace": "gpu-pool",
+        "ownerKind": "Job",
+        "ownerName": "kueue-infer-4p",
+        "quotaReserved": true
+      },
+      {
+        "admitted": false,
+        "clusterQueue": "",
+        "conditions": [
+          {
+            "Type": "QuotaReserved",
+            "Status": "False",
+            "Reason": "ExceedsMaxQuota",
+            "Message": "couldn't assign flavors to pod set main: insufficient quota for nvidia.com/gpu in flavor gpu-flavor, previously considered podsets requests (0) + current podset request (16) > maximum capacity (8)",
+            "Since": "2026-12-13T09:01:35Z"
+          },
+          {
+            "Type": "Admitted",
+            "Status": "False",
+            "Reason": "NoReservation",
+            "Message": "The workload has no reservation",
+            "Since": "2026-12-13T09:01:35Z"
+          },
+          {
+            "Type": "PodsReady",
+            "Status": "False",
+            "Reason": "WaitForStart",
+            "Message": "Not all pods are ready or succeeded",
+            "Since": "2026-12-13T09:01:35Z"
+          }
+        ],
+        "createdAt": "12-13 17:01",
+        "gpuAllocated": 0,
+        "localQueue": "lq-team-a",
+        "name": "job-kueue-overquota-998d6",
+        "namespace": "gpu-pool",
+        "ownerKind": "Job",
+        "ownerName": "kueue-overquota",
+        "quotaReserved": false
+      }
+    ]
+  },
+  "meta": {
+    "error": "",
+    "gpuResource": "nvidia.com/gpu",
+    "nodes": [
+      "k3s-server zone=az1 net=rdma revocable=",
+      "work01 zone=az1 net=tcp revocable=",
+      "work02 zone=az2 net=rdma revocable="
+    ],
+    "problems": null,
+    "queueStates": [
+      "Open",
+      "Closed",
+      "Closing"
+    ],
+    "workloadApiVersion": "v1beta2",
+    "workloads": 2
+  },
+  "events": {
+    "events": [
+      {
+        "id": "1797157335199201700-k3s-server",
+        "time": "2026-12-13T18:22:15.1992017+08:00",
+        "level": "info",
+        "kind": "node",
+        "subject": "k3s-server",
+        "message": "节点 <b>k3s-server</b> 卡位占用 1/8 → 0/8",
+        "meta": "zone=az1 network.class=rdma",
+        "source": "console-diff"
+      },
+      {
+        "id": "1797157335199201700-work02",
+        "time": "2026-12-13T18:22:15.1992017+08:00",
+        "level": "info",
+        "kind": "node",
+        "subject": "work02",
+        "message": "节点 <b>work02</b> 卡位占用 5/8 → 4/8",
+        "meta": "zone=az2 network.class=rdma",
+        "source": "console-diff"
+      },
+      {
+        "id": "1797157313198207000-dept-b",
+        "time": "2026-12-13T18:21:53.198207+08:00",
+        "level": "info",
+        "kind": "queue",
+        "subject": "dept-b",
+        "message": "队列 <b>dept-b</b> 已分配 2 → 0 张卡",
+        "meta": "capability=4 deserved=0 allocated=0",
+        "source": "console-diff"
+      },
+      {
+        "id": "1797157313198207000-root",
+        "time": "2026-12-13T18:21:53.198207+08:00",
+        "level": "info",
+        "kind": "queue",
+        "subject": "root",
+        "message": "队列 <b>root</b> 已分配 10 → 8 张卡",
+        "meta": "capability=0 deserved=24 allocated=8",
+        "source": "console-diff"
+      },
+      {
+        "id": "k8s-7870f8bc-fe90-40f7-9d3b-ef63c11ea0f3",
+        "time": "2026-12-13T18:11:02+08:00",
+        "level": "ok",
+        "kind": "pod",
+        "subject": "verify-run-worker-0",
+        "message": "<b>verify-run-worker-0</b> Successfully assigned gpu-pool/verify-run-worker-0 to k3s-server",
+        "meta": "Pod/verify-run-worker-0 · reason=Scheduled · source=volcano",
+        "source": "k8s-event"
+      },
+      {
+        "id": "k8s-78115269-71ed-4b2b-826c-2bda5e220306",
+        "time": "2026-12-13T18:11:02+08:00",
+        "level": "ok",
+        "kind": "pod",
+        "subject": "verify-run-worker-1",
+        "message": "<b>verify-run-worker-1</b> Successfully assigned gpu-pool/verify-run-worker-1 to work02",
+        "meta": "Pod/verify-run-worker-1 · reason=Scheduled · source=volcano",
+        "source": "k8s-event"
+      },
+      {
+        "id": "1797156507202541100-verify-quota",
+        "time": "2026-12-13T18:08:27.2025411+08:00",
+        "level": "warn",
+        "kind": "job",
+        "subject": "verify-quota",
+        "message": "<b>verify-quota</b> 状态 Pending → Terminated",
+        "meta": "queue=dept-e · minMember=6 · 1 卡/Pod",
+        "source": "console-diff"
+      },
+      {
+        "id": "k8s-55ce9226-ab46-49d2-81d2-a96ee9c4591d",
+        "time": "2026-12-13T18:08:25+08:00",
+        "level": "info",
+        "kind": "job",
+        "subject": "verify-quota",
+        "message": "<b>verify-quota</b> Job failed on action SyncJob for retry limit reached",
+        "meta": "Job/verify-quota · reason=ExecuteAction · source=vc-controller-manager",
+        "source": "k8s-event"
+      },
+      {
+        "id": "1797156345203328600-verify-run",
+        "time": "2026-12-13T18:05:45.2033286+08:00",
+        "level": "ok",
+        "kind": "job",
+        "subject": "verify-run",
+        "message": "<b>verify-run</b> gang 满足，2 个 Pod 全部调度",
+        "meta": "queue=dept-b · minMember=2 · 1 卡/Pod · 节点 k3s-server,work02",
+        "source": "console-diff"
+      },
+      {
+        "id": "1797156345203328600-k3s-server",
+        "time": "2026-12-13T18:05:45.2033286+08:00",
+        "level": "info",
+        "kind": "node",
+        "subject": "k3s-server",
+        "message": "节点 <b>k3s-server</b> 卡位占用 0/8 → 1/8",
+        "meta": "zone=az1 network.class=rdma",
+        "source": "console-diff"
+      },
+      {
+        "id": "1797156345203328600-work02",
+        "time": "2026-12-13T18:05:45.2033286+08:00",
+        "level": "info",
+        "kind": "node",
+        "subject": "work02",
+        "message": "节点 <b>work02</b> 卡位占用 4/8 → 5/8",
+        "meta": "zone=az2 network.class=rdma",
+        "source": "console-diff"
+      },
+      {
+        "id": "1797156343202125300-verify-run",
+        "time": "2026-12-13T18:05:43.2021253+08:00",
+        "level": "warn",
+        "kind": "job",
+        "subject": "verify-run",
+        "message": "<b>verify-run</b> 状态 Running → Pending",
+        "meta": "queue=dept-b · minMember=2 · 1 卡/Pod",
+        "source": "console-diff"
+      },
+      {
+        "id": "1797156343202125300-k3s-server",
+        "time": "2026-12-13T18:05:43.2021253+08:00",
+        "level": "info",
+        "kind": "node",
+        "subject": "k3s-server",
+        "message": "节点 <b>k3s-server</b> 卡位占用 1/8 → 0/8",
+        "meta": "zone=az1 network.class=rdma",
+        "source": "console-diff"
+      },
+      {
+        "id": "1797156343202125300-work02",
+        "time": "2026-12-13T18:05:43.2021253+08:00",
+        "level": "info",
+        "kind": "node",
+        "subject": "work02",
+        "message": "节点 <b>work02</b> 卡位占用 5/8 → 4/8",
+        "meta": "zone=az2 network.class=rdma",
+        "source": "console-diff"
+      },
+      {
+        "id": "k8s-7dde8c35-817f-4fb9-9dd3-e1ee1cc4fa02",
+        "time": "2026-12-13T18:05:41+08:00",
+        "level": "ok",
+        "kind": "pod",
+        "subject": "verify-run-worker-0",
+        "message": "<b>verify-run-worker-0</b> Successfully assigned gpu-pool/verify-run-worker-0 to k3s-server",
+        "meta": "Pod/verify-run-worker-0 · reason=Scheduled · source=volcano",
+        "source": "k8s-event"
+      },
+      {
+        "id": "k8s-af49280b-4d18-450c-89db-d49074558bc7",
+        "time": "2026-12-13T18:05:41+08:00",
+        "level": "ok",
+        "kind": "pod",
+        "subject": "verify-run-worker-1",
+        "message": "<b>verify-run-worker-1</b> Successfully assigned gpu-pool/verify-run-worker-1 to work02",
+        "meta": "Pod/verify-run-worker-1 · reason=Scheduled · source=volcano",
+        "source": "k8s-event"
+      },
+      {
+        "id": "1797156076276689800-verify-quota",
+        "time": "2026-12-13T18:01:16.2766898+08:00",
+        "level": "warn",
+        "kind": "action",
+        "subject": "verify-quota",
+        "message": "<b>verify-quota</b> 被手动置顶，优先级提升到 gpu-urgent（100000）",
+        "meta": "操作来源：控制台；Volcano 下一轮 session 生效",
+        "source": "console-action"
+      },
+      {
+        "id": "1797156062794708900-verify-quota",
+        "time": "2026-12-13T18:01:02.7947089+08:00",
+        "level": "warn",
+        "kind": "podgroup",
+        "subject": "verify-quota",
+        "message": "<b>verify-quota</b> 无法调度：6/6 tasks in gang unschedulable: pod group is not ready, 2 Pending, 4 Pipelined, 6 minAvailable; Pending: 2 Unschedulable",
+        "meta": "PodGroup condition reason=NotEnoughResources",
+        "source": "volcano-condition"
+      },
+      {
+        "id": "k8s-ae2a80d2-f797-42b2-8fe4-816ab36c25b9",
+        "time": "2026-12-13T18:00:48+08:00",
+        "level": "err",
+        "kind": "pod",
+        "subject": "verify-quota-worker-2",
+        "message": "<b>verify-quota-worker-2</b> Pod gpu-pool/verify-quota-worker-2 can possibly be assigned to k3s-server, once resource is released and minAvailable is satisfied",
+        "meta": "Pod/verify-quota-worker-2 · reason=FailedScheduling · source=volcano",
+        "source": "k8s-event"
+      },
+      {
+        "id": "k8s-7df18f9b-b330-4b5c-b103-0bafc175b8bd",
+        "time": "2026-12-13T18:00:48+08:00",
+        "level": "err",
+        "kind": "pod",
+        "subject": "verify-quota-worker-3",
+        "message": "<b>verify-quota-worker-3</b> Pod gpu-pool/verify-quota-worker-3 can possibly be assigned to work02, once resource is released and minAvailable is satisfied",
+        "meta": "Pod/verify-quota-worker-3 · reason=FailedScheduling · source=volcano",
+        "source": "k8s-event"
+      }
+    ]
+  }
+}

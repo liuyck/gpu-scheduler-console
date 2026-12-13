@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -185,12 +186,14 @@ func parseJob(obj map[string]interface{}) jobSpec {
 }
 
 type world struct {
-	nodes  []*simNode
-	pods   []corev1.Pod
-	vcjobs []*unstructured.Unstructured
-	queues []*unstructured.Unstructured
-	pg     []*unstructured.Unstructured
-	jobs   []jobSpec
+	nodes     []*simNode
+	pods      []corev1.Pod
+	vcjobs    []*unstructured.Unstructured
+	queues    []*unstructured.Unstructured
+	pg        []*unstructured.Unstructured
+	batchJobs []batchv1.Job
+	workloads []*unstructured.Unstructured
+	jobs      []jobSpec
 }
 
 func newWorld(t *testing.T) *world {
@@ -217,6 +220,144 @@ func (w *world) addJobs(t *testing.T, files ...string) {
 		}
 	}
 }
+
+// addKueueJob 复刻真集群现场：Kueue 准入后创建的是普通 batch/v1 Job，
+// 它的 PodGroup 由 volcano podgroup controller 按 Pod 注解生成（名 podgroup-<uid>，
+// ownerReferences 指回 batch Job），Pod 上只有 job-name 标签、没有 volcano.sh/job-name。
+//
+// 这一组对象正是用户测试报告 P0-1/2/3 的现场：修复前控制台会把 PodGroup 当成任务，
+// 显示 UUID 名 / replicas=0 / pending=-3 / 0 卡 / 绑定节点空，与节点页的 4+4 自相矛盾。
+func (w *world) addKueueJob(t *testing.T) {
+	t.Helper()
+	ptr := func(v int32) *int32 { return &v }
+	suspend := true
+
+	// 已准入、4 个 Pod 跑在 node-01 / node-02 上，各 2 卡 → 共 8 卡
+	admitted := batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "kueue-infer-4p", Namespace: "gpu-pool",
+			UID: "a12d1146-e4af-404f-9629-0e236a18a01c"},
+		Spec: batchv1.JobSpec{
+			Parallelism: ptr(4),
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name: "worker", Image: "busybox:1.36",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+					corev1.ResourceName(gpuResource): *resource.NewQuantity(2, resource.DecimalSI),
+				}},
+			}}}},
+		},
+		Status: batchv1.JobStatus{Active: 4},
+	}
+	over := batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "kueue-overquota", Namespace: "gpu-pool", UID: "b-uid"},
+		Spec: batchv1.JobSpec{
+			Parallelism: ptr(8), Suspend: &suspend,
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name: "worker", Image: "busybox:1.36",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+					corev1.ResourceName(gpuResource): *resource.NewQuantity(2, resource.DecimalSI),
+				}},
+			}}}},
+		},
+		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: "Suspended", Status: corev1.ConditionTrue}}},
+	}
+	w.batchJobs = append(w.batchJobs, admitted, over)
+
+	// 4 个 Pod：只带 job-name 标签（batch job controller 的行为），不带 volcano.sh/job-name
+	for i := 0; i < 4; i++ {
+		node := "gpu-node-01"
+		if i >= 2 {
+			node = "gpu-node-02"
+		}
+		w.pods = append(w.pods, corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: fmt.Sprintf("kueue-infer-4p-%d", i), Namespace: "gpu-pool",
+				Labels: map[string]string{"job-name": "kueue-infer-4p"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "batch/v1", Kind: "Job", Name: "kueue-infer-4p",
+					UID: "a12d1146-e4af-404f-9629-0e236a18a01c", Controller: boolPtr(true),
+				}},
+			},
+			Spec: corev1.PodSpec{
+				NodeName: node,
+				Containers: []corev1.Container{{Name: "worker",
+					Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+						corev1.ResourceName(gpuResource): *resource.NewQuantity(2, resource.DecimalSI),
+					}}}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		})
+	}
+	for _, p := range w.pods {
+		if p.Namespace == "gpu-pool" && p.Spec.NodeName != "" {
+			for _, n := range w.nodes {
+				if n.name == p.Spec.NodeName {
+					n.used += 2
+				}
+			}
+		}
+	}
+
+	// PodGroup：名字是 UUID 形态，归属只能看 ownerReferences
+	w.pg = append(w.pg, &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "scheduling.volcano.sh/v1beta1",
+		"kind":       "PodGroup",
+		"metadata": map[string]interface{}{
+			"name":      "podgroup-a12d1146-e4af-404f-9629-0e236a18a01c",
+			"namespace": "gpu-pool",
+			"ownerReferences": []interface{}{map[string]interface{}{
+				"apiVersion": "batch/v1", "kind": "Job", "name": "kueue-infer-4p",
+				"uid": "a12d1146-e4af-404f-9629-0e236a18a01c", "controller": true,
+			}},
+		},
+		"spec":   map[string]interface{}{"minMember": int64(1), "queue": "default", "priority": int64(0)},
+		"status": map[string]interface{}{"phase": "Running", "running": int64(4)},
+	}})
+
+	// Kueue Workload（v1beta2 形态，指向宿主 batch Job）
+	w.workloads = append(w.workloads, &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "Workload",
+		"metadata": map[string]interface{}{
+			"name": "job-kueue-infer-4p-abc", "namespace": "gpu-pool",
+			"ownerReferences": []interface{}{map[string]interface{}{
+				"apiVersion": "batch/v1", "kind": "Job", "name": "kueue-infer-4p",
+				"uid": "a12d1146-e4af-404f-9629-0e236a18a01c", "controller": true,
+			}},
+		},
+		"spec": map[string]interface{}{"queueName": "lq-team-a"},
+		"status": map[string]interface{}{
+			"clusterQueue": "cq-gpu-platform",
+			"conditions": []interface{}{
+				map[string]interface{}{"type": "QuotaReserved", "status": "True", "lastTransitionTime": time.Now().Format(time.RFC3339)},
+				map[string]interface{}{"type": "Admitted", "status": "True", "lastTransitionTime": time.Now().Format(time.RFC3339)},
+			},
+		},
+	}})
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+// addSuspendedJob 只加一个「Kueue 未准入、Pod 还没创建」的 batch Job：
+// 它不占卡，用来验证错误语义（驱逐无 Pod 的作业要 409）与 suspend 归因。
+func (w *world) addSuspendedJob(t *testing.T) {
+	t.Helper()
+	suspend := true
+	w.batchJobs = append(w.batchJobs, batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "kueue-overquota", Namespace: "gpu-pool", UID: "c-uid"},
+		Spec: batchv1.JobSpec{
+			Parallelism: boolToInt32Ptr(8), Suspend: &suspend,
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name: "worker", Image: "busybox:1.36",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+					corev1.ResourceName(gpuResource): *resource.NewQuantity(2, resource.DecimalSI),
+				}},
+			}}}},
+		},
+		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: "Suspended", Status: corev1.ConditionTrue}}},
+	})
+}
+
+func boolToInt32Ptr(v int32) *int32 { return &v }
 
 // place 模拟「调度器已经把这些 Pod 放好了」：优先匹配 zone，其次匹配 network，最后挑空闲最多的节点。
 func (w *world) place(gpu int64, zone, net string) *simNode {
@@ -371,6 +512,9 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 		p := w.pods[i]
 		k8sObjs = append(k8sObjs, &p)
 	}
+	for i := range w.batchJobs {
+		k8sObjs = append(k8sObjs, &w.batchJobs[i])
+	}
 	// 未调度的 Pod 也要存在：排队的任务在真实集群里就是 Pending + 无 nodeName
 	for _, js := range w.jobs {
 		if js.raw.Object["status"] == nil {
@@ -414,6 +558,9 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 	for _, j := range w.vcjobs {
 		dynObjs = append(dynObjs, j)
 	}
+	for i := range w.batchJobs {
+		k8sObjs = append(k8sObjs, &w.batchJobs[i])
+	}
 	// 一个 PodGroup（带 Unschedulable condition），验证 Job/PodGroup 合并与 condition 解析
 	pg := &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "scheduling.volcano.sh/v1beta1",
@@ -431,13 +578,21 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 		},
 	}}
 	dynObjs = append(dynObjs, pg)
+	for _, p := range w.pg {
+		dynObjs = append(dynObjs, p)
+	}
+	for _, wl := range w.workloads {
+		dynObjs = append(dynObjs, wl)
+	}
 
+	// 只注册 v1beta2 的 Workload list kind：真集群就是这个样子（v1beta1 已从 CRD 删除）。
+	// 如果代码又把版本写死成 v1beta1，这里的 List 会直接报错 → workloads 为 0 → 测试红。
 	scheme := runtime.NewScheme()
 	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
-		gvrQueue:    "QueueList",
-		gvrVcJob:    "JobList",
-		gvrPodGroup: "PodGroupList",
-		gvrWorkload: "WorkloadList",
+		gvrQueue:                 "QueueList",
+		gvrVcJob:                 "JobList",
+		gvrPodGroup:              "PodGroupList",
+		gvrWorkloadCandidates[0]: "WorkloadList",
 	}, dynObjs...)
 	return &cluster{cs: cs, dyn: dyn}
 }
@@ -584,7 +739,257 @@ func TestLocalGangScenario(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------- 场景 3：HTTP 接口
+// ---------------------------------------------------------------- 场景 4：Kueue 作业必须是「真实任务」
+
+// 这一条对应测试报告 P0-1 / P0-2 / P0-3 / P1-6 / P1-7：
+// 任务列表必须是宿主作业（这里是 batch Job kueue-infer-4p），字段从 Pod 实算，
+// 与节点页的卡位占用完全对得上；PodGroup 不能单独冒充一个任务。
+func TestLocalKueueJobModeledAsTask(t *testing.T) {
+	w := newWorld(t)
+	w.addKueueJob(t)
+	a := newApp(w.build(t))
+	s := mustSnapshot(t, a)
+
+	var found *jobInfo
+	for i := range s.Jobs {
+		if s.Jobs[i].Name == "kueue-infer-4p" {
+			found = &s.Jobs[i]
+		}
+		if strings.HasPrefix(s.Jobs[i].Name, "podgroup-") {
+			t.Fatalf("PodGroup 被当成任务输出了：%s（应当归并到宿主 Job 上）", s.Jobs[i].Name)
+		}
+	}
+	if found == nil {
+		t.Fatalf("找不到 kueue-infer-4p：batch/v1 Job 没被采集，任务列表里只剩 PodGroup。实际任务：%v", jobNames(s))
+	}
+	if found.Kind != "Job" {
+		t.Errorf("kueue-infer-4p 的类型应为 Job，实际 %q", found.Kind)
+	}
+	if found.Replicas != 4 || found.GPUPerPod != 2 || found.GPUTotal != 8 {
+		t.Errorf("字段没从 Pod 实算：replicas=%d gpuPerPod=%d gpuTotal=%d（应 4/2/8）",
+			found.Replicas, found.GPUPerPod, found.GPUTotal)
+	}
+	if found.Running != 4 || found.Pending != 0 {
+		t.Errorf("Pod 计数错：running=%d pending=%d（应 4/0）", found.Running, found.Pending)
+	}
+	if len(found.NodeNames) != 2 {
+		t.Errorf("绑定节点应有 2 个，实际 %v", found.NodeNames)
+	}
+	if found.PodGroup == "" {
+		t.Errorf("PodGroup 归属丢失")
+	}
+
+	// 三页一致：**真正在占卡的任务**（有 Pod 的）卡数之和必须等于节点侧已用卡数。
+	// suspend 作业的 gpuTotal 是「需求」不是「占用」，不能混进这个等式。
+	var allocated, demanded, nodeUsed int64
+	for _, j := range s.Jobs {
+		if len(j.Pods) > 0 {
+			allocated += j.GPUTotal
+		} else {
+			demanded += j.GPUTotal
+		}
+	}
+	for _, n := range s.Nodes {
+		nodeUsed += n.UsedGPU
+	}
+	if allocated != nodeUsed {
+		t.Fatalf("任务页在跑任务合计 %d 卡 ≠ 节点页已用 %d 卡（验收口径：三者对不上即未完成）", allocated, nodeUsed)
+	}
+	if demanded != 16 {
+		t.Fatalf("suspend 作业的需求卡数应为 16（8 Pod × 2 卡），实际 %d", demanded)
+	}
+
+	// suspend 的作业要说清「Kueue 还没准入」，而不是硬套一个 gang/配额结论
+	rs := reasonsByJob(a)
+	if got := rs["gpu-pool/kueue-overquota"]; got.Code != ReasonSuspend {
+		t.Errorf("kueue-overquota 应归为 suspend，实际 %s（%s）", got.Code, got.Detail)
+	}
+
+	// Workload 必须能读到（v1beta2），这是模块 J 唯一可验收的对象
+	if len(s.Workloads) != 1 || s.WorkloadAPIVer != "v1beta2" {
+		t.Fatalf("Kueue Workload 没读到：count=%d apiVersion=%q（应 1 / v1beta2）", len(s.Workloads), s.WorkloadAPIVer)
+	}
+	if w := s.Workloads[0]; !w.Admitted || !w.QuotaRes || w.OwnerName != "kueue-infer-4p" {
+		t.Errorf("Workload 解析错：%+v", w)
+	}
+	t.Logf("kueue-infer-4p → %d Pod × %d 卡 = %d 卡，节点 %v，PodGroup %s",
+		found.Replicas, found.GPUPerPod, found.GPUTotal, found.NodeNames, found.PodGroup)
+}
+
+func jobNames(s *snapshot) []string {
+	var out []string
+	for _, j := range s.Jobs {
+		out = append(out, j.Kind+"/"+j.Name)
+	}
+	return out
+}
+
+// ---------------------------------------------------------------- 场景 5：接口语义（报告 P0-4 / P1-4 / P2-2）
+
+func TestLocalAPISemantics(t *testing.T) {
+	w := newWorld(t)
+	w.addJobs(t, "01-baseline.yaml", "03-gang-pending.yaml")
+	w.addSuspendedJob(t)
+	w.schedule(t, "ft-0918", "train-llm-01", "infer-rag-02", "feature-store", "data-prep", "debug-shell")
+
+	a := newApp(w.build(t))
+	mustSnapshot(t, a)
+	mux, err := routes(a)
+	if err != nil {
+		t.Fatalf("路由: %v", err)
+	}
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	post := func(path, body string) (int, map[string]interface{}) {
+		resp, err := http.Post(srv.URL+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]interface{}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	get := func(path string, into interface{}) int {
+		resp, err := http.Get(srv.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		if into != nil && resp.StatusCode == 200 {
+			if err := json.NewDecoder(resp.Body).Decode(into); err != nil {
+				t.Fatalf("GET %s: %v", path, err)
+			}
+		}
+		return resp.StatusCode
+	}
+
+	// P0-4：非法队列状态必须 400，而不是把 Bogus 写进集群
+	if code, body := post("/api/queues/dept-c/state", `{"state":"Bogus"}`); code != 400 {
+		t.Fatalf("非法 state 应 400，实际 %d（%v）", code, body)
+	}
+	if code, _ := post("/api/queues/openMe/state", `{"state":"Closed"}`); code != 404 {
+		t.Fatalf("不存在的队列应 404，实际 %d", code)
+	}
+	// P1-4：不存在对象的错误语义
+	if code, _ := post("/api/jobs/gpu-pool/nope/evict", `{}`); code != 404 {
+		t.Fatalf("驱逐不存在的任务应 404，实际 %d", code)
+	}
+	if code, _ := post("/api/jobs/gpu-pool/nope/priority", `{}`); code != 404 {
+		t.Fatalf("置顶不存在的任务应 404，实际 %d", code)
+	}
+	// 没有 Pod 可删时不能报「成功删 0 个」
+	if code, body := post("/api/jobs/gpu-pool/kueue-overquota/evict", `{}`); code != 409 {
+		t.Fatalf("suspend 作业驱逐应 409，实际 %d（%v）", code, body)
+	}
+
+	// P2-2：queue 参数与 limit 校验
+	var filtered struct {
+		Jobs  []apiJob `json:"jobs"`
+		Total int      `json:"total"`
+	}
+	if code := get("/api/jobs?queue=dept-a", &filtered); code != 200 {
+		t.Fatalf("/api/jobs?queue=dept-a 返回 %d", code)
+	}
+	if len(filtered.Jobs) == 0 {
+		t.Fatalf("dept-a 应该有任务")
+	}
+	for _, j := range filtered.Jobs {
+		if j.Queue != "dept-a" {
+			t.Fatalf("queue 过滤失效：返回了 %s 的任务 %s", j.Queue, j.Name)
+		}
+	}
+	if code := get("/api/jobs?limit=-5", nil); code != 400 {
+		t.Fatalf("limit=-5 应 400，实际 %d", code)
+	}
+	var limited struct {
+		Jobs []apiJob `json:"jobs"`
+	}
+	if code := get("/api/jobs?limit=2", &limited); code != 200 || len(limited.Jobs) != 2 {
+		t.Fatalf("limit=2 应返回 2 条，实际 code=%d len=%d", code, len(limited.Jobs))
+	}
+
+	// P1-6：列表与详情必须是同一套字段值（共用视图模型）
+	var list struct {
+		Jobs []apiJob `json:"jobs"`
+	}
+	get("/api/jobs", &list)
+	var detail struct {
+		Job apiJob `json:"job"`
+	}
+	if code := get("/api/jobs/gpu-pool/ft-0918", &detail); code != 200 {
+		t.Fatalf("详情返回 %d", code)
+	}
+	for _, j := range list.Jobs {
+		if j.Name != detail.Job.Name {
+			continue
+		}
+		if j.GPUTotal != detail.Job.GPUTotal || j.GPUPerPod != detail.Job.GPUPerPod || j.Replicas != detail.Job.Replicas {
+			t.Fatalf("列表与详情不一致：列表 %d 卡/%d 卡每 Pod/%d 副本，详情 %d/%d/%d",
+				j.GPUTotal, j.GPUPerPod, j.Replicas, detail.Job.GPUTotal, detail.Job.GPUPerPod, detail.Job.Replicas)
+		}
+	}
+	if detail.Job.Name != "ft-0918" || detail.Job.GPUTotal != 4 || detail.Job.GPUPerPod != 1 {
+		t.Fatalf("详情字段错：name=%q gpuTotal=%d gpuPerPod=%d", detail.Job.Name, detail.Job.GPUTotal, detail.Job.GPUPerPod)
+	}
+	if len(detail.Job.Pods) != 4 {
+		t.Fatalf("详情里应列出 4 个 Pod，实际 %v", detail.Job.Pods)
+	}
+
+	// P1-2：事件必须按时间倒序，且不能出现公元 1 年的零值时间
+	var events struct {
+		Events []Event `json:"events"`
+	}
+	get("/api/events", &events)
+	for i := 1; i < len(events.Events); i++ {
+		if events.Events[i].Time.After(events.Events[i-1].Time) {
+			t.Fatalf("事件未按时间倒序：第 %d 条 %s 晚于第 %d 条 %s",
+				i, events.Events[i].Time, i-1, events.Events[i-1].Time)
+		}
+	}
+	for _, e := range events.Events {
+		if e.Time.Year() <= 1970 {
+			t.Fatalf("事件时间是零值：%s（%s）", e.Time, e.Subject)
+		}
+	}
+
+	// P0-3：这一份夹具里没有 Workload（只验证「读不到 ≠ 崩」），版本探测必须能报出来
+	var meta struct {
+		Workloads      int    `json:"workloads"`
+		WorkloadAPIVer string `json:"workloadApiVersion"`
+	}
+	get("/api/meta", &meta)
+	if meta.Workloads != 0 || meta.WorkloadAPIVer != "v1beta2" {
+		t.Fatalf("/api/meta workloads=%d apiVersion=%q（应 0 / v1beta2）", meta.Workloads, meta.WorkloadAPIVer)
+	}
+	var wl struct {
+		Workloads []map[string]interface{} `json:"workloads"`
+	}
+	if code := get("/api/workloads", &wl); code != 200 || len(wl.Workloads) != 0 {
+		t.Fatalf("/api/workloads 返回 %d，条目 %d", code, len(wl.Workloads))
+	}
+
+	// 新建队列 / 改配额 / 提交任务：原型里被移除的三个入口要能真的写进集群
+	if code, body := post("/api/queues", `{"name":"dept-e","dept":"新业务部","capability":4,"guarantee":2}`); code != 200 {
+		t.Fatalf("新建队列失败 %d（%v）", code, body)
+	}
+	if code, _ := post("/api/queues", `{"name":"dept-e","capability":4}`); code != 409 {
+		t.Fatalf("重复建队列应 409，实际 %d", code)
+	}
+	if code, _ := post("/api/queues/dept-e/capability", `{"capability":6,"guarantee":3}`); code != 200 {
+		t.Fatalf("改配额失败 %d", code)
+	}
+	if code, body := post("/api/jobs", `{"name":"demo-a","queue":"dept-e","replicas":2,"gpuPerPod":1,"minAvailable":2}`); code != 200 {
+		t.Fatalf("提交任务失败 %d（%v）", code, body)
+	}
+	if code, _ := post("/api/jobs", `{"name":"demo-bad","queue":"dept-nope","replicas":2,"gpuPerPod":1}`); code != 404 {
+		t.Fatalf("提交到不存在的队列应 404，实际 %d", code)
+	}
+	if code, _ := post("/api/jobs", `{"name":"demo-bad2","queue":"dept-e","replicas":0,"gpuPerPod":1}`); code != 400 {
+		t.Fatalf("replicas=0 应 400，实际 %d", code)
+	}
+}
 
 func TestLocalHTTPEndpoints(t *testing.T) {
 	w := newWorld(t)

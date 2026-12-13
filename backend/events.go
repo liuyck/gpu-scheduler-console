@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
 )
 
 type Event struct {
@@ -33,6 +35,9 @@ func newEventStore() *eventStore {
 func (e *eventStore) add(ev Event) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if ev.Time.IsZero() {
+		ev.Time = time.Now()
+	}
 	if ev.ID == "" {
 		ev.ID = fmt.Sprintf("%d-%s", time.Now().UnixNano(), ev.Subject)
 	}
@@ -40,7 +45,19 @@ func (e *eventStore) add(ev Event) {
 		return
 	}
 	e.seen[ev.ID] = true
-	e.events = append([]Event{ev}, e.events...)
+	// 按时间倒序插入。原先用的是头插（append 到最前），但三个来源各自追加的时机不同：
+	// console-diff 是「这一刻」，k8s-event 是「事件发生那一刻」，头插会让 16:15 的事件
+	// 排在 17:36 前面，时间线彻底失去追溯价值（验收口径里事件正是唯一的证据链）。
+	pos := len(e.events)
+	for i := range e.events {
+		if e.events[i].Time.Before(ev.Time) {
+			pos = i
+			break
+		}
+	}
+	e.events = append(e.events, Event{})
+	copy(e.events[pos+1:], e.events[pos:])
+	e.events[pos] = ev
 	if len(e.events) > 400 {
 		e.events = e.events[:400]
 	}
@@ -52,7 +69,9 @@ func (e *eventStore) list(limit int) []Event {
 	if limit <= 0 || limit > len(e.events) {
 		limit = len(e.events)
 	}
-	return e.events[:limit]
+	out := make([]Event, limit)
+	copy(out, e.events[:limit])
+	return out
 }
 
 // setState 返回旧值，用于 diff
@@ -124,11 +143,24 @@ func (a *App) diff(s *snapshot) {
 		if !ok || old == sig {
 			continue
 		}
+		// 早期版本把整个 "state|allocated" 签名直接塞进「分配量 %s」，
+		// 于是事件流里出现「队列 dept-c 分配量 Bogus|0」这种把状态当数量打印的怪句。
+		// 现在把两种变化分开成两句话：状态变化与分配量变化。
+		oldState, oldAlloc := splitQueueSig(old)
+		var msg string
 		lv := "info"
-		msg := fmt.Sprintf("队列 <b>%s</b> 分配量 %s", q.Name, sig)
-		if strings.HasPrefix(old, "Open") && q.State != "Open" && q.State != "" {
-			lv = "warn"
-			msg = fmt.Sprintf("队列 <b>%s</b> 已冻结（spec.state=%s），新提交的 PodGroup 只排队", q.Name, q.State)
+		switch {
+		case oldState != q.State && q.State != "":
+			msg = fmt.Sprintf("队列 <b>%s</b> 状态 %s → %s", q.Name, orDash(oldState), q.State)
+			if q.State != "Open" {
+				lv = "warn"
+				msg += "（冻结：新提交的作业会被 admission webhook 拒绝，已在跑的 Pod 不受影响）"
+			} else {
+				lv = "ok"
+				msg += "（解冻，恢复接收新作业）"
+			}
+		default:
+			msg = fmt.Sprintf("队列 <b>%s</b> 已分配 %s → %d 张卡", q.Name, orDash(oldAlloc), q.Allocated)
 		}
 		a.events.add(Event{Time: time.Now(), Level: lv, Kind: "queue", Subject: q.Name, Message: msg,
 			Meta: fmt.Sprintf("capability=%d deserved=%d allocated=%d", q.Capability, q.Deserved, q.Allocated), Source: "console-diff"})
@@ -187,7 +219,7 @@ func (a *App) ingestKubeEvents(ctx context.Context) {
 		meta := fmt.Sprintf("%s/%s · reason=%s · source=%s", kind, ev.InvolvedObject.Name, ev.Reason, comp)
 		a.events.add(Event{
 			ID:      "k8s-" + string(ev.UID),
-			Time:    ev.LastTimestamp.Time,
+			Time:    eventTime(ev),
 			Level:   lv,
 			Kind:    strings.ToLower(kind),
 			Subject: ev.InvolvedObject.Name,
@@ -196,4 +228,37 @@ func (a *App) ingestKubeEvents(ctx context.Context) {
 			Source:  "k8s-event",
 		})
 	}
+}
+
+// eventTime 取一个「真实发生过」的时间。
+//
+// 坑：新版事件走 eventTime（microtime），firstTimestamp/lastTimestamp 留空；
+// 早期版本只读 lastTimestamp，取到零值后被格式化成 "1/1/1 08:05:43" 挂在时间线上。
+// 顺序按可靠性递减：lastTimestamp → firstTimestamp → eventTime → creationTimestamp。
+func eventTime(ev corev1.Event) time.Time {
+	for _, t := range []time.Time{
+		ev.LastTimestamp.Time,
+		ev.FirstTimestamp.Time,
+		ev.EventTime.Time,
+		ev.CreationTimestamp.Time,
+	} {
+		if !t.IsZero() && t.Year() > 1970 {
+			return t
+		}
+	}
+	return time.Now()
+}
+
+func splitQueueSig(sig string) (state, allocated string) {
+	if i := strings.LastIndex(sig, "|"); i >= 0 {
+		return sig[:i], sig[i+1:]
+	}
+	return sig, ""
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "—"
+	}
+	return s
 }

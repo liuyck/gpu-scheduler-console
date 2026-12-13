@@ -58,10 +58,14 @@ func routes(app *App) (*http.ServeMux, error) {
 	mux.HandleFunc("GET /api/nodes", app.handleNodes)
 	mux.HandleFunc("GET /api/events", app.handleEvents)
 	mux.HandleFunc("GET /api/meta", app.handleMeta)
+	mux.HandleFunc("GET /api/workloads", app.handleWorkloads)
 	mux.HandleFunc("GET /api/jobs/{ns}/{name}", app.handleJobDetail)
+	mux.HandleFunc("POST /api/jobs", app.handleSubmitJob)
 	mux.HandleFunc("POST /api/jobs/{ns}/{name}/priority", app.handlePriority)
 	mux.HandleFunc("POST /api/jobs/{ns}/{name}/evict", app.handleEvict)
+	mux.HandleFunc("POST /api/queues", app.handleQueueCreate)
 	mux.HandleFunc("POST /api/queues/{name}/state", app.handleQueueState)
+	mux.HandleFunc("POST /api/queues/{name}/capability", app.handleQueueCapability)
 
 	sub, err := fs.Sub(webFS, "web")
 	if err != nil {
