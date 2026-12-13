@@ -1,0 +1,29 @@
+# 模块 G 第三个干预对象：队列冻结。
+# 只有当 dept-c 被置为 Closed 之后提交它才有意义——它会停在 Inqueue，
+# PodGroup 不会进入 enqueue，控制台把它归类为「队列冻结」。
+# 注意 dept-c 里已经在跑的任务不受影响（冻结只拦新任务），这是要现场指出的区别。
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: g-low-3
+  namespace: gpu-pool
+spec:
+  schedulerName: volcano
+  queue: dept-c
+  minAvailable: 1
+  priorityClassName: gpu-low
+  tasks:
+    - name: worker
+      replicas: 1
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: worker
+              image: busybox:1.36
+              command: ["sh", "-c", "sleep 86400"]
+              resources:
+                limits:
+                  cpu: 50m
+                  memory: 32Mi
+                  nvidia.com/gpu: 1

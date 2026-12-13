@@ -1,0 +1,22 @@
+# 3 个工作节点：az1/rdma、az1/tcp、az2/rdma
+# zone / network.class 用于自定义插件 zoneaware 打分，也是 TDM 撤销区划分的依据之一
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: gpu-pool
+nodes:
+  - role: control-plane
+  - role: worker
+    labels:
+      topology.zone: az1
+      network.class: rdma
+      node.kubernetes.io/instance-type: gpu-node-8x
+  - role: worker
+    labels:
+      topology.zone: az1
+      network.class: tcp
+      node.kubernetes.io/instance-type: gpu-node-8x
+  - role: worker
+    labels:
+      topology.zone: az2
+      network.class: rdma
+      node.kubernetes.io/instance-type: gpu-node-8x

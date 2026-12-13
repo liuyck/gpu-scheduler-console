@@ -1,0 +1,182 @@
+# 基线负载：复现原型里的常驻任务，用于后续各段演示有可对比的「正常运行」状态。
+# 所有任务都用 schedulerName: volcano，Pod 通过 volcano.sh/job-name 标签归属到 Job。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gpu-pool
+---
+# dept-b：gang 任务，4 个 Pod 必须整组启动
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: ft-0918
+  namespace: gpu-pool
+spec:
+  schedulerName: volcano
+  queue: dept-b
+  minAvailable: 4
+  priorityClassName: gpu-normal
+  tasks:
+    - name: worker
+      replicas: 4
+      template:
+        metadata:
+          annotations:
+            scheduler.zoneaware.volcano.sh/preferred-zone: az1
+            scheduler.zoneaware.volcano.sh/preferred-network: rdma
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: worker
+              image: busybox:1.36
+              command: ["sh", "-c", "echo ft-0918 running; sleep 86400"]
+              resources:
+                limits:
+                  cpu: 100m
+                  memory: 64Mi
+                  nvidia.com/gpu: 1
+---
+# dept-a：大任务 6 卡，偏好 az1 + rdma（zoneaware 插件会把它拉向 gpu-node-01）
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: train-llm-01
+  namespace: gpu-pool
+spec:
+  schedulerName: volcano
+  queue: dept-a
+  minAvailable: 1
+  priorityClassName: gpu-normal
+  tasks:
+    - name: worker
+      replicas: 1
+      template:
+        metadata:
+          annotations:
+            scheduler.zoneaware.volcano.sh/preferred-zone: az1
+            scheduler.zoneaware.volcano.sh/preferred-network: rdma
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: worker
+              image: busybox:1.36
+              command: ["sh", "-c", "echo train-llm-01 running; sleep 86400"]
+              resources:
+                limits:
+                  cpu: 200m
+                  memory: 128Mi
+                  nvidia.com/gpu: 6
+---
+# dept-a：推理任务 2 卡，同样偏好 az1/rdma
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: infer-rag-02
+  namespace: gpu-pool
+spec:
+  schedulerName: volcano
+  queue: dept-a
+  minAvailable: 1
+  priorityClassName: gpu-high
+  tasks:
+    - name: worker
+      replicas: 1
+      template:
+        metadata:
+          annotations:
+            scheduler.zoneaware.volcano.sh/preferred-zone: az1
+            scheduler.zoneaware.volcano.sh/preferred-network: rdma
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: worker
+              image: busybox:1.36
+              command: ["sh", "-c", "echo infer-rag-02 running; sleep 86400"]
+              resources:
+                limits:
+                  cpu: 100m
+                  memory: 64Mi
+                  nvidia.com/gpu: 2
+---
+# dept-d：数据平台常驻任务 2 卡
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: feature-store
+  namespace: gpu-pool
+spec:
+  schedulerName: volcano
+  queue: dept-d
+  minAvailable: 1
+  priorityClassName: gpu-normal
+  tasks:
+    - name: worker
+      replicas: 1
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: worker
+              image: busybox:1.36
+              command: ["sh", "-c", "echo feature-store running; sleep 86400"]
+              resources:
+                limits:
+                  cpu: 100m
+                  memory: 64Mi
+                  nvidia.com/gpu: 2
+---
+# dept-c：两个小任务，一个明确偏好 az2（用来验证打分不是摆设）
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: data-prep
+  namespace: gpu-pool
+spec:
+  schedulerName: volcano
+  queue: dept-c
+  minAvailable: 1
+  priorityClassName: gpu-low
+  tasks:
+    - name: worker
+      replicas: 1
+      template:
+        metadata:
+          annotations:
+            scheduler.zoneaware.volcano.sh/preferred-zone: az2
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: worker
+              image: busybox:1.36
+              command: ["sh", "-c", "echo data-prep running; sleep 86400"]
+              resources:
+                limits:
+                  cpu: 100m
+                  memory: 64Mi
+                  nvidia.com/gpu: 1
+---
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: debug-shell
+  namespace: gpu-pool
+spec:
+  schedulerName: volcano
+  queue: dept-c
+  minAvailable: 1
+  priorityClassName: gpu-high
+  tasks:
+    - name: worker
+      replicas: 1
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: worker
+              image: busybox:1.36
+              command: ["sh", "-c", "echo debug-shell running; sleep 86400"]
+              resources:
+                limits:
+                  cpu: 100m
+                  memory: 64Mi
+                  nvidia.com/gpu: 1

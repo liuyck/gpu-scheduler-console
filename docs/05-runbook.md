@@ -1,0 +1,107 @@
+# 05 · 运维手册（跑起来、坏了好、改参数、被 review 时看哪里）
+
+## 1. 前置条件
+
+| 依赖 | 版本 | 说明 |
+|---|---|---|
+| Docker | 24+ | kind 需要；Linux 上要把当前用户加进 docker 组 |
+| kind | 0.22+ | 起集群 |
+| kubectl | 1.28+ | |
+| helm | 3.12+ | 装 Volcano |
+| go | 1.22+ | 编译后端（`GOTOOLCHAIN=local` 亦可） |
+| python3 | 任意 | 仅 `build.sh` 用来 patch `factory.go`（幂等注入） |
+
+内存/磁盘：kind 三个 worker 约需 4 GB 内存、8 GB 磁盘（含镜像）。
+
+## 2. 常用命令
+
+```bash
+make up                 # 起环境（幂等，可重复执行）
+make demo               # A~J 全流程（交互式）
+bash scripts/demo.sh c  # 单段
+make status             # 当前队列/作业/空闲卡
+make tdm-on|tdm-close|tdm-off
+make plugin             # 只重建带插件的 scheduler 镜像（改了插件代码后）
+make check              # 不依赖集群：vet + 编译 + fake apiserver 端到端自测
+make down               # 销毁集群，保留构建缓存
+```
+
+`make check` 跑的是 `backend/localtest_test.go`：用 client-go 的 fake clientset 造一份「已经调度完」的
+集群状态（节点 24 卡、队列 8/4/6/4、若干 Pending 作业），然后驱动真实后端跑完整链路，断言数字与四类
+排队原因；产物在 `_build/local-test/`（`overview.json` + `report.txt`）。它能在任何装了 Go 的机器上跑，
+Windows 也行，是新环境「先确认代码没问题」的第一道关口。本次交付时跑出来的那份响应存档在
+`docs/evidence/`（`local-test-report.txt`、`local-test-overview.json`），可以直接和现场数字对照。
+
+环境变量（都可覆盖）：
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `CLUSTER` | `gpu-pool` | kind 集群名 |
+| `VOLCANO_VERSION` | `v1.12.0` | 插件编译与镜像的 Volcano 版本 |
+| `VOLCANO_CHART_VERSION` | `1.12.0` | helm chart 版本 |
+| `KUEUE_VERSION` | `v0.21.1` | Kueue manifests 版本 |
+| `CONSOLE_ADDR` | `:8080` | 控制台监听地址 |
+| `INTERACTIVE` | `1` | `demo.sh` 每段是否等回车（`0` 表示一路跑完） |
+
+## 3. 故障排查
+
+| 现象 | 排查 | 处理 |
+|---|---|---|
+| `up.sh` 卡在「等待 3 个 worker Ready」 | `docker ps`、`kubectl get nodes -o wide` | 资源不足（内存 < 4G）时减少 worker 数：改 `deploy/kind/cluster.yaml` 后 `make down && make up` |
+| 节点没有 `nvidia.com/gpu` | `kubectl -n kube-system logs ds/fake-gpu-plugin`；`kubectl describe node <n> \| grep -A5 Allocatable` | plugin 未注册：确认 hostPath 挂载存在、kubelet 未禁用 DevicePlugins；注册是幂等的，重启 DaemonSet 即可 |
+| 调度器 CrashLoop，日志 `plugin zoneaware not found` | `kubectl -n volcano-system get deploy volcano-scheduler -o jsonpath='{.spec.template.spec.containers[0].image}'` | 用了官方镜像。`make plugin` 后 `up.sh` 会自动替换镜像；手工修：`kubectl -n volcano-system set image deploy/volcano-scheduler '*=gpu-console/volcano-scheduler:v1.12.0-zoneaware'` |
+| 队列全 Pending，`kubectl get queue` 看不到 allocated | `kubectl -n volcano-system logs deploy/volcano-scheduler \| grep -i error` | 常见是 scheduler 配置里 actions 缺 `enqueue`，或 Queue 处于 Closed；控制台 F 段会直接告诉你原因 |
+| 控制台 503 / 白屏 | `.run/console.log`、`curl -s localhost:8080/api/meta` | 后端拿不到快照：kubeconfig 路径错或 RBAC 不足；后端会保留上一次快照并在页面顶部报错 |
+| `demo.sh d` 没看到 reclaim | `kubectl -n gpu-pool get vcjob d-reclaim -o yaml \| grep -A3 status` | 确认 `d-reclaim` 所在队列**低于 guarantee**（这是 reclaim 的触发条件）；若 dept-d 已达到 guarantee，需要人为把 `d-c-*` 之外的空闲吃掉 |
+| TDM 段驱逐不动 | `kubectl -n volcano-system logs deploy/volcano-scheduler \| grep -i tdm` | 检查窗口是否真的过期（改 configmap 后必须重启 scheduler）、`tdm.evict.period` 是否过大、Pod 是否带 `preemptable` |
+| Kueue 作业一直 suspend | `kubectl -n gpu-pool describe workload <name>` | 配额不足（正常排队）或 `LocalQueue` 名字写错；`kubectl get clusterqueue cq-gpu-platform -o yaml` 看 `status` |
+
+## 4. 改参数
+
+- **加卡/减卡**：改 `deploy/fake-gpu/daemonset.yaml` 的 `--count=`，同一节点重启该 Pod 即生效
+  （kubelet 会更新 allocatable，不会漂移）。
+- **加节点**：改 `deploy/kind/cluster.yaml` 的 nodes 列表，注意同步 `topology.zone` / `network.class`
+  和集群总卡数；`Σcapability ≤ 总卡数` 这条约束要重新核一遍。
+- **改队列配额**：`deploy/queues.yaml` 里 `capability` / `guarantee`；改完 `kubectl apply`，
+  Volcano 下一轮 session 生效（约 1s），已在跑的作业不会被立刻驱逐。
+- **改插件权重**：`deploy/volcano/scheduler-configmap.yaml` 的 `zoneaware.zoneWeight/networkWeight`，
+  改完 `kubectl -n volcano-system rollout restart deploy/volcano-scheduler`。
+- **改 TDM 时间窗**：同上的 tdm 段（`HH:MM-HH:MM`），改完需重启 scheduler；`scripts/tdm.sh` 里的
+  `apply_conf` 是可直接复用的写法。
+
+## 5. 安全与权限
+
+- 控制台以**本地进程 + kubeconfig** 方式运行，权限等于该 kubeconfig 的用户（kind 默认 cluster-admin）。
+  要上生产，最小权限清单为：`get/list/watch` nodes/pods/events/queues/podgroups/vcjobs/workloads，
+  外加 `patch` podgroups/vcjobs/queues 与 `delete` pods（仅这三个写操作对应 G 段功能）。
+- 控制台没有登录与会话（作业明确不要求）；暴露到公网前必须加反向代理鉴权。
+- 演示用的 `busybox` 镜像与 `sleep 86400` 是为"任务真跑起来"服务的，不带任何业务逻辑。
+
+## 6. Code Review 指引（按 importance 排序）
+
+| 文件 | 看什么 |
+|---|---|
+| `scheduler-plugin/zoneaware/zoneaware.go` | `AddNodeOrderFn` 的打分逻辑、软约束与硬约束的分界、revocable 扣分的意图 |
+| `scheduler-plugin/zoneaware/build.sh` | 为什么必须 in-tree 编译；`factory.go` 的幂等 patch 是否稳 |
+| `backend/reason.go` | 四类原因的判定顺序与 evidence 的出处；`candidateNodes` 对 nodeSelector/nodeAffinity 的处理 |
+| `backend/api.go` | 视图模型如何把 Volcano 的 `allocated/deserved` 映射成 borrowed/lendable（推导值）；三个写接口的安全边界 |
+| `backend/kube.go` | 快照采集的字段与错误处理；卡数解析（`quantityGPU`）对 `nvidia.com/gpu` 的处理 |
+| `backend/events.go` | 三源事件的合并、去重、环形缓冲 |
+| `deploy/fake-gpu/main.go` | device plugin 协议实现（Register / ListAndWatch / Allocate） |
+| `scripts/up.sh` | 幂等性、失败时的提示质量 |
+| `docs/02-prototype-gaps.md` | 诊断是否“有据可依”（每条都要能 `kubectl` 验证） |
+
+## 7. 交付自查清单
+
+- [ ] `make up` 在干净机器上一次通过（首次 6~10 分钟）
+- [ ] `bash scripts/demo.sh all` 每段都有可复制的验证命令 + 可见输出
+- [ ] 控制台每个数字都能在 `kubectl` 里对上（抽查队列 allocated、节点剩余卡、作业状态）
+- [ ] 队列超额时其他队列不受影响（C 段）
+- [ ] 借用与回收有一次完整往返（D 段）
+- [ ] minMember=4 在 2 卡空闲时全 Pending（E 段）
+- [ ] 四类排队原因都能触达并有证据（F 段）
+- [ ] 置顶/驱逐/冻结三项现场可演示（G 段）
+- [ ] 插件日志能看到 `zoneaware`，落点符合 annotation 偏好（H 段）
+- [ ] TDM 窗口切换时能观察到分批驱逐 + 重建（I 段）
+- [ ] Kueue 准入但 Pod 未起时配额确实被占用（J 段 Q1）
+- [ ] `Scheduler/Scheduler/index.html` 未被修改（`git diff --stat` 无该文件）

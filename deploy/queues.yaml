@@ -1,0 +1,66 @@
+# 4 个部门队列：capability 是硬上限（8/4/6/4），guarantee 是保底份额。
+# 24 张卡（3 节点 × 8 卡）的集群里，capability 之和 22 卡，留 2 卡给平台自用队列（default）。
+# 「空闲份额可被借用、出借方提交任务时按 reclaimable 回收」在 scripts/demo.sh 的 D 段演示。
+#
+# 语义速查：
+#   capability  —— 队列能分配到的上限（含借用）；超过就只排队，不越界
+#   guarantee   —— 保底；回收时不会把队列打到 guarantee 以下
+#   deserved    —— proportion 插件算出的当前应得份额（受 weight / capability / 集群空闲影响）
+#   reclaimable —— 本队列超出 deserved 的部分是否允许被别的队列回收
+#   weight      —— 集群空闲时按权重分账
+---
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: Queue
+metadata:
+  name: dept-a
+  labels:
+    console.department: 大模型应用部
+spec:
+  weight: 1
+  reclaimable: true
+  guarantee:
+    nvidia.com/gpu: 4
+  capability:
+    nvidia.com/gpu: 8
+---
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: Queue
+metadata:
+  name: dept-b
+  labels:
+    console.department: 智能计算平台部
+spec:
+  weight: 1
+  reclaimable: true
+  guarantee:
+    nvidia.com/gpu: 2
+  capability:
+    nvidia.com/gpu: 4
+---
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: Queue
+metadata:
+  name: dept-c
+  labels:
+    console.department: 视觉检索部
+spec:
+  weight: 1
+  reclaimable: true
+  guarantee:
+    nvidia.com/gpu: 3
+  capability:
+    nvidia.com/gpu: 6
+---
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: Queue
+metadata:
+  name: dept-d
+  labels:
+    console.department: 数据平台部
+spec:
+  weight: 1
+  reclaimable: true
+  guarantee:
+    nvidia.com/gpu: 2
+  capability:
+    nvidia.com/gpu: 4

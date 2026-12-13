@@ -1,0 +1,372 @@
+{
+  "totals": {
+    "gpu": 24,
+    "used": 22,
+    "free": 2,
+    "nodes": 4,
+    "queuedJobs": 3,
+    "utilization": 0.9166666666666666
+  },
+  "scheduler": {
+    "version": "gpu-console/volcano-scheduler:v1.12.0-zoneaware",
+    "healthy": true
+  },
+  "queues": [
+    {
+      "name": "dept-a",
+      "dept": "大模型应用部",
+      "capability": 8,
+      "guarantee": 4,
+      "used": 8,
+      "deserved": 4,
+      "borrowed": 4,
+      "lendable": 0,
+      "pending": 0,
+      "running": 0,
+      "inqueue": 0,
+      "state": "Open",
+      "reclaimable": true,
+      "weight": 1,
+      "queued": 0
+    },
+    {
+      "name": "dept-b",
+      "dept": "智能计算平台部",
+      "capability": 4,
+      "guarantee": 2,
+      "used": 4,
+      "deserved": 2,
+      "borrowed": 2,
+      "lendable": 0,
+      "pending": 0,
+      "running": 0,
+      "inqueue": 0,
+      "state": "Open",
+      "reclaimable": true,
+      "weight": 1,
+      "queued": 0
+    },
+    {
+      "name": "dept-c",
+      "dept": "视觉检索部",
+      "capability": 6,
+      "guarantee": 3,
+      "used": 2,
+      "deserved": 3,
+      "borrowed": 0,
+      "lendable": 1,
+      "pending": 0,
+      "running": 0,
+      "inqueue": 0,
+      "state": "Open",
+      "reclaimable": true,
+      "weight": 1,
+      "queued": 2
+    },
+    {
+      "name": "dept-d",
+      "dept": "数据平台部",
+      "capability": 4,
+      "guarantee": 2,
+      "used": 2,
+      "deserved": 2,
+      "borrowed": 0,
+      "lendable": 0,
+      "pending": 0,
+      "running": 0,
+      "inqueue": 0,
+      "state": "Closed",
+      "reclaimable": true,
+      "weight": 1,
+      "queued": 1
+    }
+  ],
+  "jobs": [
+    {
+      "name": "affinity-miss",
+      "namespace": "gpu-pool",
+      "queue": "dept-c",
+      "kind": "VolcanoJob",
+      "gpuPerPod": 1,
+      "replicas": 1,
+      "minMember": 1,
+      "gpuRequired": 1,
+      "priority": 0,
+      "priorityClass": "gpu-low",
+      "state": "Pending",
+      "nodes": null,
+      "pods": [
+        "affinity-miss-worker-0"
+      ],
+      "running": 0,
+      "pending": 0,
+      "createdAt": "01-01 00:00",
+      "ageSeconds": 9223372036,
+      "reason": "任务的 nodeSelector / nodeAffinity 在集群中匹配不到任何可用节点",
+      "reasonCode": "affinity"
+    },
+    {
+      "name": "data-prep",
+      "namespace": "gpu-pool",
+      "queue": "dept-c",
+      "kind": "VolcanoJob",
+      "gpuPerPod": 1,
+      "replicas": 1,
+      "minMember": 1,
+      "gpuRequired": 1,
+      "priority": 0,
+      "priorityClass": "gpu-low",
+      "state": "Running",
+      "nodes": [
+        "data-prep-worker-0"
+      ],
+      "pods": [
+        "data-prep-worker-0"
+      ],
+      "running": 1,
+      "pending": 0,
+      "createdAt": "01-01 00:00",
+      "ageSeconds": 9223372036,
+      "reason": "gang 已满足，Pod 已绑定到节点",
+      "reasonCode": "running"
+    },
+    {
+      "name": "debug-shell",
+      "namespace": "gpu-pool",
+      "queue": "dept-c",
+      "kind": "VolcanoJob",
+      "gpuPerPod": 1,
+      "replicas": 1,
+      "minMember": 1,
+      "gpuRequired": 1,
+      "priority": 0,
+      "priorityClass": "gpu-high",
+      "state": "Running",
+      "nodes": [
+        "debug-shell-worker-0"
+      ],
+      "pods": [
+        "debug-shell-worker-0"
+      ],
+      "running": 1,
+      "pending": 0,
+      "createdAt": "01-01 00:00",
+      "ageSeconds": 9223372036,
+      "reason": "gang 已满足，Pod 已绑定到节点",
+      "reasonCode": "running"
+    },
+    {
+      "name": "eval-suite",
+      "namespace": "gpu-pool",
+      "queue": "dept-d",
+      "kind": "VolcanoJob",
+      "gpuPerPod": 2,
+      "replicas": 1,
+      "minMember": 1,
+      "gpuRequired": 2,
+      "priority": 0,
+      "priorityClass": "gpu-normal",
+      "state": "Pending",
+      "nodes": null,
+      "pods": [
+        "eval-suite-worker-0"
+      ],
+      "running": 0,
+      "pending": 0,
+      "createdAt": "01-01 00:00",
+      "ageSeconds": 9223372036,
+      "reason": "队列 dept-d 处于 Closed 状态，enqueue 直接跳过该队列的所有 PodGroup",
+      "reasonCode": "frozen"
+    },
+    {
+      "name": "feature-store",
+      "namespace": "gpu-pool",
+      "queue": "dept-d",
+      "kind": "VolcanoJob",
+      "gpuPerPod": 2,
+      "replicas": 1,
+      "minMember": 1,
+      "gpuRequired": 2,
+      "priority": 0,
+      "priorityClass": "gpu-normal",
+      "state": "Running",
+      "nodes": [
+        "feature-store-worker-0"
+      ],
+      "pods": [
+        "feature-store-worker-0"
+      ],
+      "running": 1,
+      "pending": 0,
+      "createdAt": "01-01 00:00",
+      "ageSeconds": 9223372036,
+      "reason": "gang 已满足，Pod 已绑定到节点",
+      "reasonCode": "running"
+    },
+    {
+      "name": "ft-0918",
+      "namespace": "gpu-pool",
+      "queue": "dept-b",
+      "kind": "VolcanoJob",
+      "gpuPerPod": 1,
+      "replicas": 4,
+      "minMember": 4,
+      "gpuRequired": 4,
+      "priority": 0,
+      "priorityClass": "gpu-normal",
+      "state": "Running",
+      "nodes": [
+        "ft-0918-worker-0",
+        "ft-0918-worker-2",
+        "ft-0918-worker-1",
+        "ft-0918-worker-3"
+      ],
+      "pods": [
+        "ft-0918-worker-0",
+        "ft-0918-worker-2",
+        "ft-0918-worker-1",
+        "ft-0918-worker-3"
+      ],
+      "running": 4,
+      "pending": 0,
+      "createdAt": "01-01 00:00",
+      "ageSeconds": 9223372036,
+      "reason": "gang 已满足，Pod 已绑定到节点",
+      "reasonCode": "running"
+    },
+    {
+      "name": "infer-rag-02",
+      "namespace": "gpu-pool",
+      "queue": "dept-a",
+      "kind": "VolcanoJob",
+      "gpuPerPod": 2,
+      "replicas": 1,
+      "minMember": 1,
+      "gpuRequired": 2,
+      "priority": 0,
+      "priorityClass": "gpu-high",
+      "state": "Running",
+      "nodes": [
+        "infer-rag-02-worker-0"
+      ],
+      "pods": [
+        "infer-rag-02-worker-0"
+      ],
+      "running": 1,
+      "pending": 0,
+      "createdAt": "01-01 00:00",
+      "ageSeconds": 9223372036,
+      "reason": "gang 已满足，Pod 已绑定到节点",
+      "reasonCode": "running"
+    },
+    {
+      "name": "ocr-batch-01",
+      "namespace": "gpu-pool",
+      "queue": "dept-c",
+      "kind": "VolcanoJob",
+      "gpuPerPod": 1,
+      "replicas": 4,
+      "minMember": 4,
+      "gpuRequired": 4,
+      "priority": 0,
+      "priorityClass": "gpu-low",
+      "state": "Pending",
+      "nodes": null,
+      "pods": [
+        "ocr-batch-01-worker-0",
+        "ocr-batch-01-worker-1",
+        "ocr-batch-01-worker-2",
+        "ocr-batch-01-worker-3"
+      ],
+      "running": 0,
+      "pending": 0,
+      "createdAt": "01-01 00:00",
+      "ageSeconds": 9223372036,
+      "reason": "整组需要 4 张卡（minMember=4 × 1 卡/Pod），集群当前只有 2 张空闲，且单节点最多能容纳 4 个 Pod",
+      "reasonCode": "gang"
+    },
+    {
+      "name": "platform-fill-6",
+      "namespace": "gpu-pool",
+      "queue": "default",
+      "kind": "VolcanoJob",
+      "gpuPerPod": 1,
+      "replicas": 6,
+      "minMember": 6,
+      "gpuRequired": 6,
+      "priority": 0,
+      "priorityClass": "gpu-low",
+      "state": "Running",
+      "nodes": [
+        "platform-fill-6-worker-0",
+        "platform-fill-6-worker-2",
+        "platform-fill-6-worker-4",
+        "platform-fill-6-worker-1",
+        "platform-fill-6-worker-3",
+        "platform-fill-6-worker-5"
+      ],
+      "pods": [
+        "platform-fill-6-worker-0",
+        "platform-fill-6-worker-2",
+        "platform-fill-6-worker-4",
+        "platform-fill-6-worker-1",
+        "platform-fill-6-worker-3",
+        "platform-fill-6-worker-5"
+      ],
+      "running": 6,
+      "pending": 0,
+      "createdAt": "01-01 00:00",
+      "ageSeconds": 9223372036,
+      "reason": "gang 已满足，Pod 已绑定到节点",
+      "reasonCode": "running"
+    },
+    {
+      "name": "train-llm-01",
+      "namespace": "gpu-pool",
+      "queue": "dept-a",
+      "kind": "VolcanoJob",
+      "gpuPerPod": 6,
+      "replicas": 1,
+      "minMember": 1,
+      "gpuRequired": 6,
+      "priority": 0,
+      "priorityClass": "gpu-normal",
+      "state": "Running",
+      "nodes": [
+        "train-llm-01-worker-0"
+      ],
+      "pods": [
+        "train-llm-01-worker-0"
+      ],
+      "running": 1,
+      "pending": 0,
+      "createdAt": "01-01 00:00",
+      "ageSeconds": 9223372036,
+      "reason": "gang 已满足，Pod 已绑定到节点",
+      "reasonCode": "running"
+    }
+  ],
+  "events": [
+    {
+      "id": "k8s-ev-1",
+      "time": "2026-12-13T15:53:51.1354122+08:00",
+      "level": "warn",
+      "kind": "podgroup",
+      "subject": "ocr-batch-01",
+      "message": "\u003cb\u003eocr-batch-01\u003c/b\u003e 4 tasks in gang unschedulable: job is not ready",
+      "meta": "PodGroup/ocr-batch-01 · reason=Unschedulable · source=volcano-scheduler",
+      "source": "k8s-event"
+    },
+    {
+      "id": "1797148461135928100-ocr-batch-01",
+      "time": "2026-12-13T15:54:21.1359281+08:00",
+      "level": "warn",
+      "kind": "podgroup",
+      "subject": "ocr-batch-01",
+      "message": "\u003cb\u003eocr-batch-01\u003c/b\u003e 无法调度：4 tasks in gang unschedulable",
+      "meta": "PodGroup condition reason=NotEnoughResources",
+      "source": "volcano-condition"
+    }
+  ],
+  "warnings": null
+}

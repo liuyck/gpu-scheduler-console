@@ -1,0 +1,33 @@
+# 场景 E：gang 调度（minMember=4）。
+# 集群只剩 2 张空闲卡（基线 16 卡 + 09-fill-22 的 6 卡填充），
+# 这个作业的 4 个 Pod 每台 1 卡、minAvailable=4 → 必须整组一起放，
+# 于是 4 个 Pod 全部 Pending，**不会**出现「先起两个占着」的半成品状态。
+#
+# 对照实验（现场可以顺手做）：
+#   kubectl -n gpu-pool patch vcjob ocr-batch-01 --type=merge -p '{"spec":{"minAvailable":2}}'
+#   → 立刻能起 2 个 Pod。这就证明 gang 判定是 minAvailable 驱动的真实行为，不是前端画的。
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: ocr-batch-01
+  namespace: gpu-pool
+spec:
+  schedulerName: volcano
+  queue: dept-c
+  minAvailable: 4
+  priorityClassName: gpu-low
+  tasks:
+    - name: worker
+      replicas: 4
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: worker
+              image: busybox:1.36
+              command: ["sh", "-c", "echo ocr-batch-01 running; sleep 86400"]
+              resources:
+                limits:
+                  cpu: 100m
+                  memory: 64Mi
+                  nvidia.com/gpu: 1

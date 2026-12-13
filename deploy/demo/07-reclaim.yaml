@@ -1,0 +1,38 @@
+# 模块 D 第二段：回收（reclaim）。
+#
+# 此时集群 24 卡已满：dept-c 占了 6 卡（guarantee 只有 3），dept-d 是 0 卡（guarantee 2）。
+# dept-d 提交 3 卡作业后：
+#   - dept-d 低于 guarantee 的那 2 卡，Volcano 会通过 reclaim action 从
+#     「可回收（reclaimable=true）且超出 guarantee」的队列里抢回来（这里就是 dept-c）
+#   - 抢回来之后如果还有空闲，dept-d 可以继续借用（借到 capability 4 为止）
+#
+# 期望：dept-c 的 d-c-borrow 被逐出若干 Pod（job 内 Pod 被打散），
+#       dept-d 的 d-reclaim 拿到 3 卡开始 Running，allocated 从 6 掉到 3 附近。
+#
+# 这是「借出去 → 收回来」的完整往返，两端都能在控制台的队列条和事件时间线里看到。
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: d-reclaim
+  namespace: gpu-pool
+spec:
+  schedulerName: volcano
+  queue: dept-d
+  minAvailable: 3
+  priorityClassName: gpu-urgent
+  maxRetry: 3
+  tasks:
+    - name: worker
+      replicas: 3
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: worker
+              image: busybox:1.36
+              command: ["sh", "-c", "echo reclaim-target running; sleep 86400"]
+              resources:
+                limits:
+                  cpu: 100m
+                  memory: 64Mi
+                  nvidia.com/gpu: 1

@@ -1,0 +1,51 @@
+# Volcano 调度器配置：在默认插件链上补四个东西
+#   1) actions 里显式打开 preempt / reclaim（默认只有 enqueue / allocate / backfill）
+#   2) zoneaware：本仓库自带的自定义打分插件（节点 zone / network.class 偏好）
+#   3) tdm：分时复用，用时间窗把节点在「专属业务」和「K8s 可借出」之间切换
+#   4) proportion + overcommit：队列配额 / 借用回收的实现体
+#
+# 应用方式（up.sh 会做）：
+#   kubectl apply -f deploy/volcano/scheduler-configmap.yaml
+#   kubectl -n volcano-system rollout restart deploy/volcano-scheduler
+#
+# 注意：zoneaware 不在上游插件表里，必须使用本仓库构建的 volcano-scheduler 镜像
+# （见 scheduler-plugin/zoneaware/build.sh）；直接用官方镜像会报
+# "failed to create plugin zoneaware: plugin not found"。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: volcano-scheduler-configmap
+  namespace: volcano-system
+data:
+  volcano-scheduler.conf: |
+    actions: "enqueue, allocate, backfill, preempt, reclaim"
+    tiers:
+      - plugins:
+          - name: priority
+          - name: gang
+          - name: conformance
+      - plugins:
+          - name: overcommit
+            arguments:
+              # 1.0 = 不超卖；调到 >1 会让 PodGroup 的 enqueue 判定更宽松，演示里保持真实
+              overcommit-factor: "1.0"
+          - name: drf
+          - name: predicates
+          - name: proportion
+          - name: zoneaware
+            arguments:
+              zoneaware.zoneWeight: "60"
+              zoneaware.networkWeight: "40"
+          - name: nodeorder
+          - name: tdm
+            arguments:
+              # 格式是 "HH:MM-HH:MM"（不是 cron！），表示该 zone「借给 K8s」的时间窗，
+              # 起止时间相等或跨零点时自动顺延到第二天。窗口外该 zone 的节点不接受
+              # 任何新任务，且其上 preemptable 任务会被分批驱逐。
+              #
+              # 推理池（az1 两台）：白天归线上推理独占，夜里借给 K8s 跑训练
+              tdm.revocable-zone.gpu-infer-pool: "20:00-08:00"
+              # 训练池（az2 一台）：夜里归训练独占，白天借给 K8s 跑推理扩容/批处理
+              tdm.revocable-zone.gpu-train-pool: "08:00-20:00"
+              # 驱逐节流：每 1 分钟最多驱动一轮 victim 驱逐，避免一开窗就把集群打空
+              tdm.evict.period: "1m"

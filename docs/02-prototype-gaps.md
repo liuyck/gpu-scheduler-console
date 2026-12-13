@@ -1,0 +1,77 @@
+# 02 · 原型诊断：哪些数字在真实系统里根本不可能出现
+
+原型的示意数据不是"随便填的"，它埋了几处**语义级错误**。这一节逐条对账：原型怎么写的、真实系统里是什么、
+控制台最后怎么表达。判定依据是 Volcano `v1.12.0` 源码（`pkg/scheduler/plugins/proportion`、`gang`、
+`api/job_info.go`）与 K8s 的节点资源语义。
+
+## 1. 一眼看出的硬矛盾
+
+| # | 原型断言 | 真实系统 | 后果 |
+|---|---|---|---|
+| 1 | `dept-a cap=8, used=10, borrow=2` | Volcano 的 `allocated` 永远 `≤ capability`：proportion 在 `allocated + request > capability` 时直接不分配，借用同样受 capability 约束 | 10 > 8 的状态**不可能存在**；控制台若照抄就会出现"队列条超过 100%"的鬼数据 |
+| 2 | `dept-d used=2, lend=2`，同时 dept-a `borrow=2` | Volcano **没有 lend/borrow 字段**，只有 `allocated` 和 `deserved`。"借出"是 deserved 层面的概念：deserved 大于 allocated 的部分代表"我本该有但没用"，不是某个具体对象被谁拿走了 | "借出 2 张"没法直接读出来，只能按 `deserved - allocated` 推导，且必须标注为推导值 |
+| 3 | 三台节点 used 合计 18 张，KPI 18/24=75% | 节点槽位与 KPI 自洽（5+5+8=18） | 但 `dept-a used=10` 与 `dept-b 4 + dept-c 2 + dept-d 2` 相加也是 18 —— 与"dept-d 借出 2 张"重复计数：借出的卡既算在借方 used，又被算进自己 used。真实账本里一张卡**只能算一次** |
+| 4 | `nightly-train` 被 `train-multimodal` 抢占，而后者状态是 Pending（配额不足） | 抢占的先决条件是抢占者**已经被 enqueue 且能拿到资源**；一个卡在队列 capability 上的作业连 session 都进不去，不可能驱逐任何 Pod | "Pending 作业抢占别人"这个事件是假的 |
+
+## 2. 状态机里不存在的两个槽位
+
+原型节点卡位有四种状态：`used / reserved / free / fault`。真实语义：
+
+- **`reserved`（gang 待满足的预留位）不存在**。Volcano 的 gang 判定发生在 **job 级**：`minMember` 不满足时，
+  该 job 的所有 Pod 都停在 `Pending`，**一个节点上都不会留下"占坑"痕迹**。节点视角看到的是"这些卡还是 free"。
+  控制台因此只画 `used / free / fault` 三态，并在任务详情里给出 `minMember / 已绑定 Pod 数` 来表达 gang 进度。
+- **`fault`（单卡故障）K8s 默认不建模**。K8s 只知道节点 `Ready/NotReady`；单张加速卡故障要靠
+  GPU 健康检查插件上报自定义资源或 node condition。控制台的 `fault` 只在 `Node.Ready == False` 时把
+  未使用槽位标成故障色，含义是"节点不可用"，不是"第 8 张卡坏了"。
+- 另外"卡位序号"本身也是虚构的：K8s 只知道剩余卡数，不知道用了第几号卡。控制台按 Pod 请求数量顺序填充，
+  并明确标注"逻辑序号，非物理 GPU index"。
+
+## 3. 事件文案里的技术错误
+
+原型事件：
+
+> ocr-batch-01 gang 无法满足，集群仅剩 5 张空闲卡，且分散在 gpu-node-01(1) 与 gpu-node-02(2)，无法凑出
+> minMember=3 且资源连续的分组
+
+三处问题：
+
+1. 算术不成立：`1 + 2 = 3`，不是 5（而且节点 01 的 free 是 2、02 是 2，也不是 1 和 2）；
+2. "资源连续"不是 Volcano 的概念。gang 只要求 `minMember` 个 Pod **各自能放到某个节点**，不要求
+   卡在物理上连续（那是 NUMA/拓扑感知调度，属于 `numa-aware` 插件的能力）；
+3. 真正失败的判据是 `minMember` 与"每台节点能放下的 Pod 数"：本项目 E 段就是构造"空闲 2 卡、要 4 个 Pod"，
+   让 4 个 Pod 全部 Pending，并用 `PodGroup.status.conditions` 的真实 message 作为证据。
+
+## 4. 原型字段与后端字段的对账
+
+| 原型字段 | 问题 | 后端对应 |
+|---|---|---|
+| `JOBS[].gpu` | 语义混用：`train-llm-01 gpu:8 pods:1` 是"每 Pod 8 卡"，`ft-0918 gpu:4 pods:4` 是"总 4 卡" | 拆成 `gpuPerPod` + `gpuRequired (= minMember × gpuPerPod)`，界面同时展示 |
+| `JOBS[].min` | 只有数字，没有对应实体 | 映射到 `PodGroup.spec.minMember`（真实对象），详情页可直接 `kubectl get podgroup` 核对 |
+| `QUEUES[].state` | 只有"正常" | 映射到 `Queue.spec.state ∈ {Open, Closed}`，冻结时前端整条变灰并标注"冻结中" |
+| `QUEUES[].queued` | 手填数字 | 由快照统计：该队列下 `Running < minMember` 的作业数 |
+| `QUEUES[].borrow/lend` | 假设存在该字段 | 按 `allocated vs deserved` 推导，标「推导」 |
+| `EVENTS[].t` | 固定字符串时间 | 真实时间戳（快照 diff / 原生 Event / console-action 三源合并） |
+| `NODES[].model` | "Ascend 910B 64G" 写在数据里 | 从节点 label `node.kubernetes.io/instance-type` 取，取不到就显示 `-`（假卡环境里我们打了 `gpu-node-8x`） |
+
+## 5. 原型提的问题：capability 之和大于集群总卡数会怎样
+
+原型在队列详情里留了一个问题："若把 capability 配成大于集群总卡数会发生什么？"
+
+回答（也是本项目的取舍依据）：
+
+1. **不会报错、不会崩**。Volcano 的 proportion 只做"能不能再给"的判断，不做全局可行性校验，所以配置
+   能 apply 成功，`kubectl get queue` 一切正常。
+2. **许诺过热**：每个队列都以为自己能到 8 卡，实际总容量 24 卡。结果是"先到先得"——先提交的队列把卡占满，
+   后提交的队列虽然 `allocated < capability`，却因为**集群没有空闲卡**而长时间 Pending。
+3. **诊断会误导人**：这时如果只看队列，会得出"配额还有余量，为什么排不上"的困惑；真正的瓶颈是集群容量。
+   本项目的排队原因分类器因此把"capability 未满但集群无空闲卡"单独标成 `Waiting/集群容量`，不混进"配额不足"。
+4. **guarantee 之和超发更危险**：guarantee 是 reclaim 的下界，`Σguarantee > 总卡数` 意味着至少有一个队列的
+   保底永远无法兑现，reclaim 会陷入"抢了又被抢回去"的振荡。
+5. 本项目的配置：`Σcapability = 22 ≤ 24`，`Σguarantee = 11 ≤ 24`，剩 2 卡给 `default`（平台自用）。
+
+## 6. 结论：控制台的三条铁律
+
+1. **不显示拿不到的数字**：要么来自 API，要么是**有公式且标注为推导**的值；
+2. **不为好看编状态**：没有 `reserved` 就不画 `reserved`，宁可让"gang 进度"待在任务详情里；
+3. **每个告警可下钻到证据**：排队原因必须能落到 `Queue.status / PodGroup.conditions / Node.allocatable`
+   三者之一，前端弹窗直接列出这些字段的当前值，评审时可以当场 `kubectl` 对照。

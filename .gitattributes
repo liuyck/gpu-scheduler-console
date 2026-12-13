@@ -1,0 +1,8 @@
+# 本项目脚本面向 Linux/WSL 执行，强制 LF，避免 Windows 换行破坏 shebang
+* text=auto
+*.sh      text eol=lf
+Makefile  text eol=lf
+Dockerfile text eol=lf
+*.go      text eol=lf
+*.yaml    text eol=lf
+*.yml     text eol=lf

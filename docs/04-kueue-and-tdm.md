@@ -1,0 +1,164 @@
+# 04 · TDM 潮汐调度 与 Kueue × Volcano 分工
+
+## 1. TDM 的真实语义（先纠正两个常见误解）
+
+读 `volcano/pkg/scheduler/plugins/tdm/tdm.go`（v1.12.0）可以确认三件事：
+
+| 事 | 事实 | 常见误解 |
+|---|---|---|
+| 时间窗格式 | `tdm.revocable-zone.<zone>: "HH:MM-HH:MM"`，布局是 `15:04`，**不是 cron**；起始 ≥ 结束时自动顺延到次日 | 写成 `0 8 * * *`（cron 表达式不会被解析，插件会退回默认值，等于时间窗失效） |
+| 节点怎么算 revocable | 节点 **label** `volcano.sh/revocable-zone=<zone>` 有值即可（`node_info.go:setRevocableZone`） | 以为要 annotation，或以为要 `revocable-node=true` |
+| 任务怎么被允许上这类节点 | 任务有 `volcano.sh/preemptable: "true"`（内部翻译成 `revocable-zone="*"`）或在 Pod/PodGroup 上显式写 `volcano.sh/revocable-zone` | 以为普通任务也能蹭上去 |
+
+由此推出两个硬行为：
+
+1. **窗口内**：该 zone 的节点只接受"声明了 revocable 语义"的任务（即 preemptable），普通任务会被
+   `UnschedulableAndUnresolvable` 拒掉；**窗口外**：该 zone 的节点对**所有任务**都不可调度
+   （包括 preemptable 任务），因为在 `availableRevocableZone` 里就直接返回错误。
+2. **窗口关闭时**：`victimsFn` 把该 zone 上所有 `Running` 且 `Preemptable` 的任务列为 victim，
+   按 job budget（`maxUnavailable` 优先，其次 `minAvailable`，都没有则每个 job 每轮 1 个 Pod）
+   决定驱逐几个，并用 `tdm.evict.period`（本项目 1m）节流。
+
+## 2. 本项目的潮汐设计：白天推理优先，夜间训练优先
+
+集群有 3 台 worker：az1 两台（16 卡）、az2 一台（8 卡）。把它们当成两块"专属业务的地盘"：
+
+| zone | 专属业务 | 借给 K8s 的时间窗 | K8s 拿到的容量 |
+|---|---|---|---|
+| `gpu-infer-pool`（az1，16 卡） | 线上推理（白天高峰） | `20:00-08:00` | 16 卡 |
+| `gpu-train-pool`（az2，8 卡） | 训练平台（夜间跑批） | `08:00-20:00` | 8 卡 |
+
+于是"潮汐"是这样的：
+
+```
+08:00 ────────────────────────────── 20:00 ────────────────────────────── 08:00
+  az1（16卡）: 推理业务独占，K8s 看不到      │  az1 借给 K8s：训练作业在这跑
+  az2（8卡） : 借给 K8s：日间推理扩容/批处理  │  az2 归还训练业务：K8s 看不到
+  → K8s 可用 8 卡                            → K8s 可用 16 卡
+```
+
+**白天推理优先**：推理业务独占 16 卡的 az1，SLO 不受 K8s 上的批处理影响；K8s 只剩训练池 8 卡，
+用来跑"可中断的推理扩容 / 数据预处理"。
+**夜间训练优先**：训练业务收回 az2 跑自己的正式训练；K8s 反而拿到 16 卡的 az1，用来跑
+"白天排队的、可以随时被打断的训练作业"。
+
+一个训练作业如果跨越 20:00 这个切换点，会发生什么，就是模块 I 要回答的问题。
+
+## 3. 切换时正在运行的实例如何处理（模块 I 的正面回答）
+
+以 18:00 提交、需要 8 卡 gang 的训练作业（`minAvailable: 8`，落在 az2 的 8 卡上）为例，到 20:00：
+
+1. **20:00 整**，`gpu-train-pool` 的时间窗变成"已过期"。TDM 在下一次调度 session 的 `victimsFn` 里
+   把 az2 上所有 `Preemptable` 的 `Running` 任务列为 victim。
+2. **分批驱逐**，不是一刀切：默认每个 job 每轮最多 1 个 Pod（受 `maxUnavailable/minAvailable` 约束），
+   并且每 `tdm.evict.period`（1m）才驱动一轮。8 个 Pod 的作业大概需要 8 轮、约 8 分钟清空。
+   这个设计的好处是：给业务留出"保存 checkpoint / 优雅退出"的时间窗口。
+3. **重建与重排**：Pod 被删后由 VolcanoJob controller 重新创建 → 重新 enqueue。此时 az2 已不可调度，
+   az1（`gpu-infer-pool`，20:00 起窗口打开）有 16 卡可用 → 只要 gang 能凑齐，作业在新节点上继续跑。
+4. **凑不齐就等**：如果新窗口容量小于 `minAvailable`（比如作业要 20 卡，而夜间只有 16 卡），
+   作业会停在 Inqueue 直到下一个窗口。**这就是为什么训练作业的 `minAvailable` 必须按"最小窗口容量"
+   来设计**——这是把 TDM 用到生产最容易踩的坑。
+5. **线上业务零影响**：非 preemptable 的任务从来不会被放到 revocable 节点上（predicate 拒绝），
+   所以窗口切换不会误伤它们；反过来，preemptable 任务也不会抢占别人（`preemptableFn` 直接 Reject）。
+
+演示脚本把这套动作压缩成三步（`scripts/tdm.sh on|close|off`）：`close` 的做法是把该 zone 的时间窗
+临时改成"已过期"并重启调度器，从而在几十秒内复现真实的窗口关闭行为；`on` 则按当前钟点自动选一个
+处于窗口内的 zone，把节点打上 `volcano.sh/revocable-zone` 标签。
+
+**TDM 不做的事**（要说清楚，避免过度承诺）：它不管理"专属业务"本身，只负责把节点在 K8s 与外部业务
+之间搬来搬去；节点的"归还"是通过时间窗 + 驱逐实现的，不存在真正的资源隔离（同一台机器上的进程
+仍可能相互影响）。要彻底隔离得靠物理分区或 MIG/vGPU。
+
+## 4. Kueue 与 Volcano 的角色划分
+
+```
+业务提交 batch/Job（label: kueue.x-k8s.io/queue-name=lq-team-a, suspend: true）
+        │
+        ▼
+ [准入层] Kueue controller：为 Job 创建 Workload，向 ClusterQueue 申请 nvidia.com/gpu=8
+        │   ├─ 配额够 → Workload.QuotaReserved=True、Admitted=True → 把 Job.suspend 改 false
+        │   └─ 配额不够 → 一直挂着，Pod 根本不会被创建
+        ▼
+ [放置层] Pod 创建（schedulerName=volcano，annotation scheduling.volcano.sh/group-name/-min-member）
+        │
+        ▼
+ Volcano：PodGroup 建好后做 gang 判定 + 节点打分（含 zoneaware）+ 队列比例（proportion）
+        │   ├─ 能整组放下 → bind，Pod 变 Running
+        │   └─ 放不下 → PodGroup Inqueue，Pod 全部 Pending
+```
+
+一句话分工：**Kueue 决定"能不能进来"，Volcano 决定"进来以后坐哪儿"**。
+两者不共享状态：Kueue 看的是 `ClusterQueue.nominalQuota`，Volcano 看的是 `Queue.capability` 与节点空闲卡。
+
+## 5. 模块 J 的三个问题（实测口径）
+
+### Q1：Kueue 准入通过、Volcano 因 gang 无法满足时，Pod 会怎样？配额会被长期占用吗？
+
+**Pod**：全部 Pending，`Workload` 保持 `Admitted`，Job 的 `spec.suspend` 已经是 `false`（Kueue 认为放行完毕）。
+控制台上会看到"任务状态 Pending、原因 gang 无法满足"，而 Kueue 侧显示 ADMITTED —— 这个组合就是
+"准入与放置分离"的直接证据。
+
+**配额**：**会一直被占着**。Kueue 的语义是"我批准了，这块配额就记在你名下"，它不知道也不管 Pod 有没有
+真的跑起来。只要 `Workload` 对象在，`ClusterQueue` 的 `nvidia.com/gpu` 就被扣着，其他 Workload 排不上。
+
+实测方式（`bash scripts/demo.sh j` 之后）：
+```bash
+kubectl -n gpu-pool get workloads            # ADMITTED 列有值，PENDING 列时间在涨
+kubectl -n gpu-pool get job kueue-infer-4p -o jsonpath='{.spec.suspend}'   # 0
+kubectl -n gpu-pool get pods -l job-name=kueue-infer-4p                    # 4 个 Pending
+```
+缓解手段（三选一，按需）：
+- 打开 Kueue 的 `waitForPodsReady`（`waitForPodsReady.enable: true` + `timeoutSeconds`）：
+  Pod 超时未就绪则把 Workload 标记为 `Evicted`/requeue，配额回收，Job 重新排队；
+- 让 Volcano 先把"能跑"的作业跑完（`preempt/reclaim` action），缩短占用时间；
+- 业务侧把 `minAvailable` 设小（先起部分 Pod 跑起来），把大规模 gang 拆成多个小 gang。
+
+### Q2：配额被 Kueue 扣了但 Pod 没起来，会不会泄漏？如何回收？
+
+**不会变成孤儿配额**，但要分清三种"没起来"：
+
+| 场景 | Kueue 侧状态 | 配额 | 回收方式 |
+|---|---|---|---|
+| Pod Pending（gang 不满足/节点没卡） | Workload Admitted | 被占用 | 删作业 / `waitForPodsReady` 超时驱逐 / 手工 `kubectl delete workload` |
+| Job 被删、Workload 还在 | Workload 由 ownerReference 关联 | 短暂占用 | Kueue 的 GC + finalizer 会清理（`kueue.x-k8s.io/resource-in-use` finalizer 移除后释放） |
+| ClusterQueue 被停用（`stopPolicy: HoldAndDrain`） | Workload 被驱逐 | 释放 | 队列恢复后重新准入 |
+
+**真正的泄漏风险**不在 Kueue 内部（它用 finalizer 保证"配额与 Workload 生命周期绑定"），而在**外部**：
+如果业务直接删了 Pod 而没删 Job，或 Job 的 controller 挂了导致 Workload 无人推进，配额就会一直挂着。
+工程上的做法：
+1. 监控 `ClusterQueue` 的 `status.flavorsReservation` 与 `kueue_pending_workloads` 类指标，配额长期
+   100% 占用但 Running Pod 为 0 就是泄漏信号；
+2. 给业务队列设 `waitForPodsReady.maxTimeoutOnWorkload`，把"准入后长期起不来"变成可自动回收的事件；
+3. 把"删除作业"统一走控制台/平台 API（本项目控制台的 evict 就是删 Pod 让 controller 重建，
+   不会绕过 Kueue 的账）。
+
+### Q3：两边都有队列概念，命名与优先级冲突怎么处理？
+
+**命名**：两套对象分属不同 CRD，天然不冲突，但**同名会让人误判**，所以本项目约定前缀：
+
+| 层 | 对象 | 命名 | 归属 |
+|---|---|---|---|
+| 准入 | `ClusterQueue` / `LocalQueue` | `cq-gpu-platform` / `lq-team-a` | Kueue |
+| 放置 | `Queue`（`scheduling.volcano.sh/v1beta1`） | `dept-a/b/c/d`、`default` | Volcano |
+
+映射关系写在 `docs/01` 的表格里，评审时可以一眼对上：`lq-team-a`（Kueue 视角的"业务入口"）
+里提交的 Pod，最终由 `dept-a`（Volcano 视角的"配额桶"）来消费。**一个业务可以同时有 Kueue 的 LocalQueue
+和 Volcano 的 Queue**，但必须是显式配置的映射，不能靠同名撞上。
+
+**优先级**：这是真正会打架的地方。两套系统各有一套：
+
+| 概念 | Kueue | Volcano | 冲突表现 |
+|---|---|---|---|
+| 数值优先级 | `Workload.Priority`（来自 `WorkloadPriorityClass`，没设时继承 Pod 的 `priorityClassName`） | `PodGroup.spec.priority`（来自 job/pod 的 `priorityClassName`）、`Queue.spec.weight` | 同一作业在两套排序里位置不同，导致"Kueue 先放行、Volcano 一直不排" |
+| 抢占 | 配额不足时抢占同 ClusterQueue/cohort 内的 Workload | `preempt` action 抢占节点上的 Pod | 双重抢占，受害者被踢两次 |
+
+处理原则（本项目采用）：
+
+1. **单一优先级源**：只让 Pod 的 `priorityClassName` 成为唯一输入。Kueue 在没有 `WorkloadPriorityClass`
+   时会自动继承 Pod 优先级，Volcano 读同一个字段 —— 两边天然一致，不需要维护两份数字。
+2. **队列权重只在一处配**：公平性交给 Kueue 的 cohort（或 Volcano 的 `weight`），**不要两边都配**，
+   否则同一份"公平"被算两遍。
+3. **抢占只留一层**：本项目让 Kueue 不做抢占（单 ClusterQueue、无 cohort 抢占），抢占完全交给 Volcano 的
+   `preempt/reclaim`（因为只有 Volcano 知道节点上的真实碎片），Kueue 只负责准入与排队。
+4. **冲突可观测**：控制台把 `Workload.Priority` 与 `PodGroup.priority` 并列展示，两者不一致时直接标红——
+   这类不一致是配置错误，不应该被"平均"掉。

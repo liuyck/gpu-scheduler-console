@@ -1,0 +1,34 @@
+# 优先级类：Volcano 的 priority 插件按 PriorityClass 排序与抢占。
+# gpu-urgent 用于控制台「置顶」按钮（提优先级 → preempt action 驱逐低优先级任务）。
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: gpu-urgent
+value: 100000
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+description: "控制台手动置顶的高优先级算力任务"
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: gpu-high
+value: 1000
+globalDefault: false
+description: "在线推理 / 交互式开发"
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: gpu-normal
+value: 500
+globalDefault: false
+description: "常规训练任务"
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: gpu-low
+value: 100
+globalDefault: false
+description: "离线批处理 / 夜间任务"

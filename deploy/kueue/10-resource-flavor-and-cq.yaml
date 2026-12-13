@@ -1,0 +1,37 @@
+# Kueue 的「可分配资源画像」。
+#
+# 作用：告诉 Kueue「集群里有这么一批同质资源」。配额（nominalQuota）挂在 ClusterQueue 上，
+# 而 Flavor 负责把这些配额映射到具体的节点子集；这里不写 nodeLabels，表示
+# 所有带 nvidia.com/gpu 的节点都算这个 flavor。
+#
+# 真要做多代际 GPU（A100 池 / 4090 池）时，就再建一个带 nodeLabels 的 Flavor：
+#   spec:
+#     nodeLabels:
+#       node.kubernetes.io/instance-type: gpu-node-8x
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ResourceFlavor
+metadata:
+  name: gpu-flavor
+spec: {}
+---
+# ClusterQueue：平台侧的总闸门，配额单位是「加速卡张数」。
+# 注意它和 Volcano Queue 的 capability 是两套账（模块 J 的重点）：
+#   - Kueue 只在准入时刻算账：把 Workload 的 requests 扣下来，不关心 Pod 最终落在哪台机器
+#   - Volcano 在放置时刻算账：PodGroup 的 gang 是否满足、节点是否有空闲卡
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: cq-gpu-platform
+spec:
+  namespaceSelector: {}
+  resourceGroups:
+    - coveredResources: ["nvidia.com/gpu", "cpu", "memory"]
+      flavors:
+        - name: gpu-flavor
+          resources:
+            - name: "nvidia.com/gpu"
+              nominalQuota: 8
+            - name: "cpu"
+              nominalQuota: 32
+            - name: "memory"
+              nominalQuota: 64Gi
