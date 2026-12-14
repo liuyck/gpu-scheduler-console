@@ -10,6 +10,8 @@ metadata:
   namespace: gpu-pool
 spec:
   minMember: 1
+  minResources:
+    nvidia.com/gpu: "2"
   priorityClassName: gpu-normal
   queue: dept-d
 ---
@@ -27,6 +29,8 @@ spec:
   suspend: true
   template:
     metadata:
+      labels:
+        scheduling.volcano.sh/group-name: eval-suite
       annotations:
         scheduling.k8s.io/group-name: eval-suite
     spec:

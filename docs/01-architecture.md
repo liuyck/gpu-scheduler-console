@@ -154,7 +154,9 @@ capability 在 proportion 插件里只影响份额与回收资格，**不构成�
 
 作业对象也随之换了：Kueue in-tree 集成里**没有 vcjob**（支持 Batch Job / JobSet / MPIJob / RayJob /
 Pod & PodGroup / LWS），所以队列化的作业是 `batch/v1 Job(spec.suspend=true)` + 一个 `PodGroup`，
-Job 上打 `kueue.x-k8s.io/queue-name=lq-<queue>`，Pod 模板带注解 `scheduling.k8s.io/group-name=<job>`。
+Job 上打 `kueue.x-k8s.io/queue-name=lq-<queue>`；Pod 模板同时带标签 `scheduling.volcano.sh/group-name=<job>`
+（gang 插件读的）与注解 `scheduling.k8s.io/group-name=<job>`（Kueue / podgroup-controller 归组读的），
+PodGroup 写 `minMember` + `minResources`（整组 GPU 数 = minMember × 单 Pod 卡数）。五件套的最小可跑样例见 `docs/04` §4.1。
 
 **一个必须踩过才知道的细节**：ClusterQueue 的 `coveredResources` **只写 `nvidia.com/gpu` 不够**，
 Workload 会报 `couldn't assign flavors to pod set main: resource memory unavailable in ClusterQueue`，

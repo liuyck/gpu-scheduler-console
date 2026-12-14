@@ -88,8 +88,8 @@
         │   ├─ 配额够 → Workload.QuotaReserved=True、Admitted=True → 把 Job.suspend 改 false
         │   └─ 配额不够（且 cohort 里没有可借/可抢的额度）→ 一直挂着，Pod 根本不会被创建
         ▼
- [放置层] Job controller 创建 Pod（schedulerName=volcano，Pod 注解 scheduling.k8s.io/group-name=<job>）
-        │        指向预先建好的 PodGroup（minMember / queue / priorityClassName）
+ [放置层] Job controller 创建 Pod（schedulerName=volcano，Pod 带 group-name 标签 + 注解）
+        │        指向预先建好的 PodGroup（minMember / minResources / queue / priorityClassName）
         ▼
  Volcano：PodGroup 建好后做 gang 判定 + 节点打分（含 zoneaware）+ 队列比例（proportion）
         │   ├─ 能整组放下 → bind，Pod 变 Running
@@ -98,9 +98,116 @@
 
 一句话分工：**Kueue 决定"能不能进来"，Volcano 决定"进来以后坐哪儿"**。
 两者不共享状态：Kueue 看的是 `ClusterQueue.nominalQuota`（与 cohort 的可借额度），
-Volcano 看的是 `Queue.capability` 与节点空闲卡。**注意 Pod 归组用的是 Kueue 约定的
-`scheduling.k8s.io/group-name` 注解**，不是旧的 `scheduling.volcano.sh/group-name`；后者在
-PodGroup 由 vc-controller 自动创建时才由 Volcano 侧维护。
+Volcano 看的是节点空闲卡与 PodGroup 的 gang 条件。
+
+**Pod 与 PodGroup 的会合点写两处、指向同一个对象**：标签 `scheduling.volcano.sh/group-name` 是 gang 插件读的那一个
+（手写 YAML 时必须写它），注解 `scheduling.k8s.io/group-name` 是 Kueue / podgroup-controller 归组看的那一个。
+只写注解时 Volcano 也能工作（它两个都认），但**只写注解、又没预建 PodGroup** 时，Volcano 会自己补一个
+`podgroup-<uid>`，那时 `minMember` 是你没设过的值——这就是"gang 语义跑丢"的典型现场。
+
+### 4.1 五件套最小样例（可直接 kubectl apply）
+
+准入、落地、gang 三件事只需要 5 个对象。下面这份就是我们 `deploy/kueue/30-demo-job.yaml` 的完整形状
+（换成自己的队列名即可）：
+
+```yaml
+# 1. ResourceFlavor：资源池标记（本项目用默认 flavor + fake-gpu）
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata:
+  name: gpu-flavor
+---
+# 2. ClusterQueue：准入配额池。GPU 8 卡，4 Pod × 2 卡刚好放得下一组
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-dept-a
+spec:
+  namespaceSelector: {}          # 空 = 所有命名空间都能用
+  cohortName: gpu-cohort         # 进同一 cohort 才谈得上跨队列借用
+  resourceGroups:
+    - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
+      flavors:
+        - name: gpu-flavor
+          resources:
+            - name: cpu
+              nominalQuota: "32"
+            - name: memory
+              nominalQuota: 128Gi
+            - name: nvidia.com/gpu
+              nominalQuota: "8"
+  queueingStrategy: BestEffortFIFO
+  preemption:
+    reclaimWithinCohort: Any
+    borrowWithinCohort:
+      policy: Never                # 本项目用 LowerPriority：只允许高优先级抢低优先级的借用
+---
+# 3. LocalQueue：用户侧的队列入口（命名空间 + 名字 = 作业 label 里的 lq-dept-a）
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: lq-dept-a
+  namespace: gpu-pool
+spec:
+  clusterQueue: cq-dept-a
+---
+# 4. PodGroup：Volcano gang 的核心，minMember=4 且 minResources 8 卡必须同时满足
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
+metadata:
+  name: demo-gang-job
+  namespace: gpu-pool
+  labels:
+    volcano.sh/job-name: demo-gang-job
+spec:
+  minMember: 4
+  minResources:
+    nvidia.com/gpu: "8"
+  queue: dept-a
+  priorityClassName: gpu-normal
+---
+# 5. Job：交给 Kueue 准入；Pod 指定 volcano 调度器，靠标签绑定上面的 PodGroup
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: demo-gang-job
+  namespace: gpu-pool
+  labels:
+    kueue.x-k8s.io/queue-name: lq-dept-a     # 写明 LocalQueue 名字，Kueue 才管它
+spec:
+  suspend: true                              # 先挂起，配额到位 Kueue 才放开
+  parallelism: 4
+  completions: 4
+  template:
+    metadata:
+      labels:
+        scheduling.volcano.sh/group-name: demo-gang-job   # gang 插件靠这一行归组
+      annotations:
+        scheduling.k8s.io/group-name: demo-gang-job       # Kueue / podgroup-controller 归组
+    spec:
+      schedulerName: volcano                 # 交给 Volcano，才会触发 gang
+      restartPolicy: Never
+      containers:
+        - name: worker
+          image: busybox:1.36
+          command: ["sh", "-c", "sleep 300"]
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+              nvidia.com/gpu: "1"
+            limits:
+              nvidia.com/gpu: "1"
+```
+
+三个容易踩的点：
+
+- **`coveredResources` 必须覆盖 Pod 真正请求的全部资源**（cpu/memory 也要写），少写 memory 会得到
+  `couldn't assign flavors to pod set main: resource memory unavailable in ClusterQueue`，作业永远进不来。
+  配额按 GPU 线性折算（cpu = 配额×4、memory = 配额×16Gi）就够用，不必精算。
+- **`suspend: true` 是准入开关**：Kueue 没准入时 Pod 一个都不会创建；如果没有它，Pod 会先被建出来再由 gang 卡住，
+  那就退回"伪排队"了。
+- **PodGroup 要先建**：Job 被准入后 Pod 立刻出现，此时若 PodGroup 不存在，Volcano 会补 `podgroup-<uid>`。
 
 ## 5. 模块 J 的三个问题（实测口径）
 

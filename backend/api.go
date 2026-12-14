@@ -15,6 +15,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -1135,6 +1136,17 @@ func (a *App) handleQueueCapability(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
 }
 
+// scaledQuantity 把「单 Pod 请求」放大成「整组最小需求」，给 PodGroup.spec.minResources 用。
+// 直接字符串相乘会算错单位（100m × 4 不是 400m 而是 0.4），所以走 Quantity。
+func scaledQuantity(v string, n int64) (string, error) {
+	q, err := resource.ParseQuantity(v)
+	if err != nil {
+		return "", err
+	}
+	q.Mul(n)
+	return q.String(), nil
+}
+
 // 提交任务：从界面造负载。原型里有这个入口，而它恰好是演示 A/D/E/F 的前置条件
 // （没有新作业就永远没有排队、借用、gang 待满足的现场）。
 // priorityClassValue 把 PriorityClass 名字解成它真正生效的数值。
@@ -1268,15 +1280,34 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	// 作业由两个对象拼成：PodGroup 定 gang 形状（Volcano 落地用），batch Job 定业务（Kueue 准入用）。
 	// PodGroup 必须比 Job 先建：Job 一旦被 Kueue 放行，Pod 会立刻出现，
 	// 那时若 PodGroup 还不存在，Volcano 会自己补一个 podgroup-<uid>，gang 语义就对不上了。
+	//
+	// 绑定方式用**标签**（`scheduling.volcano.sh/group-name`）：这是 Volcano gang 插件读的那一个，
+	// 和手写 YAML 的写法一致。注解 `scheduling.k8s.io/group-name` 同时保留——Kueue 侧的 Pod
+	// 归组与 podgroup-controller 走的是注解，两条路都指向同一个 PodGroup，不会分裂成两套 gang。
 	podAnn := map[string]interface{}{
 		"scheduling.k8s.io/group-name": body.Name,
 	}
 	if body.Zone != "" {
 		podAnn["scheduler.zoneaware.volcano.sh/preferred-zone"] = body.Zone
 	}
+	podLabels := map[string]interface{}{
+		"scheduling.volcano.sh/group-name": body.Name,
+	}
 	var nodeSelector map[string]interface{}
 	if body.Zone != "" {
 		nodeSelector = map[string]interface{}{"topology.zone": body.Zone}
+	}
+
+	// minResources = 整组最小资源需求（minAvailable × 单 Pod 请求）。
+	// gang 插件用它判断「这组到底要多少」，与 minMember 一起构成「要么一起放、要么都不放」的条件。
+	minRes := map[string]interface{}{
+		gpuResource: fmt.Sprintf("%d", body.MinAvailable*body.GPUPerPod),
+	}
+	if q, err := scaledQuantity(body.CPU, body.MinAvailable); err == nil {
+		minRes["cpu"] = q
+	}
+	if q, err := scaledQuantity(body.Memory, body.MinAvailable); err == nil {
+		minRes["memory"] = q
 	}
 
 	pg := map[string]interface{}{
@@ -1294,6 +1325,7 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		},
 		"spec": map[string]interface{}{
 			"minMember":         body.MinAvailable,
+			"minResources":      minRes,
 			"queue":             body.Queue,
 			"priorityClassName": body.PriorityCls,
 		},
@@ -1332,7 +1364,10 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 			"completions":  body.Replicas,
 			"backoffLimit": int64(0),
 			"template": map[string]interface{}{
-				"metadata": map[string]interface{}{"annotations": podAnn},
+				"metadata": map[string]interface{}{
+					"labels":      podLabels,
+					"annotations": podAnn,
+				},
 				"spec": map[string]interface{}{
 					// 落地侧：Pod 交给 Volcano 调度，并按 group-name 与 PodGroup 会合。
 					"schedulerName": "volcano",

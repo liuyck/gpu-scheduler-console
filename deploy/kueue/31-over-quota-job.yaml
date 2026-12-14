@@ -21,6 +21,8 @@ metadata:
     volcano.sh/job-name: kueue-overquota
 spec:
   minMember: 8
+  minResources:
+    nvidia.com/gpu: "16"
   queue: dept-a
   priorityClassName: gpu-normal
 ---
@@ -38,6 +40,8 @@ spec:
   backoffLimit: 0
   template:
     metadata:
+      labels:
+        scheduling.volcano.sh/group-name: kueue-overquota
       annotations:
         scheduling.k8s.io/group-name: kueue-overquota
     spec:

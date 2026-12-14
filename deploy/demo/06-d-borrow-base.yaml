@@ -19,6 +19,8 @@ metadata:
   namespace: gpu-pool
 spec:
   minMember: 1
+  minResources:
+    nvidia.com/gpu: "8"
   priorityClassName: gpu-normal
   queue: dept-a
 ---
@@ -36,6 +38,8 @@ spec:
   suspend: true
   template:
     metadata:
+      labels:
+        scheduling.volcano.sh/group-name: d-a-train
       annotations:
         scheduling.k8s.io/group-name: d-a-train
     spec:
@@ -63,6 +67,8 @@ metadata:
   namespace: gpu-pool
 spec:
   minMember: 4
+  minResources:
+    nvidia.com/gpu: "4"
   priorityClassName: gpu-normal
   queue: dept-b
 ---
@@ -80,6 +86,8 @@ spec:
   suspend: true
   template:
     metadata:
+      labels:
+        scheduling.volcano.sh/group-name: d-b-gang
       annotations:
         scheduling.k8s.io/group-name: d-b-gang
     spec:
@@ -107,6 +115,8 @@ metadata:
   namespace: gpu-pool
 spec:
   minMember: 1
+  minResources:
+    nvidia.com/gpu: "2"
   priorityClassName: gpu-normal
   queue: dept-c
 ---
@@ -124,6 +134,8 @@ spec:
   suspend: true
   template:
     metadata:
+      labels:
+        scheduling.volcano.sh/group-name: d-c-base
       annotations:
         scheduling.k8s.io/group-name: d-c-base
     spec:
@@ -153,6 +165,8 @@ metadata:
   namespace: gpu-pool
 spec:
   minMember: 4
+  minResources:
+    nvidia.com/gpu: "4"
   priorityClassName: gpu-low
   queue: dept-c
 ---
@@ -170,6 +184,8 @@ spec:
   suspend: true
   template:
     metadata:
+      labels:
+        scheduling.volcano.sh/group-name: d-c-borrow
       annotations:
         scheduling.k8s.io/group-name: d-c-borrow
     spec:
@@ -200,6 +216,8 @@ metadata:
 # 正好是 D 段要演示的「跨队列借用」。
 spec:
   minMember: 6
+  minResources:
+    nvidia.com/gpu: "6"
   priorityClassName: gpu-low
   queue: dept-a
 ---
@@ -217,6 +235,8 @@ spec:
   suspend: true
   template:
     metadata:
+      labels:
+        scheduling.volcano.sh/group-name: d-platform
       annotations:
         scheduling.k8s.io/group-name: d-platform
     spec:

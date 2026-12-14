@@ -9,6 +9,8 @@ metadata:
   namespace: gpu-pool
 spec:
   minMember: 2
+  minResources:
+    nvidia.com/gpu: "8"
   priorityClassName: gpu-normal
   queue: dept-a
 ---
@@ -26,6 +28,8 @@ spec:
   suspend: true
   template:
     metadata:
+      labels:
+        scheduling.volcano.sh/group-name: train-multimodal
       annotations:
         scheduler.zoneaware.volcano.sh/preferred-network: rdma
         scheduler.zoneaware.volcano.sh/preferred-zone: az1

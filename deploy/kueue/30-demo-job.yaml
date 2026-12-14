@@ -1,12 +1,12 @@
-# 模块 J 演示：Kueue 管准入 + Volcano 管放置，两个调度器各管一段。
+# 模块 J 演示：Kueue 管准入 + Volcano 管落地，两个调度器各管一段。
 #
 # 责任链：
 #   Job(suspend=true) ──► Kueue 生成 Workload ──► ClusterQueue 扣配额（4 Pod × 2 卡 = 8 卡）
 #                              │ admitted 后把 Job 的 suspend 改回 false
 #                              ▼
-#                        Pod 被创建（schedulerName=volcano，带 scheduling.k8s.io/group-name 注解）
+#                        Pod 被创建（schedulerName=volcano，带 group-name 标签）
 #                              ▼
-#                        与同名 PodGroup（minMember=4）会合成一个 gang
+#                        与同名 PodGroup（minMember=4、minResources 8 卡）会合成一个 gang
 #                              ▼
 #                        Volcano gang 判定：4 个 Pod 能同时放下才一起放
 #
@@ -22,7 +22,11 @@ metadata:
   labels:
     volcano.sh/job-name: kueue-infer-4p
 spec:
+  # minMember + minResources 一起构成「要么一起放、要么都不放」的条件
   minMember: 4
+  minResources:
+    # 4 Pod × 2 卡 = 8 卡；cpu/memory 不写，gang 只看 GPU 就够判定
+    nvidia.com/gpu: "8"
   queue: dept-a
   priorityClassName: gpu-normal
 ---
@@ -41,8 +45,11 @@ spec:
   backoffLimit: 2
   template:
     metadata:
+      labels:
+        # gang 插件读的是这个标签：Pod 靠它与上面的 PodGroup 会合成一个 gang
+        scheduling.volcano.sh/group-name: kueue-infer-4p
       annotations:
-        # 让 Volcano 把这 4 个 Pod 与上面的 PodGroup 会合成一个 gang
+        # 同一组信息再写一份注解：podgroup-controller 与 Kueue 的 Pod 归组看注解
         scheduling.k8s.io/group-name: kueue-infer-4p
         scheduler.zoneaware.volcano.sh/preferred-zone: az1
         scheduler.zoneaware.volcano.sh/preferred-network: rdma
