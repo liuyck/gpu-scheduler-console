@@ -388,11 +388,10 @@
         name: v.name, queue: v.queue,
         gpuPerPod: parseInt(v.gpuPerPod, 10) || 1,
         replicas: replicas, minAvailable: minAvailable
-      }).then(function (r) {
+      }).then(function () {
+        // 超额不再拒绝、也不弹窗提示：作业照常创建，会排队与否由调度器决定，
+        // 页面上队列条的 queued 和事件时间线里那条 warn 记录足够说明情况。
         window.closeModal();
-        // 超额不再拒绝：作业照常创建，只是会排队。把后端的 warning 原样转达，
-        // 否则用户会以为提交成功就一定会跑起来。
-        if (r && r.warning) window.alert('已提交，但会排队：\n\n' + r.warning);
         refresh(true);
       }).catch(function (e) { btn.disabled = false; fail(e.message); });
     });
