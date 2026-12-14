@@ -195,16 +195,19 @@ metadata:
     volcano.sh/job-name: d-platform
   name: d-platform
   namespace: gpu-pool
+# 平台填充负载：不再走 Volcano 的 default 队列（准入改由 Kueue 之后它没有对应 ClusterQueue），
+# 改成挂在 dept-a 上——dept-a 配额 8，d-a-train 已占 8，这 6 张只能从 cohort 借，
+# 正好是 D 段要演示的「跨队列借用」。
 spec:
   minMember: 6
   priorityClassName: gpu-low
-  queue: default
+  queue: dept-a
 ---
 apiVersion: batch/v1
 kind: Job
 metadata:
   labels:
-    kueue.x-k8s.io/queue-name: lq-default
+    kueue.x-k8s.io/queue-name: lq-dept-a
   name: d-platform
   namespace: gpu-pool
 spec:

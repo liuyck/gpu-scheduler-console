@@ -112,7 +112,7 @@ kubectl --kubeconfig "$KC" -n gpu-pool get job train-multimodal -o jsonpath='{.s
 
 **实现**（`deploy/demo/06-d-borrow-base.yaml` → `07-reclaim.yaml`）
 1. 铺满 24 卡：`d-a-train` 8（dept-a 满）+ `d-b-gang` 4（dept-b 满）+ `d-c-base` 2 + `d-c-borrow` 4（dept-c = 6，
-   超出自己配额的部分是从 dept-d 的空位借的）+ `d-platform` 6（default 队列）；
+   超出自己配额的部分是从 dept-d 的空位借的）+ `d-platform` 6（挂 dept-a，超出配额的 6 张从 cohort 借）；
 2. `d-reclaim` 3 卡（`gpu-urgent`，100000）进 dept-d，此刻 dept-d allocated=0 且集群 0 空闲 → **starving job**
    触发 `reclaim`/`preempt`，在 `reclaimable: true` 的队列里挑优先级最低的 Pod 收卡。
 

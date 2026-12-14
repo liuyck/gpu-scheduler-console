@@ -64,7 +64,7 @@
 | 准入层 | Kueue `v0.21.1` | CRD **只 served `v1beta2`**，写 `v1beta1` 会 List 失败 |
 | 加速卡 | 24 张假卡 | 无 Docker 构建镜像 → 二进制切 11 片塞 ConfigMap，initContainer 拼接后拉起 |
 | 优先级类 | `gpu-urgent/high/normal/low` | 100000 / 1000 / 500 / 100，PodGroup 与 Pod 都吃 |
-| 队列 | `default` + `dept-a/b/c/d` + `root` | **准入配额**在 Kueue `ClusterQueue.nominalQuota`（gpu 8/4/6/4，Σ=22 ≤ 24）；Volcano `Queue.capability` 同步成同一个数，只作**落地上限**与回收资格，不再承担准入 |
+| 队列 | `dept-a/b/c/d`（+ Volcano 自带的 `root` / `default`，控制台不展示） | **准入配额**在 Kueue `ClusterQueue.nominalQuota`（gpu 8/4/6/4，Σ=22 ≤ 24）；Volcano `Queue.capability` 同步成同一个数，只作**落地上限**与回收资格，不再承担准入 |
 
 控制台对版本差异的处理是从代码里做**能力探测**，而不是写死：Workload 按 `v1beta2 → v1beta1` 依次
 尝试，`/api/meta` 会把实际命中的 `workloadApiVersion` 回给前端；队列状态读 `status.state`
@@ -184,34 +184,39 @@ status），而且**只回写 `root`**，叶子队列（`dept-a`…）的 `spec.
 
 本项目的具体配置（集群 24 卡）：
 
-| 队列 | capability（配额） | 说明 |
+| 队列 | 配额（= capability） | 说明 |
 |---|---|---|
 | dept-a 大模型应用部 | 8 | 训练主力 |
 | dept-b 智能计算平台部 | 4 | gang 型任务（feature 流水线） |
 | dept-c 视觉检索部 | 6 | OCR/检索，经常借用 |
 | dept-d 数据平台部 | 4 | 特征/评估，被回收时的受害者或受益者 |
-| default（平台自用） | — | Volcano 内置队列。控制台把它标成 `system-default`：**不参与 borrowed/lendable 计算**，一旦有占用就直接报警（原因见下） |
 
-capability 之和 = **22**（8+4+6+4），总卡数 24。`Σcapability = 22 ≤ 24` 是这个设计的地基：部门队列之间
+**Volcano 自带的 `default` 队列不用、也不展示。** 准入交给 Kueue 之后，配额只认 `ClusterQueue`，
+而 `default` 没有对应的 ClusterQueue，它既不能承载部门配额、也给不出准入语义，留在页面上只会让人以为
+还有第五个可分配的池子。所以队列视图只出 `dept-*`（`root` 是聚合根、`default` 是兜底队列，两者都剔除），
+提交接口也只接受有 `lq-<queue>` 的部门队列。
+
+这条也顺手修掉了一个旧问题：`kueue-infer-4p` 早期没带队列注解，PodGroup 落在 `spec.queue=default`，
+8 张卡记在 default 头上、部门配额失效。现在的做法不再依赖「报警」，而是**提交时就把队列写进 PodGroup**
+（控制台建 PodGroup 时显式写 `spec.queue=<部门队列>`），default 从一开始就不会被用到。
+
+**为什么是"不展示"而不是"删掉"**：Volcano 的准入 webhook 直接拒绝删除它——
+
+```
+Error from server: admission webhook "validatequeue.volcano.sh" denied the request: `default` queue can not be deleted
+```
+
+它是 Volcano 的兜底队列（未指定队列的工作负载都会落进去），删不掉也不该删；能做的两件事都做了：
+提交链路不再往它里面投作业，控制台视图不再展示它。
+
+配额之和 = **22**（8+4+6+4），总卡数 24。`ΣnominalQuota = 22 ≤ 24` 是这个设计的地基：部门队列之间
 可以互相借，但**不可能所有部门同时吃满**，平台始终有 2 卡可用（用来跑运维/监控类作业）。
 
-**上线后实测到的一个真问题**：`kueue-infer-4p` 这个 batch Job 被 Kueue 准入后，Pod 上**没有**
-`volcano.sh/queue-name`，于是 PodGroup 落在 `spec.queue=default`，8 张卡记在 default 头上——
-**部门配额对它完全失效**。控制台因此把「default 有占用」升级为一条口径告警：
-
-```
-系统默认队列占用 8 张卡：有工作负载没绑定部门队列（Kueue 准入的 Pod 需带 volcano.sh/queue-name 注解），
-部门配额对它们不生效
-```
-
-这是「Kueue 管准入、Volcano 管配额」两套体系拼在一起时最容易漏的接缝，根治要在部署侧给 Kueue 的
-Pod 模板补队列注解，控制台这边只负责把它喊出来。
-
-**如果 capability 之和 > 集群总卡数会怎样**：不会报错，也不会崩溃，只是"许诺过热"——每个队列都以为
+**如果配额之和 > 集群总卡数会怎样**：不会报错，也不会崩溃，只是"许诺过热"——每个队列都以为
 自己最多能到 8 卡，实际只有 24 卡可分，于是先到先得，后到的队列在 `allocated` 达不到 capability 时
 表现为长时间 Pending。**这时原因不是配额不足，而是集群没有空闲卡**：控制台把它归到 `gang`
 （"整组需求 > 集群空闲"），而**不是**单列一个"集群容量"原因——早期文档曾承诺过这样一个 code，
-实际代码里从未实现，现已按实现校正。实践建议：`Σcapability ≤ 总卡数`（本项目 22/24）。
+实际代码里从未实现，现已按实现校正。实践建议：`ΣnominalQuota ≤ 总卡数`（本项目 22/24）。
 这条也是"平台有卡可用"的全部保证——不需要第二层保底份额。
 
 **borrowed / lendable 为什么要推导**：Volcano 只暴露 `allocated` 与 `deserved`，没有"借了多少"这个字段。

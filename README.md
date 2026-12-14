@@ -176,8 +176,9 @@ pwsh -File deploy/server/deploy-to-server.ps1 -Server 180.184.175.138 -Key C:\Us
 按 400/404/409 语义返回；事件按时间倒序且不再出现零值时间；Kueue Workload 有独立面板；
 原型里的「新建队列 / 提交任务 / 改配额」入口恢复并接真实写接口。
 
-顺带发现的部署侧问题（不属于控制台）：Kueue 准入的 Pod 没有带 `volcano.sh/queue-name`，
-作业落进 Volcano 的 `default` 队列，**部门配额对它完全失效**。控制台已把它显式暴露成告警。
+顺带发现的部署侧问题（不属于控制台）：Kueue 准入的 Pod 没有带队列信息，作业落进 Volcano 的 `default`
+队列，**部门配额对它完全失效**。改造后控制台提交时直接把队列写进 PodGroup，`default`/`root` 不再参与业务，
+队列视图也只展示 `dept-a/b/c/d`。
 
 ## 7. 第二轮测试（真实任务）的 14 项缺陷
 

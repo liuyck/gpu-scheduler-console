@@ -178,37 +178,30 @@ func (a *App) queueViews(s *snapshot) []apiQueue {
 		if q.Name == "root" {
 			continue
 		}
-		system := q.Name == "default"
+		// default 是 Volcano 的兜底队列：准入改由 Kueue 之后它不再承载任何部门配额
+		// （没有 ClusterQueue 与之对应，形不成准入语义），继续展示只会让人以为还有第五个可分配的池子，
+		// 所以和 root 一样不进队列视图。
+		if q.Name == "default" {
+			continue
+		}
 		v := apiQueue{
 			Name: q.Name, Dept: q.Dept, Capability: q.Capability,
 			Used: q.Allocated, Deserved: q.Deserved, Pending: q.Pending, Running: q.Running,
 			Inqueue: q.Inqueue, State: q.State, Reclaimable: q.Reclaimable, Weight: q.Weight,
-			System: system,
 		}
 		v.Role = "dept"
-		if system {
-			v.Role = "system-default"
-			if v.Dept == "" {
-				v.Dept = "平台自用（Volcano 默认队列）"
-			}
+		if v.Dept == "" {
+			v.Dept = "部门队列"
 		}
-		// 系统默认队列没有「份额」概念：它本来就不是部门配额的一部分，
-		// 把它的 allocated 算成「跨队列借用」会让 KPI 变成一句假话。
-		if !system {
-			// borrowed/lendable 以 Kueue 的 reservation 为准，而不是拿 allocated 硬减。
-			// 准入在 Kueue：reservation 是「已经占住配额」的那一刻，borrowed 是其中来自 cohort 空闲的部分。
-			// 只有超过 nominalQuota 才算借用——配额内的正常占用永远是「本队在用」。
-			// Kueue 没装或 Workload 还没建时 reservation 为 0，退回用实际占用估算，页面不至于整列空白。
-			// borrowed 的口径必须和页面上的「已用」用同一个基数，否则会出现
-			// 「已用 2、上限 4、借用 6」这种自相矛盾的一行（Kueue 的 borrowed 是预留口径，
-			// 已准入但 Pod 还卡在 gang 的作业也在里面；页面画的是真实占卡）。
-			// 所以这里只看「实际占卡 - 配额」，超额部分才是斜纹借用，和原型页面的语义一致。
-			if q.Capability > 0 && q.Allocated > q.Capability {
-				v.Borrowed = q.Allocated - q.Capability
-			}
-			if q.Capability > q.Allocated {
-				v.Lendable = q.Capability - q.Allocated
-			}
+		// borrowed/lendable 的基数必须和页面上的「已用」一致，否则会出现
+		// 「已用 2、上限 4、借用 6」这种自相矛盾的一行（Kueue 的 borrowed 是预留口径，
+		// 已准入但 Pod 还卡在 gang 的作业也在里面；页面画的是真实占卡）。
+		// 所以只用「实际占卡 - 配额」：超额部分才是斜纹借用，和原型页面的语义一致。
+		if q.Capability > 0 && q.Allocated > q.Capability {
+			v.Borrowed = q.Allocated - q.Capability
+		}
+		if q.Capability > q.Allocated {
+			v.Lendable = q.Capability - q.Allocated
 		}
 		for _, j := range s.Jobs {
 			if j.Queue == q.Name && j.Phase != "Completed" && j.Phase != "Failed" && j.Phase != "Aborted" {
@@ -382,17 +375,12 @@ func (a *App) handleOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, q := range queues {
-		if q.System {
-			continue
-		}
 		t.Borrowed += q.Borrowed
 		t.Lendable += q.Lendable
 		t.CapabilitySum += q.Capability
 	}
 	t.SnapshotAt = s.At.Format(time.RFC3339)
 
-	// 一条「口径告警」：Kueue 准入后创建的 Pod 如果没有带 volcano.sh/queue-name 注解，
-	// 会落到 Volcano 的 default 队列，部门配额对它完全失效。这不是 UI 问题，必须显式暴露。
 	warnings := append([]string{}, s.Problems...)
 
 	// 第三轮报告漏掉但更要紧的一条：`Σcapability > 集群总卡数` 会让所有队列的份额失真，
@@ -402,14 +390,6 @@ func (a *App) handleOverview(w http.ResponseWriter, r *http.Request) {
 			"队列配额之和 %d 张 > 集群总卡数 %d 张：份额（deserved）会被按比例压缩，借用/配额读数不再代表真实余量",
 			t.CapabilitySum, t.GPU))
 	}
-	for _, q := range queues {
-		if q.System && q.Used > 0 {
-			warnings = append(warnings, fmt.Sprintf(
-				"系统默认队列占用 %d 张卡：有工作负载没绑定部门队列（Kueue 准入的 Pod 需带 volcano.sh/queue-name 注解），部门配额对它们不生效",
-				q.Used))
-		}
-	}
-
 	out := map[string]interface{}{
 		"updatedAt": time.Now().Format(time.RFC3339),
 		"totals":    t,

@@ -367,7 +367,7 @@ func (w *world) addKueueJob(t *testing.T) {
 				"uid": "a12d1146-e4af-404f-9629-0e236a18a01c", "controller": true,
 			}},
 		},
-		"spec":   map[string]interface{}{"minMember": int64(1), "queue": "default", "priority": int64(0)},
+		"spec":   map[string]interface{}{"minMember": int64(1), "queue": "dept-a", "priority": int64(0)},
 		"status": map[string]interface{}{"phase": "Running", "running": int64(4)},
 	}})
 
@@ -1181,9 +1181,7 @@ func TestLocalHTTPEndpoints(t *testing.T) {
 			}
 		}
 		// 全量不变量：借用必须以 capability 为基准（原型口径），不能是 deserved。
-		if q.System {
-			continue
-		}
+		// 视图里只有部门队列（root 与 Volcano 的 default 已被剔除），所以这条对每一行都成立。
 		wantBorrow := q.Used - q.Capability
 		if wantBorrow < 0 {
 			wantBorrow = 0

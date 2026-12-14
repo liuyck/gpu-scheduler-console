@@ -113,13 +113,11 @@ func (a *App) handleWeb(w http.ResponseWriter, r *http.Request) {
 		outQ = append(outQ, webQueue{
 			Name: q.Name, Dept: q.Dept, Cap: q.Capability, Used: q.Used,
 			Lend: q.Lendable, Borrow: q.Borrowed, Queued: q.Queued,
-			State: state, System: q.System, Deserved: q.Deserved,
+			State: state, System: false, Deserved: q.Deserved,
 		})
-		if !q.System {
-			kpi.Borrowed += q.Borrowed
-			kpi.Lendable += q.Lendable
-			kpi.Capability += q.Capability
-		}
+		kpi.Borrowed += q.Borrowed
+		kpi.Lendable += q.Lendable
+		kpi.Capability += q.Capability
 	}
 
 	outJ := make([]webJob, 0, len(jobs))
@@ -206,13 +204,6 @@ func (a *App) handleWeb(w http.ResponseWriter, r *http.Request) {
 		warnings = append(warnings, fmt.Sprintf(
 			"队列配额之和 %d 张 > 集群总卡数 %d 张：份额（deserved）会被按比例压缩，借用/配额读数不再代表真实余量",
 			kpi.Capability, kpi.GPU))
-	}
-	for _, q := range queues {
-		if q.System && q.Used > 0 {
-			warnings = append(warnings, fmt.Sprintf(
-				"系统默认队列占用 %d 张卡：有工作负载没绑定部门队列（Kueue 准入的 Pod 需带 volcano.sh/queue-name 注解），部门配额对它们不生效",
-				q.Used))
-		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{

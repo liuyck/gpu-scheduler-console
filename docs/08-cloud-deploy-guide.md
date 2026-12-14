@@ -41,7 +41,7 @@ queues    : dept-a capability=8 / dept-b 4 / dept-c 6 / dept-d 4（配额只有�
 | 加速卡 | 每节点 8 张假 `nvidia.com/gpu`，集群共 24 张（`fake-gpu-plugin` DaemonSet 3/3） |
 | 调度器 | Volcano `v1.12.0`，`kubectl apply` 官方 install 清单装的（不是 helm release） |
 | 准入层 | Kueue `v0.21.1`，helm release `kueue` |
-| 队列 | `default` + `dept-a/b/c/d`（capability 8/4/6/4） |
+| 队列 | `dept-a/b/c/d`（Kueue nominalQuota 8/4/6/4；Volcano capability 同值，`default`/`root` 不参与业务） |
 | 已有工具 | kubectl、helm、make、curl、python3 |
 | 当时缺的工具 | docker、go、git、kind（决定了首次部署只能走「交叉编译 + 二进制」方案，见 §3） |
 | 现已补齐（09:50） | git 2.34.1、go 1.23.4、docker 29.10.2 + buildx 0.39.1 + compose 5.8.1、kind 0.31.0，详见 §9 |

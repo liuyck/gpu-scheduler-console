@@ -160,7 +160,7 @@ kubectl -n gpu-pool get pods -l job-name=kueue-infer-4p                    # 4 �
 | 层 | 对象 | 命名 | 归属 |
 |---|---|---|---|
 | 准入 | `ClusterQueue` / `LocalQueue` | `cq-dept-a` / `lq-dept-a`（`cq-<queue>` / `lq-<queue>`） | Kueue |
-| 放置 | `Queue`（`scheduling.volcano.sh/v1beta1`） | `dept-a/b/c/d`、`default` | Volcano |
+| 放置 | `Queue`（`scheduling.volcano.sh/v1beta1`） | 只用 `dept-a/b/c/d`；Volcano 自带的 `default`/`root` 不参与业务 | Volcano |
 
 映射关系是很直白的一一对应：作业上写 `kueue.x-k8s.io/queue-name=lq-dept-a` 进 Kueue，
 PodGroup 上写 `spec.queue=dept-a` 进 Volcano；两者由控制台在提交时一起写入，所以不存在"同名撞上"的猜测。

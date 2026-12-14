@@ -1,5 +1,6 @@
-# 模块 E 的前置：把 24 卡里的 22 卡占掉，只留 2 张空闲卡。
-# 基线（01-baseline）占用 16 卡，这里再补 6 卡的平台填充负载 → 空闲 2 卡。
+# 模块 E 的前置：把卡基本占满，只留 2 张空闲卡。
+# 基线（01-baseline）之后再用这条 6 卡的填充负载把水位推高；不再使用 Volcano 的 default 队列
+# （准入由 Kueue 判，default 没有对应 ClusterQueue），改挂 dept-a：配额 8、基线已占 2，正好用它补满。
 apiVersion: scheduling.volcano.sh/v1beta1
 kind: PodGroup
 metadata:
@@ -10,13 +11,13 @@ metadata:
 spec:
   minMember: 6
   priorityClassName: gpu-low
-  queue: default
+  queue: dept-a
 ---
 apiVersion: batch/v1
 kind: Job
 metadata:
   labels:
-    kueue.x-k8s.io/queue-name: lq-default
+    kueue.x-k8s.io/queue-name: lq-dept-a
   name: platform-fill-6
   namespace: gpu-pool
 spec:
