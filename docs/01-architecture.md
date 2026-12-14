@@ -1,39 +1,66 @@
 # 01 · 架构与资源账本
 
+> 本文档按 **2026-12-14 的实际集群环境**（k3s 云主机 + 已部署 console）核对过一遍：拓扑、版本基线、
+> 数据源、原因分类器顺序、写操作清单都以代码与实机为准。部署过程见 `08`，踩坑见 `09`。
+
 ## 1. 目标与边界
 
 做的是**一个能对账的控制台**，不是又一个示意图：
 
 - 界面上每个数字都能在集群里找到出处（`kubectl` 一条命令就能对上）；
 - 原型里有、而真实系统里不存在的字段，要么用可解释的推导替代并标注，要么明确砍掉（见 `02-prototype-gaps.md`）；
-- 三个手动干预（置顶 / 驱逐 / 冻结）必须写真实 API，刷新后状态要能自证。
+- 手动干预（置顶 / 驱逐 / 冻结解冻 / 新建队列 / 改配额 / 提交作业）必须写真实 API，刷新后状态要能自证。
 
 边界（作业明确不要求的）：不做登录/多租户审批流、不做像素级还原、不自己实现调度器（用 Volcano）。
 
-## 2. 部署拓扑
+## 2. 部署拓扑（按实机环境写，不是按 design 理想态）
+
+线上跑的就是这一套：**一台云主机上既有 k3s 集群、又有控制台**。控制台不是 mock，它每 2 秒读一次
+这个 apiserver，页面上每一个数字都能在集群里 `kubectl` 到。
 
 ```
-                 ┌──────────────────────────── kind: gpu-pool ────────────────────────────┐
-                 │ control-plane                                                            │
-                 │  ├─ kube-system/fake-gpu-plugin (DaemonSet) ── 注册 nvidia.com/gpu ×8     │
-                 │  ├─ volcano-system: volcano-scheduler（自建镜像，含 zoneaware）            │
-                 │  │                 volcano-controllers / volcano-admission                │
-                 │  └─ kueue-system: kueue-controller-manager                                │
-                 │                                                                          │
-                 │  worker-1  topology.zone=az1  network.class=rdma   nvidia.com/gpu: 8      │
-                 │  worker-2  topology.zone=az1  network.class=tcp    nvidia.com/gpu: 8      │
-                 │  worker-3  topology.zone=az2  network.class=rdma   nvidia.com/gpu: 8      │
-                 └──────────────────────────────────────────────────────────────────────────┘
-                                     ▲ kubeconfig
-                 ┌───────────────────┴────────────────────┐
-                 │ gpu-console（Go 单二进制，内嵌前端）     │  :8080
-                 │  snapshot 循环 2s → 视图模型 → HTTP API │
-                 └────────────────────────────────────────┘
+        公网 http://180.184.175.138:8080/
+                    │
+   ┌────────────────┴───────────────────────────── 云主机 k3s-server（2C/8G, Ubuntu 22.04）──┐
+   │                                                                                      │
+   │  gpu-console（systemd: gpu-console.service，-addr 0.0.0.0:8080）                      │
+   │   └─ /etc/gpu-console/kubeconfig（k3s admin，600）                                     │
+   │                                                                                      │
+   │  k3s v1.37.3+k3s1 / containerd 2.3.7，1 server + 2 agent                              │
+   │   ├─ k3s-server  topology.zone=az1  network.class=rdma   nvidia.com/gpu: 8            │
+   │   ├─ work01      topology.zone=az1  network.class=tcp    nvidia.com/gpu: 8            │
+   │   └─ work02      topology.zone=az2  network.class=rdma   nvidia.com/gpu: 8            │
+   │                                                                                      │
+   │  命名空间：                                                                            │
+   │   ├─ kube-system   fake-gpu-plugin (DaemonSet 3/3，注册 24 张假 nvidia.com/gpu)         │
+   │   ├─ volcano-system volcano-scheduler v1.12.0（**官方镜像**）/ controllers / admission │
+   │   ├─ kueue-system   kueue-controller-manager v0.21.1（helm release）                   │
+   │   └─ gpu-pool       业务作业 + 4 个部门 Queue                                          │
+   └──────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-为什么控制台跑在宿主机而不是集群里：面试环境只有一台机器，跑在宿主机可以直接用 kind 的 kubeconfig，
-少一层镜像构建与 Service 暴露；要上集群时把 `_build/console` 打进镜像、换 `-kubeconfig` 为 in-cluster 即可
-（`main.go` 已支持：不传 `-kubeconfig` 就走 in-cluster）。
+和「理想设计」的三处事实差异，文档与汇报都按实况说：
+
+| 项 | 设计里写的 | 实机是 | 影响 |
+|---|---|---|---|
+| 调度器镜像 | 自建 `volcano-scheduler:v1.12.0-zoneaware` | 官方 `docker.io/volcanosh/vc-scheduler:v1.12.0`，tiers 里**没有** `zoneaware` | 模块 H 只有设计证据，见 `09` §7 |
+| 集群搭建 | `make up`（docker + kind 现场造） | 服务器上没有 docker/go/git，且有既有 k3s → 只部署控制台本体 | 集群侧一行没动，`08` §3 有取舍理由 |
+| 控制台位置 | 宿主机跑 `:8080` | systemd 托管在服务器上，公网 `:8080` | 无鉴权写接口直接暴露，见 `09` §9 |
+
+### 2.1 版本基线（这张表比任何截图都重要）
+
+| 组件 | 实际版本 | 关键细节 |
+|---|---|---|
+| K8s | k3s `v1.37.3+k3s1` | containerd 2.3.7；kubeconfig 内地址是 `127.0.0.1:6443`，证书 SAN 不含公网 IP |
+| 调度器 | Volcano `v1.12.0` | `kubectl apply` 官方 install 清单（非 helm release） |
+| 准入层 | Kueue `v0.21.1` | CRD **只 served `v1beta2`**，写 `v1beta1` 会 List 失败 |
+| 加速卡 | 24 张假卡 | 无 Docker 构建镜像 → 二进制切 11 片塞 ConfigMap，initContainer 拼接后拉起 |
+| 优先级类 | `gpu-urgent/high/normal/low` | 100000 / 1000 / 500 / 100，PodGroup 与 Pod 都吃 |
+| 队列 | `default` + `dept-a/b/c/d` + `root` | capability 8/4/6/4，guarantee 4/2/3/2，Σ = 22 ≤ 24 |
+
+控制台对版本差异的处理是从代码里做**能力探测**，而不是写死：Workload 按 `v1beta2 → v1beta1` 依次
+尝试，`/api/meta` 会把实际命中的 `workloadApiVersion` 回给前端；队列状态读 `status.state`
+（v1.12 起 `spec.state` 已从 CRD 移除）。
 
 ## 3. 数据流
 
@@ -41,21 +68,30 @@
 k8s API ──(每 2s)──► kube.go: snapshot()
                       ├─ nodes           : allocatable/used 卡数、labels（zone/net/revocable）
                       ├─ pods            : schedulerName、nodeName、GPU request、owner
-                      ├─ volcano Queue   : spec(capability/guarantee/weight/reclaimable/state) + status(allocated/deserved)
+                      ├─ volcano Queue   : spec(capability/guarantee/weight/reclaimable) + status(allocated/deserved/state)
                       ├─ VolcanoJob      : tasks/minAvailable/priorityClassName/queue
-                      ├─ PodGroup        : minMember、phase、conditions（真正的调度侧状态）
-                      ├─ kueue Workload  : 准入结果（QuotaReserved/Admitted）
-                      └─ scheduler Pods  : 调度器是否存活 + 版本
+                      ├─ batch/v1 Job    : Kueue 准入的那类作业（suspend → Pending）
+                      ├─ PodGroup        : minMember、phase、conditions，按 ownerReferences 归并到宿主 Job
+                      ├─ kueue Workload  : status.admission（clusterQueue / podSetAssignments → 已分配卡数）
+                      └─ scheduler Pods  : 调度器存活 + 镜像 tag 反推版本
                               │
-                              ├─► reason.go: explain(job)   → 四类原因 + 证据
-                              ├─► events.go: diff(prev,cur) → 变化事件（环形缓冲 400 条）
-                              └─► api.go: 视图模型（queue/job/node 三层）→ JSON
+                              ├─► reason.go: explain(job)   → 八类原因 + 证据（见 §5）
+                              ├─► events.go: diff(prev,cur) → 变化事件（倒序，环形缓冲 400 条）
+                              └─► api.go: 视图模型（queue/job/node/workload 四层）→ JSON
                                                              │
                                           前端 index.html ◄──┘ 3s 轮询 /api/*
 ```
 
-**为什么用轮询而不是 watch/informer**：控制台是只读展示 + 低频写操作，2 秒全量快照的实现复杂度和
-一致性成本都低于维护一堆 informer；40 个 Pod 的规模下这份开销可以忽略（对象数增长时先改 informer，再谈调大周期）。集群规模上千时需要改成
+**任务的身份以「宿主 Job」为准**，这是实机踩过坑之后定下来的规则：
+
+- VolcanoJob 与 batch Job 才算任务；PodGroup 只提供 gang 信息与优先级，**不单独成条目**；
+- PodGroup 找宿主看 `ownerReferences(kind=Job)`；Pod 找宿主依次看 `volcano.sh/job-name` →
+  `job-name` → `ownerReferences`。Kueue 的 Pod 只带 `job-name`，少走这一路就会出现
+  「Pod 在跑、任务 0 卡」；
+- 副本数、单 Pod 卡数、绑定节点、运行/排队 Pod 数**一律从 Pod 实算**，不从 `minMember` 反推。
+
+**为什么用轮询而不是 watch/informer**：控制台是只读展示 + 低频写操作，2 秒全量快照的复杂度与一致性
+成本都低于维护一堆 informer；实机规模（3 节点、几十个 Pod）这份开销可以忽略。集群规模上千时需要改成
 informer + 增量聚合，这是明确的演进点。
 
 ## 4. 资源账本：Volcano 队列字段到底什么关系
@@ -79,10 +115,22 @@ informer + 增量聚合，这是明确的演进点。
 | dept-b 智能计算平台部 | 4 | 2 | gang 型任务（feature 流水线） |
 | dept-c 视觉检索部 | 6 | 3 | OCR/检索，经常借用 |
 | dept-d 数据平台部 | 4 | 2 | 特征/评估，被回收时的受害者或受益者 |
-| default（平台自用） | — | — | Volcano 内置队列，放平台填充负载；**刻意不建第 5 个部门队列**，避免破坏"4 个队列"的要求 |
+| default（平台自用） | — | — | Volcano 内置队列。控制台把它标成 `system-default`：**不参与 borrowed/lendable 计算**，一旦有占用就直接报警（原因见下） |
 
 capability 之和 = 22 < 24，剩 2 卡留给 default。这样设计的好处是：部门队列之间可以互相借，
 但**不可能所有部门同时吃满**，平台始终有 2 卡可用（用来跑运维/监控类作业）。
+
+**上线后实测到的一个真问题**：`kueue-infer-4p` 这个 batch Job 被 Kueue 准入后，Pod 上**没有**
+`volcano.sh/queue-name`，于是 PodGroup 落在 `spec.queue=default`，8 张卡记在 default 头上——
+**部门配额对它完全失效**。控制台因此把「default 有占用」升级为一条口径告警：
+
+```
+系统默认队列占用 8 张卡：有工作负载没绑定部门队列（Kueue 准入的 Pod 需带 volcano.sh/queue-name 注解），
+部门配额对它们不生效
+```
+
+这是「Kueue 管准入、Volcano 管配额」两套体系拼在一起时最容易漏的接缝，根治要在部署侧给 Kueue 的
+Pod 模板补队列注解，控制台这边只负责把它喊出来。
 
 **如果 capability 之和 > 集群总卡数会怎样**：不会报错，也不会崩溃，只是"许诺过热"——每个队列都以为
 自己最多能到 8 卡，实际只有 24 卡可分，于是先到先得，后到的队列在 `allocated` 达不到 capability 时
@@ -102,38 +150,60 @@ lendable = max(deserved - allocated, 0)     # 我应得但没用满 → 可被�
 
 ## 5. 排队原因分类器
 
-`backend/reason.go` 按固定优先级判定，先命中先返回，每条都带 `evidence` 列表（前端弹窗直接展示）：
+`backend/reason.go` 按固定优先级判定，先命中先返回，每条都带 `evidence` 列表（前端弹窗直接展示）。
+下面是**代码里的真实顺序**（评审修过一轮，早期文档写的四条已经不准）：
 
-0. **已调度**：任务已经在跑（`phase=Running` 或 `running >= minMember`）→ 直接给"已调度"，不参与排队归因。
-   这一条必须排在最前：否则队列一冻结，正在跑的任务也会被标成"队列冻结"，把"冻结不影响已运行任务"讲反；
-1. **队列冻结**：`Queue.spec.state == Closed` → 新任务进不了 enqueue，与资源无关；
-2. **亲和性不满足**：`nodeSelector` / nodeAffinity 在现有节点里**没有任何候选**（逐节点匹配后统计候选数 = 0）；
-3. **gang 无法满足**：`minMember × 每 Pod 卡数 > 集群空闲卡数`，或单节点最大可容纳 Pod 数 < minMember；
-4. **配额不足**：`queue.status.allocated >= capability`（含其他队列已借走的份额）；
-5. 都没命中 → `Waiting`（等待下一轮调度，通常是碎片导致的短暂等待）。
+| # | Code | 结论 | 判定 |
+|---|---|---|---|
+| 0 | `orphan` | 无宿主 PodGroup | `ownerReferences` 里找不到 `kind=Job`，副本/卡数无从反算 |
+| 0.1 | `suspend` | Kueue 准入等待 | `kind=Job` 且 `phase=Pending` 且 Pod 数为 0：准入前根本没 Pod 可调度 |
+| 1 | `running` | 已调度 | `phase=Running` 或 `running >= minMember` |
+| 2 | `frozen` | 队列冻结 | `status.state ∈ {Closed, Closing}`（`Unknown` 不算，新建队列还没补状态） |
+| 3 | `affinity` | 亲和性不满足 | 逐节点匹配后候选数为 0 |
+| 4 | `gang` | Gang 无法满足 | 整组 `minMember × 卡数` 超过集群空闲，或单节点放不下这么多 Pod |
+| 5 | `quota` | 配额不足 | `allocated + 整组需求 > capability` |
+| 6 | `waiting` | 资源等待 | 其余情况，通常是碎片导致的短暂等待 |
 
-顺序是有讲究的：冻结和亲和性是**确定性不可调度**，gang 和配额是**容量问题**，先报确定性原因才不会让人
-去扩容。另外分类器会读 `PodGroup.status.conditions` 的 reason/message 作为佐证——Volcano 自己给出的
-原因优先于我们的推断，推断只用来补"为什么"。
+几个顺序是有讲究的：
+
+- **`running` 必须在 `frozen` 之前**：冻结只拦新任务入队，放反了就会出现「队列一冻结，正在跑的任务被标
+  成队列冻结」，恰好把要演示的语义讲反（这个 bug 早期版本真有）。
+- **`suspend` 必须在 `gang`/`quota` 之前**：Kueue 还没准入时 Pod 都不存在，去算 gang 是在解释一个
+  不存在的调度过程。
+- **配额按整组比，不按单 Pod**：6 Pod × 1 卡塞进 `capability=4` 的队列，第一个 Pod 放得进去、整组永远
+  放不进去——这才是配额不足的真实形态。
+- 分类器会读 `PodGroup.status.conditions` 与 k8s Event 的 reason/message 作为佐证，Volcano 自己给出的
+  原因优先于我们的推断。
 
 ## 6. 事件时间线
 
-Volcano 没有事件流 API，所以时间线由三路合并（每条事件都带 `source` 标注来源，前端用不同颜色区分）：
+Volcano 没有事件流 API，时间线由多路合并（每条带 `source`，前端用不同颜色区分），**按时间倒序插入**：
 
 | source | 来源 | 例子 |
 |---|---|---|
-| `console-diff` | 每轮快照与上一轮 diff | "train-llm-01 从 Pending 变为 Running"、"dept-c 的 allocated 6→3" |
-| `k8s-event` | 原生 `events.k8s.io`（限定 namespace + involvedObject） | "FailedScheduling: 0/4 nodes are available…" |
-| `volcano-condition` | PodGroup/Queue 的 condition 变化 | "Unschedulable: queue resource not enough" |
-| `console-action` | 本控制台发起的写操作 | "把 g-low-2 置顶到 gpu-urgent" |
+| `console-diff` | 每轮快照与上一轮 diff | "train-llm-01 从 Pending 变为 Running"、"dept-c 已分配 6 → 3 张卡" |
+| `k8s-event` | 原生 `events.k8s.io`（限定 namespace + involvedObject） | "FailedScheduling: 0/3 nodes are available…" |
+| `volcano-condition` | PodGroup condition 变化 | "Unschedulable: queue resource not enough" |
+| `kueue-status` | Workload 准入状态变化 | "Workload job-kueue-infer-4p-… Admitted" |
+| `console-action` | 本控制台发起的写操作 | "被手动置顶，优先级提升到 gpu-urgent（100000）" |
 
-控件侧的三个写操作也走真实 API（`docs/03` 的 G 段有完整对照）：
+时间统一走 `eventTime()`：`lastTimestamp → firstTimestamp → eventTime → creationTimestamp` 依次取第一个
+非零值。早期版本直接格式化 `lastTimestamp`，k8s 里时有时无，于是时间线出现 `1/1/1 08:05:43` 这种
+零值时间（评审 P1-2）。
+
+控件侧的写操作全部走真实 API，没有一条是"只改前端"（`docs/03` 的 G 段有完整对照）：
 
 | 操作 | 真实动作 | 为什么这样做 |
 |---|---|---|
-| 置顶 | patch `PodGroup.spec.priority` + `VolcanoJob.spec.priorityClassName` | 只改前端排序没有任何意义；Volcano 每轮 session 会按优先级重排 |
-| 驱逐 | 删除该作业的 Pod（label `volcano.sh/job-name`） | 由 VolcanoJob controller 重建 Pod 并重新排队，等价于运维手工"踢一下" |
-| 冻结 | patch `Queue.spec.state = Closed` | 这是 Volcano 原生语义：拦新任务，不动已在跑的 |
+| 置顶 | patch `PodGroup.spec.priority` +（VolcanoJob 时）`spec.priorityClassName` | 只改前端排序没有意义；Volcano 每轮 session 按优先级重排 |
+| 驱逐 | 删除该作业的 Pod（`volcano.sh/job-name` 与 `job-name` 两种标签都查） | 由控制器重建并重新排队；没有 Pod 可删时返回 409，不报假成功 |
+| 冻结 / 解冻 | patch `Queue.status.state`（v1.12 起 `spec.state` 已移除） | 原生语义：拦新任务，不动已在跑的 |
+| 新建队列 | `POST /api/queues` | 部门名进 annotation（label 值必须 ASCII，真 apiserver 会拒绝中文） |
+| 改配额 | `POST /api/queues/{name}/capability` | 用实时 Get 校验存在性，避免刚建的队列还没进快照就 404 |
+| 提交作业 | `POST /api/jobs`（VolcanoJob） | 校验队列存在且非冻结、`1 ≤ replicas ≤ 256`、`1 ≤ gpuPerPod ≤ 8`、`minAvailable ≤ replicas` |
+
+错误语义统一：参数非法 400、对象不存在 404、状态冲突（队列冻结 / 无 Pod 可删）409、
+真实故障 500。评审抓到过 `{"state":"Bogus"}` 被原样写进集群（200），现在有白名单。
 
 ## 7. 卡位（slot）模型
 
@@ -152,10 +222,16 @@ Volcano 没有事件流 API，所以时间线由三路合并（每条事件都�
 （点任务看详情、点队列看配额）但数据结构全部替换为 API 返回。`//go:embed web` 打包进单二进制，
 所以部署时只有一个文件。
 
-## 9. 失败与降级
+## 9. 失败与降级（都是实机上真见过的场景）
 
-- **快照失败**（apiserver 不可达 / RBAC 不足）：保留上一份快照继续服务，顶部 banner 显示错误时间和原因，
-  不返回空数据（空数据会被误读成"集群空了"）。
-- **写操作失败**：把 API 返回的错误原样透出到前端 toast，同时在事件流里记一条 `err`，不做乐观更新。
-- **Kueue 未安装**：`Workloads` 为空时不影响其它功能，只在 J 段相关视图显示"未检测到 Kueue"。
-- **Volcano 未安装**：Queue/PodGroup 相关接口返回空集合并提示，避免整个控制台挂掉。
+- **apiserver 不可达**（云主机被回收、安全组变动、控制台先于集群启动）：首个快照拿不到时接口返回
+  **503** `{"error":"集群快照尚未就绪: …"}`，页面顶部显示原因，而不是渲染一片 0。**不会**伪造空数据——
+  空数据会被读成"集群空了"。已有快照之后再断连，则继续用上一份快照服务并标注采集时间。
+  本轮排查就是这么定位的：`Test-NetConnection 180.184.175.138:6443 → False`，503 是集群没了，不是代码坏了。
+- **写操作失败**：错误原样透出到前端 toast，事件流记一条，不做乐观更新；`deleted=0` 这种"看起来成功"
+  的情况按 409/500 处理。
+- **Kueue 未安装 / CRD 只有 v1beta1**：Workload 列表为空或降级到 v1beta1，不影响其它功能；
+  `/api/meta` 会暴露实际命中的 `workloadApiVersion`。
+- **Volcano 未安装**：Queue/PodGroup 相关接口返回空集合并提示，整个控制台不挂。
+- **历史遗留脏数据**（节点重启导致 `Failed`/`Unknown` 的 Job 与 Pod）：控制台照实显示，并给出正确归因
+  （`suspend` / `NotEnoughResources`），不替用户清理集群资源——那是用户资产（见 `09` §8）。

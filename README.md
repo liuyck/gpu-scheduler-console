@@ -3,6 +3,11 @@
 把 `Scheduler.zip` 里的原型（index.html + README）做成**数据全部来自真实集群**的调度控制台：
 Go 后端每 2 秒抓一次 K8s/Volcano 状态，前端只渲染后端给的数字；**原型 index.html 一行没改**。
 
+> **实际在跑的环境不是 kind**：控制台已经部署到一台云主机的既有 k3s 集群（3 节点 × 8 张假卡、Volcano
+> v1.12.0、Kueue v0.21.1），`http://180.184.175.138:8080/` 直接可访问。真实拓扑与版本基线见
+> `docs/01-architecture.md` §2，部署过程见 `docs/08`，踩坑见 `docs/09`。
+> 下面 `make up` 是给**没有现成集群**的人准备的一键复现路径。
+
 配套一套可复现的演示环境：kind 起 3 个 worker + 自研假 GPU device plugin（每台 8 卡）+ Volcano（含自研
 `zoneaware` 调度插件）+ Kueue，跑完作业 README 里的 A~J 十个模块。
 
@@ -113,6 +118,20 @@ Scheduler/                  原始作业包（index.html + README.md），只读
 - 版本锁定：Volcano `v1.12.0`（源码 + 镜像 + chart 三者对齐），Kueue 清单按 **`v1beta2`** 写
   （Kueue 0.10 之后只 served 该版本；老集群若只有 `v1beta1` 需回改，字段结构一致），
   K8s 由 kind 决定（1.31）。插件与 scheduler 版本强耦合，升级要走 `VOLCANO_VERSION=x.y.z make plugin` 重新编译验证。
+
+---
+
+## 5.1 云服务器部署（控制台接入既有 k3s 集群）
+
+控制台已部署到 `180.184.175.138`（k3s 3 节点 / 24 张假卡 / Volcano 1.12.0 / Kueue 0.21.1），
+入口 `http://180.184.175.138:8080/`，systemd 托管，二进制 `/opt/gpu-console/bin/console`。
+这条路不走 `make up`（目标机没有 docker/go，且集群已存在），只部署控制台本体：
+
+```powershell
+pwsh -File deploy/server/deploy-to-server.ps1 -Server 180.184.175.138 -Key C:\Users\24410\Downloads\gpu.pem
+```
+
+完整步骤、验证清单、运维命令见 **`docs/08-cloud-deploy-guide.md`**，踩坑记录见 **`docs/09-deploy-issues.md`**。
 
 ---
 
