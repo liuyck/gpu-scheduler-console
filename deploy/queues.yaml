@@ -1,17 +1,20 @@
-# 4 个部门队列：capability 是硬上限（8/4/6/4），guarantee 是保底份额。
+# 4 个部门队列：capability 就是配额（8/4/6/4），没有第二层「保底」。
 # 24 张卡（3 节点 × 8 卡）的集群里，capability 之和 22 卡，留 2 卡给平台自用队列（default）。
 # 「空闲份额可被借用、出借方提交任务时按 reclaimable 回收」在 scripts/demo.sh 的 D 段演示。
 #
 # 语义速查：
-#   capability  —— 队列能分配到的上限（含借用）；超过就只排队，不越界
-#   guarantee   —— 保底；回收时不会把队列打到 guarantee 以下。注意 schema 是 {resource: {...}}
+#   capability  —— 这个队列的配额（硬上限，含借来的卡）；超过就只排队，不越界
+#   reclaimable —— 本队列超出应得份额的部分是否允许被别的队列回收；true 才能把卡收回来
 #   deserved    —— proportion 插件算出的当前应得份额，写在 spec.deserved（不是 status！）
-#   reclaimable —— 本队列超出 deserved 的部分是否允许被别的队列回收
 #   weight      —— 集群空闲时按权重分账
 #
-# 两个真实集群上踩过的坑（v1.12 CRD 实测）：
-#   1) Queue.spec.guarantee 是对象 {resource: {nvidia.com/gpu: 4}}，直接写
-#      guarantee: {nvidia.com/gpu: 4} 会被 apiserver 当作 unknown field 丢掉（只在 apply 时告警）；
+# 为什么不设 guarantee：配额只要一个数字就够用。capability 负责隔离（谁也不能超），
+# Σcapability ≤ 集群总卡数负责平台侧永远有卡可用，reclaimable 负责把已发出的卡收得回来；
+# 再叠一层 guarantee 会变成「保底 + 借用」两套账，页面和运维都得同时理解两套规则。
+#
+# 真实集群上踩过的坑（v1.12 CRD 实测）：
+#   1) 历史上写过 spec.guarantee 是对象 {resource: {nvidia.com/gpu: 4}}，平铺写法会被
+#      apiserver 当 unknown field 丢掉（只在 apply 时告警）——本项目已不用这个字段；
 #   2) metadata.labels 的值必须是 ASCII slug，部门中文名放在 annotation 上。
 ---
 apiVersion: scheduling.volcano.sh/v1beta1
@@ -25,9 +28,6 @@ metadata:
 spec:
   weight: 1
   reclaimable: true
-  guarantee:
-    resource:
-      nvidia.com/gpu: 4
   capability:
     nvidia.com/gpu: 8
 ---
@@ -42,9 +42,6 @@ metadata:
 spec:
   weight: 1
   reclaimable: true
-  guarantee:
-    resource:
-      nvidia.com/gpu: 2
   capability:
     nvidia.com/gpu: 4
 ---
@@ -59,9 +56,6 @@ metadata:
 spec:
   weight: 1
   reclaimable: true
-  guarantee:
-    resource:
-      nvidia.com/gpu: 3
   capability:
     nvidia.com/gpu: 6
 ---
@@ -76,8 +70,5 @@ metadata:
 spec:
   weight: 1
   reclaimable: true
-  guarantee:
-    resource:
-      nvidia.com/gpu: 2
   capability:
     nvidia.com/gpu: 4

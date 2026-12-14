@@ -1,13 +1,18 @@
 # 模块 D 第二段：回收（reclaim）。
 #
-# 此时集群 24 卡已满：dept-c 占了 6 卡（guarantee 只有 3），dept-d 是 0 卡（guarantee 2）。
+# 此时集群 24 卡已满：dept-c 占 6 卡（它的配额上限），dept-d 是 0 卡。
 # dept-d 提交 3 卡作业后：
-#   - dept-d 低于 guarantee 的那 2 卡，Volcano 会通过 reclaim action 从
-#     「可回收（reclaimable=true）且超出 guarantee」的队列里抢回来（这里就是 dept-c）
+#   - dept-d 自己的配额（4 卡）还空着，但集群没有物理空闲卡 → 它是 starving 状态，
+#     Volcano 会用 reclaim action 从「可回收（reclaimable=true）」的队列里把卡抢回来
 #   - 抢回来之后如果还有空闲，dept-d 可以继续借用（借到 capability 4 为止）
 #
-# 期望：dept-c 的 d-c-borrow 被逐出若干 Pod（job 内 Pod 被打散），
-#       dept-d 的 d-reclaim 拿到 3 卡开始 Running，allocated 从 6 掉到 3 附近。
+# 这就是为什么不需要 guarantee：要保证「新来的队列能拿到卡」，靠的是 reclaimable，
+# 而不是给每个队列再加一层保底份额。
+#
+# 期望（实测）：d-reclaim 三个 Pod 拿到卡并 Running；Volcano 在可回收队列里挑优先级最低的 Pod 收卡，
+# 这一轮实际被驱逐的是 d-a-train-worker-0（dept-a 的 8 卡整 Pod，回退到 Pending）、
+# d-c-borrow-worker-3（dept-c 6→5）、d-platform-worker-1（default 6→5），dept-d 0→3。
+# 具体收谁取决于当轮 victim 选择，方向性结论是「dept-d 往上走、有人往下走」。
 #
 # 这是「借出去 → 收回来」的完整往返，两端都能在控制台的队列条和事件时间线里看到。
 apiVersion: batch.volcano.sh/v1alpha1

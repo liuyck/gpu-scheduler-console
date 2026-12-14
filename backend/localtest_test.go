@@ -457,8 +457,9 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 		frozen[q] = true
 	}
 
-	// 队列 status：allocated 由「已经放好的 Pod」反推（Pending 任务不占额度），
-	// deserved 取 guarantee（保底），这样 dept-a 的 borrowed 会自然出现，正好验证推导逻辑。
+	// 队列 status：allocated 由「已经放好的 Pod」反推（Pending 任务不占额度）。
+	// deserved 不再由测试夹具编（以前拿 guarantee 兜底）：真实集群里 proportion 只回写 root，
+	// 叶子队列本来就是空的，留着 0 才是真实现场。
 	alloc := map[string]int64{}
 	gpuOf := map[string]int64{}
 	queueOf := map[string]string{}
@@ -473,11 +474,6 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 	for _, q := range w.queues {
 		name := q.GetName()
 		_ = unstructured.SetNestedField(q.Object, alloc[name], "status", "allocated", gpuResource)
-		deserved := nestedInt64(q.Object, "spec", "guarantee", "resource", gpuResource)
-		if deserved == 0 {
-			deserved = nestedInt64(q.Object, "spec", "guarantee", gpuResource)
-		}
-		_ = unstructured.SetNestedField(q.Object, deserved, "spec", "deserved", gpuResource)
 		state := "Open"
 		if frozen[name] {
 			state = "Closed"
@@ -643,9 +639,9 @@ func TestLocalBaselineScenario(t *testing.T) {
 		t.Fatalf("队列数应为 4，实际 %d", len(s.Queues))
 	}
 	qa, _ := findQueue(s, "dept-a")
-	if qa.Capability != 8 || qa.Guarantee != 4 || qa.Allocated != 8 || qa.Deserved != 4 {
-		t.Fatalf("dept-a 读错了：cap=%d guarantee=%d allocated=%d deserved=%d（应 8/4/8/4）",
-			qa.Capability, qa.Guarantee, qa.Allocated, qa.Deserved)
+	if qa.Capability != 8 || qa.Allocated != 8 || qa.Deserved != 0 {
+		t.Fatalf("dept-a 读错了：cap=%d allocated=%d deserved=%d（应 8/8/0，叶子队列本就没有 deserved）",
+			qa.Capability, qa.Allocated, qa.Deserved)
 	}
 	if qa.Dept != "大模型应用部" {
 		t.Fatalf("dept-a 部门标签丢失：%q", qa.Dept)
@@ -971,13 +967,13 @@ func TestLocalAPISemantics(t *testing.T) {
 	}
 
 	// 新建队列 / 改配额 / 提交任务：原型里被移除的三个入口要能真的写进集群
-	if code, body := post("/api/queues", `{"name":"dept-e","dept":"新业务部","capability":4,"guarantee":2}`); code != 200 {
+	if code, body := post("/api/queues", `{"name":"dept-e","dept":"新业务部","capability":4}`); code != 200 {
 		t.Fatalf("新建队列失败 %d（%v）", code, body)
 	}
 	if code, _ := post("/api/queues", `{"name":"dept-e","capability":4}`); code != 409 {
 		t.Fatalf("重复建队列应 409，实际 %d", code)
 	}
-	if code, _ := post("/api/queues/dept-e/capability", `{"capability":6,"guarantee":3}`); code != 200 {
+	if code, _ := post("/api/queues/dept-e/capability", `{"capability":6}`); code != 200 {
 		t.Fatalf("改配额失败 %d", code)
 	}
 	if code, body := post("/api/jobs", `{"name":"demo-a","queue":"dept-e","replicas":2,"gpuPerPod":1,"minAvailable":2}`); code != 200 {

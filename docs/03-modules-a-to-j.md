@@ -85,7 +85,7 @@ kubectl --kubeconfig "$KC" -n volcano-system logs deploy/volcano-scheduler --tai
 
 ## C · 4 个队列、配额 8/4/6/4、超额只排队 【✅ 实机】
 
-**实现**：`deploy/queues.yaml`（`capability` 硬上限 + `guarantee` 保底 + `reclaimable: true` + `weight: 1`）。
+**实现**：`deploy/queues.yaml`（`capability` 就是配额 + `reclaimable: true` + `weight: 1`，没有第二层保底）。
 基线负载让 dept-a 正好用满 8 卡，然后提交一个 8 卡新作业。
 
 **验证**
@@ -106,21 +106,29 @@ kubectl --kubeconfig "$KC" -n gpu-pool get podgroup train-multimodal -o yaml | g
 
 **实现**（`deploy/demo/06-d-borrow-base.yaml` → `07-reclaim.yaml`）
 1. 铺满 24 卡：`d-a-train` 8（dept-a 满）+ `d-b-gang` 4（dept-b 满）+ `d-c-base` 2 + `d-c-borrow` 4（dept-c = 6，
-   超出 guarantee 3 的 3 卡就是"借来的"）+ `d-platform` 6（default 队列）；
-2. `d-reclaim` 3 卡进 dept-d（它此刻 allocated=0，低于 guarantee=2）→ **starving job** 触发 `reclaim` action，
-   从 `reclaimable=true` 且超出 guarantee 的 dept-c 收卡。
+   超出自己配额的部分是从 dept-d 的空位借的）+ `d-platform` 6（default 队列）；
+2. `d-reclaim` 3 卡（`gpu-urgent`，100000）进 dept-d，此刻 dept-d allocated=0 且集群 0 空闲 → **starving job**
+   触发 `reclaim`/`preempt`，在 `reclaimable: true` 的队列里挑优先级最低的 Pod 收卡。
+
+**注意**：没有 guarantee 之后，reclaim 的受害者不是"只从某个固定队列收"。实测这一轮被驱逐的
+是 `d-a-train-worker-0`（dept-a 的 8 卡整 Pod）、`d-c-borrow-worker-3`（dept-c）、`d-platform-worker-1`（default）——
+因为它们的 `priorityClassName` 都是 `gpu-normal`，Volcano 在可回收队列里按优先级平票选择。
+`d-a-train` 要求 8 卡连续，被抢走 1 张后只能整体回到 Pending；dept-c 从 6 掉到 5、default 从 6 掉到 5、
+dept-d 从 0 升到 3，`d-reclaim` 三个 Pod 全部 Running 之后回收动作才停。
 
 **验证**
 ```bash
 bash scripts/demo.sh d
-kubectl --kubeconfig "$KC" get queue                       # 回收前 dept-c 6 / dept-d 0；回收后 dept-c 3 / dept-d 3
+kubectl --kubeconfig "$KC" get queue                       # 回收前 dept-a 8 / dept-c 6 / default 6 / dept-d 0
+                                                           # 回收后 dept-d 3，被收的队列各降一些
 kubectl --kubeconfig "$KC" -n gpu-pool get pods -l volcano.sh/job-name=d-c-borrow
 # 期望：部分 Pod 被删（Terminating），d-reclaim 起来
 ```
-控制台事件时间线会同时出现三类记录：dept-c 的 Pod 被驱逐、dept-d 从 Pending→Running、队列 allocated 变化。
+控制台事件时间线会同时出现三类记录：被回收队列的 Pod 被驱逐、dept-d 从 Pending→Running、队列 allocated 变化。
 
-**边界**：具体回收几个 Pod 取决于 Volcano 当轮的 victim 选择与 job 的 `minAvailable`，
-所以脚本打印**实际值**而不是断言固定数字；文档里只承诺"dept-c 的 allocated 下降、dept-d 上升"这一方向性结论。
+**边界**：具体回收几个 Pod、从哪个队列收，取决于 Volcano 当轮的 victim 选择与各 job 的 `minAvailable`/优先级，
+所以脚本打印**实际值**而不是断言固定数字；文档只承诺方向性结论——**dept-d 从 0 往上走、集群里有人往下走**。
+要让"只收某一个队列"成立，得给它配更低的 PriorityClass，而不是靠 guarantee。
 
 ---
 

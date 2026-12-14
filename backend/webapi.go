@@ -40,9 +40,6 @@ type webQueue struct {
 	State    string `json:"state"`
 	System   bool   `json:"system"`
 	Deserved int64  `json:"deserved"`
-	// Guar 是 spec.guarantee 的卡数。页面「改配额」要把当前保底值回填进表单，
-	// 否则一次提交就会把它写成 0——那是改配额顺带清空保底，不能靠前端猜。
-	Guar int64 `json:"guar"`
 }
 
 type webJob struct {
@@ -116,7 +113,7 @@ func (a *App) handleWeb(w http.ResponseWriter, r *http.Request) {
 		outQ = append(outQ, webQueue{
 			Name: q.Name, Dept: q.Dept, Cap: q.Capability, Used: q.Used,
 			Lend: q.Lendable, Borrow: q.Borrowed, Queued: q.Queued,
-			State: state, System: q.System, Deserved: q.Deserved, Guar: q.Guarantee,
+			State: state, System: q.System, Deserved: q.Deserved,
 		})
 		if !q.System {
 			kpi.Borrowed += q.Borrowed

@@ -26,7 +26,7 @@ totals    : {"gpu":24,"used":0,"free":24,"nodes":3,"cardsPerNode":8,
              "utilization":0,"queuedJobs":1,"queuedGpu":16,"borrowed":0,"lendable":11}
 scheduler : {"name":"volcano","version":"docker.io/volcanosh/vc-scheduler:v1.12.0",
              "pods":["volcano-scheduler-78877db545-2mqcc(ready=true)"],"healthy":true}
-queues    : dept-a capability=8 guarantee=4 / dept-b 4·2 / dept-c 6·3 / dept-d 4·2
+queues    : dept-a capability=8 / dept-b 4 / dept-c 6 / dept-d 4（配额只有一个数字）
 ```
 
 ---

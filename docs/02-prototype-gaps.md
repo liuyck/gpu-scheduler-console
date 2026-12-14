@@ -49,7 +49,7 @@
 | `JOBS[].min` | 只有数字，没有对应实体 | 映射到 `PodGroup.spec.minMember`（真实对象），详情页可直接 `kubectl get podgroup` 核对 |
 | `QUEUES[].state` | 只有"正常" | 映射到队列 `status.state ∈ {Open, Closed}`（v1.12 起 `spec.state` 已从 CRD 移除），冻结时前端整条变灰并标注"冻结中" |
 | `QUEUES[].queued` | 手填数字 | 由快照统计：`State ∈ {Pending, Preempted}` 的作业数（含 Kueue 里 `suspend` 的 batch Job），整组需求求和进 `queuedGpu` |
-| `QUEUES[].borrow/lend` | 假设存在该字段 | 按 `allocated vs deserved` 推导，标「推导」；**v1.12 的 proportion 只回写 `root` 的 `spec.deserved`，叶子队列为空，此时用 `guarantee` 兜底**（真集群实测，见 `docs/06`） |
+| `QUEUES[].borrow/lend` | 假设存在该字段 | 按 `allocated` 与 `capability` 推导，标「推导」；**只有超过配额上限才算借用**（真集群实测，见 `docs/06`） |
 | `EVENTS[].t` | 固定字符串时间 | 真实时间戳（快照 diff / 原生 Event / console-action 三源合并） |
 | `NODES[].model` | "Ascend 910B 64G" 写在数据里 | 从节点 label `node.kubernetes.io/instance-type` 取，取不到就显示 `-`（假卡环境里我们打了 `gpu-node-8x`） |
 
@@ -68,9 +68,9 @@
    空闲"），不单独立类、也不混进"配额不足"。不单独立类的理由：这个状态的处置动作和 gang 完全一样
    （等卡，不是等配额），单列只会让状态机多一个语义重叠的分支；要让用户看出差别，靠 `evidence`
    里的「集群空闲 N 张 / 整组需要 M 张」这行字，而不是再加一个 code。
-4. **guarantee 之和超发更危险**：guarantee 是 reclaim 的下界，`Σguarantee > 总卡数` 意味着至少有一个队列的
-   保底永远无法兑现，reclaim 会陷入"抢了又被抢回去"的振荡。
-5. 本项目的配置：`Σcapability = 22 ≤ 24`，`Σguarantee = 11 ≤ 24`，剩 2 卡给 `default`（平台自用）。
+4. 本项目不设第二层保底（`spec.guarantee`）：配额就是 capability 一个数字，
+   `Σcapability = 22 ≤ 24` 已经保证平台始终有 2 卡可用，回收侧由 `reclaimable: true` 兜住。
+   硬要再叠一层保底，只会多出"配额 4 保底 2 到底能跑几个"这类问题。
 
 ## 6. 原型元素 × 实现对照（页面级，评审可逐行打勾）
 
@@ -104,7 +104,7 @@
 
 - **"借用中"的准确读法**：`allocated > capability` 的部分才算借用，和原型一致（`cap=8 / used=10 → 借用 2`），
   占用条上这一段画斜纹。不能用 `allocated − deserved` 算：v1.12 的 proportion 只回写 `root` 的 `spec.deserved`，
-  叶子队列为空时回落 `guarantee`，会把"配额内正常占用"误报成借用（`dept-a` 用 4/8 也会显示借用 4）。
+  叶子队列常年为空，拿任何"份额"字段兜底都会把"配额内正常占用"误报成借用（`dept-a` 用 4/8 也会显示借用 4）。
   Volcano 不记录"从哪个队列借的"，所以只能推导、不能当事实。
 - **"卡位 #N"**：K8s 没有物理 GPU index 的语义，序号由"按 Pod 名排序后顺序占位"生成，只用于人读，
   不能拿去和 `nvidia-smi` 的 GPU 编号对照。

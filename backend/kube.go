@@ -127,10 +127,11 @@ type jobInfo struct {
 }
 
 type queueInfo struct {
-	Name        string
-	Dept        string
+	Name string
+	Dept string
+	// Capability 是这个队列的配额度（硬上限，含借来的卡）。本项目不用 spec.guarantee：
+	// 配额只有一个数字，平台侧的卡靠 Σcapability ≤ 集群总卡数 + reclaimable 来控制。
 	Capability  int64
-	Guarantee   int64
 	Allocated   int64
 	Deserved    int64
 	Reclaimable bool
@@ -374,13 +375,8 @@ func queueFrozen(state string) bool {
 func parseQueue(item *unstructured.Unstructured) queueInfo {
 	q := queueInfo{Name: item.GetName(), State: "Unknown", Weight: 1}
 	q.Capability = nestedInt64(item.Object, "spec", "capability", gpuResource)
-	// Queue.spec.guarantee 在 v1.12 的 schema 里是 {resource: {<resource>: 数量}}，
-	// 直接写 guarantee: {nvidia.com/gpu: 4} 会被 apiserver 当 unknown field 丢掉，
-	// 所以这里先按新结构读，再退回平铺写法兼容老版本。
-	q.Guarantee = nestedInt64(item.Object, "spec", "guarantee", "resource", gpuResource)
-	if q.Guarantee == 0 {
-		q.Guarantee = nestedInt64(item.Object, "spec", "guarantee", gpuResource)
-	}
+	// 不读 spec.guarantee：本项目只用一个数字表达配额（capability），
+	// 平台侧的保底由「Σcapability ≤ 集群总卡数」+ reclaimable 保证，不需要再叠一层保底份额。
 	q.Weight = nestedInt64(item.Object, "spec", "weight")
 	if q.Weight == 0 {
 		q.Weight = 1

@@ -304,14 +304,15 @@
     formModal('新建队列', [
       { key: 'name', label: '队列名', placeholder: '小写字母 / 数字 / -，如 dept-f' },
       { key: 'dept', label: '归属部门（可留空）', placeholder: '如 推荐系统部' },
-      { key: 'capability', label: 'capability（硬上限，张卡）', value: '4', numeric: true, hint: '1..1024；超出上限的作业会排队，不会拒绝' },
-      { key: 'guarantee', label: 'guarantee（保底，张卡）', value: '0', numeric: true, hint: '0..capability；0 表示不设保底' }
+      {
+        key: 'capability', label: 'capability（配额，张卡）', value: '4', numeric: true,
+        hint: '1..1024。这就是配额本身：配额内可跑满，超额只排队；配额之和不超过集群总卡数，平台才总有卡可用'
+      }
     ], '创建队列', function (v, btn) {
       btn.disabled = true;
       api('POST', '/api/queues', {
         name: v.name, dept: v.dept,
-        capability: parseInt(v.capability, 10) || 0,
-        guarantee: parseInt(v.guarantee, 10) || 0
+        capability: parseInt(v.capability, 10) || 0
       }).then(function () { window.closeModal(); refresh(true); })
         .catch(function (e) { btn.disabled = false; fail(e.message); });
     });
@@ -323,15 +324,13 @@
     if (!q) return;
     formModal('修改 ' + name + ' 的配额', [
       {
-        key: 'capability', label: 'capability（硬上限，张卡）', value: String(q.cap), numeric: true,
+        key: 'capability', label: 'capability（配额，张卡）', value: String(q.cap), numeric: true,
         hint: '当前 ' + q.cap + ' 张，已用 ' + q.used + ' 张；改小到已用量以下不会驱逐正在跑的作业，但新作业会排队'
-      },
-      { key: 'guarantee', label: 'guarantee（保底，张卡）', value: String(q.guar == null ? 0 : q.guar), numeric: true }
+      }
     ], '保存', function (v, btn) {
       btn.disabled = true;
       api('POST', '/api/queues/' + encodeURIComponent(name) + '/capability', {
-        capability: parseInt(v.capability, 10) || 0,
-        guarantee: parseInt(v.guarantee, 10) || 0
+        capability: parseInt(v.capability, 10) || 0
       }).then(function () { window.closeModal(); refresh(true); })
         .catch(function (e) { btn.disabled = false; fail(e.message); });
     });

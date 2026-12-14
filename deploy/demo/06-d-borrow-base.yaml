@@ -3,10 +3,13 @@
 # 只为本段服务的一套负载，和 01-baseline 的区别是不含 dept-d 的 feature-store：
 #   d-a-train    dept-a  8 卡  （capability 8，占满）
 #   d-b-gang     dept-b  4 卡  （capability 4，占满）
-#   d-c-base     dept-c  2 卡  （guarantee 3，还没到保底）
-#   d-c-borrow   dept-c  4 卡  （合计 6 = capability 6，其中 3 卡是「借来的」）
+#   d-c-base     dept-c  2 卡  （capability 6，还空 4）
+#   d-c-borrow   dept-c  4 卡  （合计 6 = capability 6，正好占满自己的配额）
 #   d-platform   default 6 卡  （平台自用队列的填充负载，把集群剩余 6 卡吃干净）
 # 合计 24 卡 → dept-d 一个 Pod 都排不上，这就是后一段要 reclaim 的背景。
+#
+# 注：dept-c 这 6 卡是「填满自己配额 + 借用别人的空位」两段：本段不区分谁借给谁——
+# Volcano 也不记录来源，控制台按「超出自己 capability 的部分才算借用」展示。
 apiVersion: batch.volcano.sh/v1alpha1
 kind: Job
 metadata:
@@ -85,8 +88,8 @@ spec:
                   memory: 128Mi
                   nvidia.com/gpu: 2
 ---
-# 这一段就是「借」：dept-c 已有 2 卡、guarantee 3 卡，再要 4 卡后
-# 会超过自己的保底 3 卡，多出来的部分来自集群空闲容量（Volcano proportion 允许）。
+# dept-c 已有 2 卡，自己的 capability 是 6，再要 4 卡正好占到配额上限；
+# 集群这 4 卡的物理位置来自别的队列此刻没用满的部分，这就是"借"。
 apiVersion: batch.volcano.sh/v1alpha1
 kind: Job
 metadata:

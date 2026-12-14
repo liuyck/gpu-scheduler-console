@@ -52,7 +52,7 @@ Windows 也行，是新环境「先确认代码没问题」的第一道关口。
 | 调度器 CrashLoop，日志 `plugin zoneaware not found` | `kubectl -n volcano-system get deploy volcano-scheduler -o jsonpath='{.spec.template.spec.containers[0].image}'` | 用了官方镜像。`make plugin` 后 `up.sh` 会自动替换镜像；手工修：`kubectl -n volcano-system set image deploy/volcano-scheduler '*=gpu-console/volcano-scheduler:v1.12.0-zoneaware'` |
 | 队列全 Pending，`kubectl get queue` 看不到 allocated | `kubectl -n volcano-system logs deploy/volcano-scheduler \| grep -i error` | 常见是 scheduler 配置里 actions 缺 `enqueue`，或 Queue 处于 Closed；控制台 F 段会直接告诉你原因 |
 | 控制台 503 / 白屏 | `.run/console.log`、`curl -s localhost:8080/api/meta` | 后端拿不到快照：kubeconfig 路径错或 RBAC 不足；后端会保留上一次快照并在页面顶部报错 |
-| `demo.sh d` 没看到 reclaim | `kubectl -n gpu-pool get vcjob d-reclaim -o yaml \| grep -A3 status` | 确认 `d-reclaim` 所在队列**低于 guarantee**（这是 reclaim 的触发条件）；若 dept-d 已达到 guarantee，需要人为把 `d-c-*` 之外的空闲吃掉 |
+| `demo.sh d` 没看到 reclaim | `kubectl -n gpu-pool get vcjob d-reclaim -o yaml \| grep -A3 status` | 确认 `d-reclaim` 确实是 starving（PodGroup 有 `Unschedulable`，且集群没有物理空闲卡）；再看被回收队列是否 `reclaimable: true` |
 | TDM 段驱逐不动 | `kubectl -n volcano-system logs deploy/volcano-scheduler \| grep -i tdm` | 检查窗口是否真的过期（改 configmap 后必须重启 scheduler）、`tdm.evict.period` 是否过大、Pod 是否带 `preemptable` |
 | Kueue 作业一直 suspend | `kubectl -n gpu-pool describe workload <name>` | 配额不足（正常排队）或 `LocalQueue` 名字写错；`kubectl get clusterqueue cq-gpu-platform -o yaml` 看 `status` |
 
@@ -62,7 +62,7 @@ Windows 也行，是新环境「先确认代码没问题」的第一道关口。
   （kubelet 会更新 allocatable，不会漂移）。
 - **加节点**：改 `deploy/kind/cluster.yaml` 的 nodes 列表，注意同步 `topology.zone` / `network.class`
   和集群总卡数；`Σcapability ≤ 总卡数` 这条约束要重新核一遍。
-- **改队列配额**：`deploy/queues.yaml` 里 `capability` / `guarantee`；改完 `kubectl apply`，
+- **改队列配额**：`deploy/queues.yaml` 里只改 `capability`（这就是配额）；改完 `kubectl apply`，
   Volcano 下一轮 session 生效（约 1s），已在跑的作业不会被立刻驱逐。
 - **改插件权重**：`deploy/volcano/scheduler-configmap.yaml` 的 `zoneaware.zoneWeight/networkWeight`，
   改完 `kubectl -n volcano-system rollout restart deploy/volcano-scheduler`。

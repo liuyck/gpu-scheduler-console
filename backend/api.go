@@ -105,7 +105,6 @@ type apiQueue struct {
 	Name        string `json:"name"`
 	Dept        string `json:"dept"`
 	Capability  int64  `json:"capability"`
-	Guarantee   int64  `json:"guarantee"`
 	Used        int64  `json:"used"`
 	Deserved    int64  `json:"deserved"`
 	Borrowed    int64  `json:"borrowed"`
@@ -181,7 +180,7 @@ func (a *App) queueViews(s *snapshot) []apiQueue {
 		}
 		system := q.Name == "default"
 		v := apiQueue{
-			Name: q.Name, Dept: q.Dept, Capability: q.Capability, Guarantee: q.Guarantee,
+			Name: q.Name, Dept: q.Dept, Capability: q.Capability,
 			Used: q.Allocated, Deserved: q.Deserved, Pending: q.Pending, Running: q.Running,
 			Inqueue: q.Inqueue, State: q.State, Reclaimable: q.Reclaimable, Weight: q.Weight,
 			System: system,
@@ -196,14 +195,10 @@ func (a *App) queueViews(s *snapshot) []apiQueue {
 		// borrowed/lendable 不是 Volcano 直接暴露的字段，这里按**配额上限**推导，
 		// 口径与原型保持一致：只有「已用 > capability」才算借用（原型里 dept-a cap=8 used=10 → 借用 2）。
 		//
-		// 为什么不能用 deserved 当基准：真实集群（v1.12 实测）proportion 只把 deserved 回写到 root 队列，
-		// 叶子队列的 deserved 常年是空的；拿 guarantee 兜底会把「配额内正常占用」也算成借用，
+		// 为什么不能拿 deserved 当基准：真实集群（v1.12 实测）proportion 只把 deserved 回写到 root 队列，
+		// 叶子队列的 deserved 常年是空的；一旦拿「份额」兜底，配额内的正常占用就会被算成借用，
 		// 于是 dept-a 明明没超额也显示「借用 4 张」——这正是要纠正的口径错误。
-		deserved := q.Deserved
-		if deserved == 0 {
-			deserved = q.Guarantee
-		}
-		v.Deserved = deserved
+		// deserved 现在只作为集群回写的参考值原样透出，不参与任何推导。
 		// 系统默认队列没有「份额」概念：它本来就不是部门配额的一部分，
 		// 把它的 allocated 算成「跨队列借用」会让 KPI 变成一句假话。
 		if !system {
@@ -911,12 +906,16 @@ func (a *App) handleQueueState(w http.ResponseWriter, r *http.Request) {
 }
 
 // 新建队列：原型里的入口，演示「配额从哪来」比只读展示更有说服力。
+//
+// 配额只有一个数字：capability。不再设置 spec.guarantee——保底是第二层预算，
+// 一旦和 capability 并存就有「保底 + 借用」两套账，页面和运维都要同时理解两套规则。
+// 平台侧要保证有卡可用，靠的是 Σcapability ≤ 集群总卡数（配额之和不超过物理卡）+
+// 每个队列默认 reclaimable=true，需要时能把它占的卡收回来。
 func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 	body := struct {
 		Name        string `json:"name"`
 		Dept        string `json:"dept"`
 		Capability  int64  `json:"capability"`
-		Guarantee   int64  `json:"guarantee"`
 		Weight      int64  `json:"weight"`
 		Reclaimable *bool  `json:"reclaimable"`
 	}{}
@@ -930,10 +929,6 @@ func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Capability <= 0 || body.Capability > 1024 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "capability 必须是 1..1024 的整数（单位：张卡）"})
-		return
-	}
-	if body.Guarantee < 0 || body.Guarantee > body.Capability {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "guarantee 必须在 0..capability 之间"})
 		return
 	}
 	if body.Weight <= 0 {
@@ -954,9 +949,6 @@ func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 			"weight":      body.Weight,
 			"reclaimable": reclaimable,
 			"capability":  map[string]interface{}{gpuResource: fmt.Sprintf("%d", body.Capability)},
-			"guarantee": map[string]interface{}{
-				"resource": map[string]interface{}{gpuResource: fmt.Sprintf("%d", body.Guarantee)},
-			},
 		},
 	}
 	meta := map[string]interface{}{"name": body.Name}
@@ -978,20 +970,24 @@ func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.events.add(Event{Time: time.Now(), Level: "info", Kind: "action", Subject: body.Name,
-		Message: fmt.Sprintf("新建队列 <b>%s</b>：capability=%d 张，guarantee=%d 张", body.Name, body.Capability, body.Guarantee),
+		Message: fmt.Sprintf("新建队列 <b>%s</b>：capability=%d 张，reclaimable=%v", body.Name, body.Capability, reclaimable),
 		Meta:    "操作来源：控制台；Queue 创建后由 Volcano 控制器补 status", Source: "console-action"})
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "name": body.Name})
 }
 
-// 改配额：capability 是硬上限，改它等价于重新划隔离边界
+// 改配额：capability 是硬上限，改它等价于重新划隔离边界。
+// 只认 capability 一个字段——没有第二层「保底」，改配额就是改配额。
 func (a *App) handleQueueCapability(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	body := struct {
 		Capability *int64 `json:"capability"`
-		Guarantee  *int64 `json:"guarantee"`
 	}{}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || (body.Capability == nil && body.Guarantee == nil) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "至少提供 capability 或 guarantee"})
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Capability == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "需要 capability（正整数，单位：张卡）"})
+		return
+	}
+	if *body.Capability <= 0 || *body.Capability > 1024 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "capability 必须是 1..1024 的整数"})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
@@ -1005,26 +1001,12 @@ func (a *App) handleQueueCapability(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	patch := map[string]interface{}{"spec": map[string]interface{}{}}
-	spec := patch["spec"].(map[string]interface{})
-	if body.Capability != nil {
-		if *body.Capability <= 0 || *body.Capability > 1024 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "capability 必须是 1..1024 的整数"})
-			return
-		}
-		spec["capability"] = map[string]interface{}{gpuResource: fmt.Sprintf("%d", *body.Capability)}
-	}
-	if body.Guarantee != nil {
-		cap := cur.Capability
-		if body.Capability != nil {
-			cap = *body.Capability
-		}
-		if *body.Guarantee < 0 || *body.Guarantee > cap {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "guarantee 必须在 0..capability 之间"})
-			return
-		}
-		spec["guarantee"] = map[string]interface{}{"resource": map[string]interface{}{gpuResource: fmt.Sprintf("%d", *body.Guarantee)}}
-	}
+	// 同时把历史队列上可能残留的 spec.guarantee 抹掉：旧版本创建队列时写过这个字段，
+	// 只改代码不管集群，会让「配额只有一个数字」这句话在集群侧站不住。
+	patch := map[string]interface{}{"spec": map[string]interface{}{
+		"capability": map[string]interface{}{gpuResource: fmt.Sprintf("%d", *body.Capability)},
+		"guarantee":  nil,
+	}}
 	b, _ := json.Marshal(patch)
 	if _, err := a.cluster.dyn.Resource(gvrQueue).Patch(ctx, name, types.MergePatchType, b, metav1.PatchOptions{}); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -1034,13 +1016,7 @@ func (a *App) handleQueueCapability(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	msg := fmt.Sprintf("队列 <b>%s</b> 配额已修改", name)
-	if body.Capability != nil {
-		msg += fmt.Sprintf("：capability %d → %d 张", cur.Capability, *body.Capability)
-	}
-	if body.Guarantee != nil {
-		msg += fmt.Sprintf("；guarantee → %d 张", *body.Guarantee)
-	}
+	msg := fmt.Sprintf("队列 <b>%s</b> 配额已修改：capability %d → %d 张", name, cur.Capability, *body.Capability)
 	a.events.add(Event{Time: time.Now(), Level: "warn", Kind: "action", Subject: name,
 		Message: msg, Meta: "操作来源：控制台；capability 是硬上限，调小不会驱逐已在跑的 Pod", Source: "console-action"})
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})

@@ -50,9 +50,9 @@ func testSnapshot() *snapshot {
 			{Name: "n3", GPU: 8, UsedGPU: 8, Ready: true, Zone: "az2", Network: "rdma"},
 		},
 		Queues: []queueInfo{
-			{Name: "dept-a", Capability: 8, Guarantee: 4, Allocated: 8, Deserved: 6, State: "Open"},
-			{Name: "dept-c", Capability: 6, Guarantee: 3, Allocated: 6, Deserved: 6, State: "Open"},
-			{Name: "dept-d", Capability: 4, Guarantee: 2, Allocated: 0, Deserved: 2, State: "Closed"},
+			{Name: "dept-a", Capability: 8, Allocated: 8, Deserved: 6, State: "Open"},
+			{Name: "dept-c", Capability: 6, Allocated: 6, Deserved: 6, State: "Open"},
+			{Name: "dept-d", Capability: 4, Allocated: 0, Deserved: 2, State: "Closed"},
 		},
 	}
 }

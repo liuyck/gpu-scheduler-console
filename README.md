@@ -110,8 +110,9 @@ K8s 对象长什么样。细节见 `docs/01-architecture.md` §9。
 
 - **已经在真集群上实机验证过**：用一台真实的 k3s 三节点集群（3 × 2C/8G，原生 0 张卡）装了 Volcano
   1.12.0、投送 24 张假 `nvidia.com/gpu`，把 A/B/C/D/E/F/G/J 逐段跑通，并抓到 4 个只在真 apiserver 面前
-  才会暴露的 bug（label 中文取值、`spec.guarantee` 嵌套结构、`deserved` 在 `spec` 且叶子队列不回写、
-  队列关闭从 `spec.state` 搬到 `status.state`）。完整记录见 **`docs/06-live-cluster-verification.md`**。
+  才会暴露的 bug（label 中文取值、`deserved` 在 `spec` 且叶子队列不回写、队列关闭从 `spec.state`
+  搬到 `status.state`、`spec.guarantee` 的嵌套写法）。完整记录见 **`docs/06-live-cluster-verification.md`**。
+  注：`spec.guarantee` 最终没有进设计——配额只保留 `capability`，见 `docs/01` §4。
 - **两个模块只在设计层面成立、没有实机证据**：H（`zoneaware` 需要自建 scheduler 镜像，验证环境没有
   Docker/镜像仓库）和 I（TDM，启用时的时间窗会与演示时刻冲突，会把 az1 两台直接关掉）。
   这两块有代码、有构建脚本、有本地逻辑自测，但汇报时不应说成"已验证"。
