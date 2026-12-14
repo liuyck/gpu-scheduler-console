@@ -42,7 +42,8 @@ backend/                    Go 后端（单二进制，内嵌前端）
   api.go                    视图模型 + HTTP handler（置顶/驱逐/冻结 + 新建队列/改配额/提交作业）
   reason.go                 八类排队原因分类器（带证据链）
   events.go                 事件时间线（快照 diff + 原生 Event 归并）
-  web/index.html            真实数据前端（未修改原型文件）
+  webapi.go                 GET /api/web：把快照翻译成原型页面的字段形状
+  web/index.html            原型页面本身（只把示意数组换成轮询 /api/web）
 deploy/
   kind/cluster.yaml         1 control-plane + 3 worker，打 topology.zone / network.class 标签
   fake-gpu/                 假加速卡 device plugin（DaemonSet，每节点 8 个 nvidia.com/gpu）
@@ -92,6 +93,14 @@ Scheduler/                  原始作业包（index.html + README.md），只读
    （PodGroup gang + 节点空闲卡）。作业被 Kueue 准入不代表能跑起来——Pod 创建后可能长期 Pending；
    反过来，Volcano 队列满了 Kueue 也不会知道。两者的错位、以及在什么场景该用谁，见
    `docs/04-kueue-and-tdm.md`。
+
+**页面与数据的分界**：页面就是原型 `index.html`——CSS、markup、五张卡片的 DOM、`render*` 函数一行没改，
+唯一动过的是那一处 `<script>`：把写死的示意数组换成 3 秒轮询 `GET /api/web`。后端 `webapi.go` 负责把集群
+快照翻译成原型自己的字段形状（`QUEUES{name,dept,cap,used,lend,borrow,queued,state}`、
+`JOBS{name,queue,gpu,pods,min,prio,state,node,time,reason}`、`NODES{name,model,zone,net,slots[]}`、
+`EVENTS{t,lv,msg,meta}`、`kpi`、`warnings`），所以前端不需要知道 K8s 对象长什么样。
+`/api/overview|jobs|…` 这套自描述接口仍保留，供脚本与追问使用；两套接口共用同一份快照，不会各查一遍集群。
+细节见 `docs/01-architecture.md` §9。
 
 ---
 

@@ -76,21 +76,26 @@
 
 §4 只对了字段。原型真正要交的是"5 个页面 + 每页的追问"，所以这张表按**控件**列，而不是按字段列。
 
+页面本身直接使用原型 `index.html`（只换掉写死的示意数组，改为 3s 轮询 `GET /api/web`），所以下表里的
+"实现位置"大多落在后端字段翻译（`backend/webapi.go`）与少量必须接线的 `id`/`onclick` 上。
+
 | 原型元素 | 原型要求 | 实现位置 | 数据来源 | 证据 / 备注 |
 | --- | --- | --- | --- | --- |
-| 总览 KPI「跨队列借用中」 | 反映真实借用 | `index.html` 卡片 + `api.go` `totals.borrowed` | `Σ max(allocated − capability, 0)` | `01` §4；与原型同口径：**只有超过配额上限才算借用**，占用条超出部分画斜纹 |
-| 总览 KPI「排队中（等待 N 张卡）」 | 等待卡数 = 未运行作业的整组需求 | `totals.queuedGpu` | 各作业 `minMember × gpuPerPod` 求和（不含已运行部分） | `01` §4/§5 |
-| 总览 KPI「利用率」 | used / 总卡数 | `totals.utilization` | 节点侧 `allocatable` 与已绑定 Pod 的 GPU 之和 | 实机 8/24 = 0.333 |
-| 队列页 借出 / 借入 两列 | 区分方向 | 前端标「推导」 | 同上公式的正负两侧 | `01` §4 |
-| 队列页 改配额 / 新建队列 | 内联编辑 | `POST /api/queues/{name}/capability`、`POST /api/queues` | 直写 Queue CR | `07` P2-1；实机建过 `dept-e` 再删掉 |
-| 队列页 冻结 / 解冻 | 一键切换 | `POST /api/queues/{name}/state` | `status.state ∈ {Open, Closed, Closing}` | `07` P0-4（非法值现在 400） |
-| 任务页 4 类排队原因 | 可下钻到证据 | `reason.go` 8 类 | Queue / Pod / PodGroup / Workload 快照 | `01` §5；弹窗同时显示 `evidence` 与 PodGroup conditions |
-| 任务页 置顶 / 驱逐 | 真写 API | `/priority`、`/evict` | patch PodGroup + 删 Pod | `03` G 段（含一次真实抢占） |
-| 任务页 详情 | 能看到 Pod / 节点 / 条件 | `GET /api/jobs/{ns}/{name}` | 与列表同一套视图模型 + conditions | `07` P1-6 |
-| 节点页 卡位 4 态图例 | 空闲 / 已分配 / 预留 / 故障 | 砍掉「预留」，保留 3 态 | Pod 绑定结果 | `07` P2-5；图例已同步 |
+| 顶栏 scheduler chip + 快照时间 | 显示调度器与数据新鲜度 | `#schedChip` / `#chipUpdated` | `/api/web` `scheduler` / `snapshotAt` | 每 3s 刷新，时间取快照采集时刻而非浏览器当前时间 |
+| 总览 KPI「总加速卡 / 已分配 / 排队中 / 跨队列借用中」 | 4 个真实数字 | `#kpiTotal｜kpiUsed｜kpiQueued｜kpiBorrowed` | `kpi` 对象 | 脚注同原型，内容换真实口径（利用率、合计等待卡数、可借出余额） |
+| 队列占用条 | 配额内实心、借用画斜纹 | `renderBars()`（原型函数，未改） | `queues[].used/cap/borrow` | `01` §4；`borrow = max(0, used − cap)`，**只有超配额才算借用** |
+| 总览「配额关系」说明块 | 讲清 capability 与借用的关系 | `#quotaFlow` 由 JS 填充 | `queues` 聚合后的 Σcapability | Σcapability > 总卡数时常驻顶部告警条 `#dataBanner` |
+| 总览 KPI「排队中（等待 N 张卡）」 | 等待卡数 = 未运行作业的整组需求 | `kpi.queuedGpu` | 各作业 `minMember × gpuPerPod` 求和（不含已运行部分） | `01` §4/§5 |
+| 队列页 借出 / 借入 两列 | 区分方向 | `queues[].lend / borrow` | 同上公式的正负两侧 | `01` §4 |
+| 队列页 改配额 / 新建队列 | 内联编辑 | `editQuota()` / `newQueue()` → `POST /api/queues/{name}/capability`、`POST /api/queues` | 直写 Queue CR | `07` P2-1；实机建过 `dept-e` 再删掉 |
+| 队列页 冻结 / 解冻 | 一键切换 | `toggleQueue()` → `POST /api/queues/{name}/state` | `status.state ∈ {Open, Closed, Closing}` | `07` P0-4（非法值现在 400） |
+| 任务页 排队原因 | 可下钻到证据 | `showJob()` 弹窗（原型 `openModal`） | `reason.go` 8 类 + 每类 `evidence` | `01` §5；弹窗同时显示 evidence 与 PodGroup conditions，并给出可直接复制的 kubectl 命令 |
+| 任务页 置顶 / 驱逐 | 真写 API | `bump()` / `evict()` → `/priority`、`/evict` | patch PodGroup + 删 Pod | `03` G 段（含一次真实抢占） |
+| 任务页 状态筛选 | 全部状态可筛 | 下拉 `#fState` | Running/Pending/Preempted/Completed/Failed/Aborted | 与 `apiJob.State` 取值一一对应（`01` §6.3） |
+| 节点页 卡位图例 | 原型有 4 态 | 砍掉「预留」，保留 3 态 | Pod 绑定结果 | `07` P2-5；图例已同步 |
 | 事件「绑定至 gpu-node-01 卡位 #7」 | 可追溯到具体卡位 | 逻辑序号 | Pod 绑定 + 顺序占位 | 序号是**逻辑**序号，界面已标注 |
-| 事件页 导出 JSON | 原型有按钮 | `exportEvents()` | 前端已拉取的 `S.events` 数组 | **导出内容**：`{time, level, kind, subject, message, meta, source}`；最多最近 400 条；不脱敏（含 namespace / Pod 名），可用于复盘与贴给评审 |
-| 事件页 来源区分 | 能看出是谁说的 | `source` 列 | `k8s-event` / `volcano-condition` / `kueue-status` / `console-diff` / `console-action` | `01` §7 |
+| 事件页 导出 JSON | 原型有按钮 | `exportEvents()` | 前端已拉取的 `EVENTS` 数组 | 导出 `{t, lv, msg, meta}`；最多最近 400 条；不脱敏（含 namespace / Pod 名），可用于复盘与贴给评审 |
+| 事件页 来源区分 | 能看出是谁说的 | 每条 `meta` 尾部「来源 X」 | `k8s-event` / `volcano-condition` / `kueue-status` / `console-diff` / `console-action` | `01` §7；合并多条时标「合并 N 条」 |
 
 两个口径补充，避免评审追问时答不上：
 

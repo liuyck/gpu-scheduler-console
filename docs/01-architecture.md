@@ -103,9 +103,10 @@ k8s API ──(每 2s)──► kube.go: snapshot()
                               │
                               ├─► reason.go: explain(job)   → 八类原因 + 证据（见 §5）
                               ├─► events.go: diff(prev,cur) → 变化事件（倒序，环形缓冲 400 条）
-                              └─► api.go: 视图模型（queue/job/node/workload 四层）→ JSON
+                              ├─► api.go: 视图模型（queue/job/node/workload 四层）→ JSON
+                              └─► webapi.go: 原型字段形状（kpi/queues/jobs/nodes/events/warnings）→ JSON
                                                              │
-                                          前端 index.html ◄──┘ 3s 轮询 /api/*
+                        原型 index.html（原样排版）◄──────────┘ 3s 轮询 /api/web
 ```
 
 **任务的身份以「宿主 Job」为准**，这是实机踩过坑之后定下来的规则：
@@ -390,16 +391,32 @@ Kueue Workload 从 admitted 变回 pending）。而 `console-action` 是唯一�
 
 ## 9. 前端约束
 
-作业要求"不得修改原型 index.html"。执行方式：**原型文件原样留在 `Scheduler/Scheduler/index.html`**，
-后端把前端放在 `backend/web/index.html`，复用了原型的视觉语言（配色、卡片、队列条、卡位网格）和交互
-（点任务看详情、点队列看配额）但数据结构全部替换为 API 返回。`//go:embed web` 打包进单二进制，
-所以部署时只有一个文件。
+作业要求"不得修改原型 index.html"。当前执行方式：**页面就是原型页面本身**——把
+`Scheduler/Scheduler/index.html` 整份复制为 `backend/web/index.html`，只替换其中唯一一处
+`<script>`（原型里写死的示意数组 + 渲染逻辑），换成从 `GET /api/web` 取数的数据层；
+CSS、markup、五张卡片的 DOM 结构、`stateTag/renderBars/renderQueues/renderJobs/renderNodes/renderTimeline/openModal`
+这些渲染函数全部沿用原型写法。原型文件本身仍留在 `Scheduler/Scheduler/index.html` 未动，作为可比对基线。
 
-**为什么复制一份前端而不去改原型、也不另起一套新 UI**：改原型违反作业约束；另画一套等于放弃"这是同一个
-产品"的说服力——评审看的是"你把原型变成真的了吗"，不是"你重新设计了一个控制台"。复制一份之后原型仍是
-不可篡改的基线，可以在答辩时并排对照"原型长什么样、真数据填进去长什么样"。用 `go:embed` 而不是把静态
-文件丢进镜像：部署只有"一个二进制 + 一个 kubeconfig"，升级就是替换文件、重启 systemd，没有第二个东西
-会不同步。
+**为什么最后收敛到"页面用原型、后端只出数据"**：前一版是"复用原型的视觉语言另写一份页面"，
+效果上像、但不是原型——评审逐行对照时，间距、文案、控件位置每处差异都要解释一遍，成本高且没有收益。
+原型已经把"4 个 KPI + 队列占用条 + 任务表 + 卡位网格 + 事件流"这套信息结构定下来了，控制台要做的是
+**把示意数组换成真实数组**，不是重新设计信息结构。所以数据契约反过来跟着原型走：`webapi.go` 把快照
+翻译成原型自己的字段形状（`QUEUES{name,dept,cap,used,lend,borrow,queued,state}`、
+`JOBS{name,queue,gpu,pods,min,prio,state,node,time,reason}`、`NODES{name,model,zone,net,slots[]}`、
+`EVENTS{t,lv,msg,meta}`、`kpi`、`warnings`），前端 `render*` 函数一行不改就能吃。
+
+**为什么不改原型而是复制一份**：改原型违反作业约束；复制一份之后原型仍是不可篡改的基线，答辩时可以
+并排对照"原型长什么样、真数据填进去长什么样"。用 `//go:embed web` 把页面打进单二进制，部署只有
+"一个二进制 + 一个 kubeconfig"，升级就是替换文件、重启 systemd，没有第二个东西会不同步。
+
+**markup 层被允许的三类改动**（都是为了"不留示意值"）：给 KPI 数字与脚注加 `id` 供 JS 填充；
+把原型的"原型说明"脚注改写成真实口径；给按钮接上真实函数（刷新/新建队列/提交任务/导出），
+并把队列下拉从硬编码改成按接口动态生成。除此之外的排版、颜色、文案结构一律不动。
+
+**两套接口为什么并存**：`/api/overview|queues|jobs|nodes|workloads|events`（`api.go`）是自描述视图模型，
+字段带单位、带 `reason` 的完整证据链，供脚本与答辩追问时直接读；`/api/web`（`webapi.go`）是给原型页面的
+窄接口，字段为了贴合原型而做了裁剪。两者共用同一份快照，**不允许各自去查集群**——否则同一次刷新里两个
+接口可能给出不同读数，那是这个项目最不能接受的错。
 
 ## 10. 失败与降级（都是实机上真见过的场景）
 

@@ -58,6 +58,7 @@ func routes(app *App) (*http.ServeMux, error) {
 	mux.HandleFunc("GET /api/nodes", app.handleNodes)
 	mux.HandleFunc("GET /api/events", app.handleEvents)
 	mux.HandleFunc("GET /api/meta", app.handleMeta)
+	mux.HandleFunc("GET /api/web", app.handleWeb)
 	mux.HandleFunc("GET /api/workloads", app.handleWorkloads)
 	mux.HandleFunc("GET /api/jobs/{ns}/{name}", app.handleJobDetail)
 	mux.HandleFunc("POST /api/jobs", app.handleSubmitJob)
