@@ -36,6 +36,10 @@ type App struct {
 	cluster *cluster
 	events  *eventStore
 
+	// docsRoot 是 README.md 与 docs/ 所在的仓库根目录（-docs 指定）。
+	// 807 上至少能点开文档，评审不用再看 404。
+	docsRoot string
+
 	mu      sync.RWMutex
 	snap    *snapshot
 	reasons map[string]reasonResult
@@ -43,7 +47,7 @@ type App struct {
 }
 
 func newApp(c *cluster) *App {
-	return &App{cluster: c, events: newEventStore(), reasons: map[string]reasonResult{}}
+	return &App{cluster: c, events: newEventStore(), reasons: map[string]reasonResult{}, docsRoot: "."}
 }
 
 func (a *App) run(ctx context.Context, interval time.Duration) {
@@ -255,12 +259,19 @@ func (a *App) jobViews(s *snapshot, reasons map[string]reasonResult) []apiJob {
 		if pending < 0 {
 			pending = 0
 		}
+		// 生效优先级：有 priorityClassName 就取 PriorityClass 的 value，否则退回 PodGroup 的 spec.priority。
+		// 只看 PodGroup 会出现「置顶成功但列表还是 0」（PodGroup 的 priority 是 Volcano 从 class 派生出来的，
+		// 手改 class 之后这个字段不一定同步），评审一眼就能看出界面没变化。
+		prio := j.Priority
+		if v, ok := s.PriorityClasses[j.PriorityCls]; ok && j.PriorityCls != "" {
+			prio = v
+		}
 		out = append(out, apiJob{
 			Name: j.Name, Namespace: j.Namespace, Queue: j.Queue, Kind: j.Kind, Orphan: j.Orphan,
 			PodGroup:  j.PodGroup,
 			GPUPerPod: gpuPerPod, Replicas: j.Replicas, MinMember: minMember,
 			GPURequired: minMember * gpuPerPod, GPUTotal: gpuTotal,
-			Priority: j.Priority, PriorityClass: j.PriorityCls,
+			Priority: prio, PriorityClass: j.PriorityCls,
 			State: state, Nodes: j.NodeNames, Pods: j.Pods, Running: j.Running, Pending: pending,
 			CreatedAt: j.CreatedAt.Format("01-02 15:04"), CreatedISO: j.CreatedAt.Format(time.RFC3339),
 			AgeSeconds: int64(time.Since(j.CreatedAt).Seconds()),
@@ -577,19 +588,34 @@ func (a *App) handlePriority(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体必须是 JSON"})
 		return
 	}
-	if body.PriorityClass == "" {
+	if body.PriorityClass == "" && body.Priority == 0 {
 		body.PriorityClass = "gpu-urgent"
-	}
-	if body.Priority == 0 {
-		body.Priority = 100000
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
+	// 优先级必须以 **PriorityClass 的值** 为准，不能给 priority 填一个写死的默认值。
+	// 早前这里是「body.Priority == 0 就填 100000」，后果是降级请求（只传 gpu-normal）把 PodGroup
+	// 又打回 100000，界面上写着「已改回 gpu-normal」，实际生效的还是最高优先级——不可逆。
+	if body.PriorityClass != "" {
+		v, err := a.priorityClassValue(ctx, body.PriorityClass)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error": fmt.Sprintf("PriorityClass %q 不存在；可用的有 gpu-urgent(100000) / gpu-high(1000) / gpu-normal(500) / gpu-low(100)", body.PriorityClass),
+				})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		body.Priority = v
+	}
+
 	var actions []string
 	var notFound, failed []string
-	if job.Kind == "VolcanoJob" {
+	if job.Kind == "VolcanoJob" && body.PriorityClass != "" {
 		_, err := a.cluster.dyn.Resource(gvrVcJob).Namespace(ns).Patch(ctx, name,
 			types.MergePatchType,
 			[]byte(fmt.Sprintf(`{"spec":{"priorityClassName":%q}}`, body.PriorityClass)),
@@ -631,7 +657,10 @@ func (a *App) handlePriority(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	msg := fmt.Sprintf("<b>%s</b> 被手动置顶，优先级提升到 %s（%d）", name, body.PriorityClass, body.Priority)
+	msg := fmt.Sprintf("<b>%s</b> 优先级改为 %s（%d）", name, body.PriorityClass, body.Priority)
+	if body.PriorityClass == "" {
+		msg = fmt.Sprintf("<b>%s</b> 优先级改为 %d", name, body.Priority)
+	}
 	if pending != "" {
 		msg += "；" + pending
 	}
@@ -1019,6 +1048,17 @@ func (a *App) handleQueueCapability(w http.ResponseWriter, r *http.Request) {
 
 // 提交任务：从界面造负载。原型里有这个入口，而它恰好是演示 A/D/E/F 的前置条件
 // （没有新作业就永远没有排队、借用、gang 待满足的现场）。
+// priorityClassValue 把 PriorityClass 名字解成它真正生效的数值。
+// 单独拎出来是为了能被测试直接盯住：置顶/降级必须都以这个值为准，
+// 而不是像早前那样「没传 priority 就填 100000」（降级会被打回最高优先级）。
+func (a *App) priorityClassValue(ctx context.Context, name string) (int64, error) {
+	pc, err := a.cluster.cs.SchedulingV1().PriorityClasses().Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return 0, err
+	}
+	return int64(pc.Value), nil
+}
+
 func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	body := struct {
 		Name         string `json:"name"`
@@ -1095,23 +1135,20 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 队列额度前置校验（第三轮 TC-02）。
-	// 需求要的是「超额提交只排队、不影响其它队列」，但 Volcano 的 proportion **不拦**超配作业
-	// （实测 dept-a 8/8 时提交 2 卡作业仍被调度）。集群侧没有干净的强拦手段，所以控制台在提交口
-	// 做一次显式拒绝：宁可早失败，也不要在界面上显示一个「超配额还在跑」的任务。
+	// 队列额度**不做拦截**。
+	//
+	// 需求 C 写的是「超额只排队、不影响其它队列」，Volcano 的 capacity 插件本来就是这么做的：
+	// 队列 allocated 到 capability 之后，新作业的 PodGroup 会停在 Inqueue，Pod 不被创建/不被绑定。
+	// 之前这里加过一次 409 拦截（起因是上一份报告说「capability 是硬上限但集群不拦」），那是误读：
+	// 拦截把「排队」变成了「提交失败」，作业根本没进集群，队列的 queued 也不会增加，还顺手堵死了
+	// 模块 D 的借用演示路径（used 永远 ≤ capability，borrow 恒为 0）。
+	// 现在的做法是只提示、不阻断：超额的作业照常创建，让它去排队，控制台把缺口写进返回值和事件里。
+	var quotaNote string
 	if q.Capability > 0 {
 		need := body.MinAvailable * body.GPUPerPod
 		if q.Allocated+need > q.Capability {
-			writeJSON(w, http.StatusConflict, map[string]interface{}{
-				"error": fmt.Sprintf("队列 %s 额度不足：capability=%d，已分配 %d，本次需要 %d 张（%d Pod × %d 卡）",
-					q.Name, q.Capability, q.Allocated, need, body.MinAvailable, body.GPUPerPod),
-				"hint": "Volcano 的 capability 不构成准入拦截，超配作业在集群侧仍能被调度；此拒绝来自控制台的队列额度策略。集群级强拦需要把队列改造成 Kueue 的 ClusterQueue（nominalQuota）",
-				"queue": map[string]interface{}{
-					"name": q.Name, "capability": q.Capability, "allocated": q.Allocated,
-					"free": q.Capability - q.Allocated, "required": need,
-				},
-			})
-			return
+			quotaNote = fmt.Sprintf("队列 %s 已分配 %d/%d 张，本次需要 %d 张：超出部分不会失败，作业会停在 Inqueue 排队，等配额释放或别的队列被回收",
+				q.Name, q.Allocated, q.Capability, need)
 		}
 	}
 	if _, exists := findJob(s, body.Namespace, body.Name); exists {
@@ -1181,7 +1218,18 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		Message: fmt.Sprintf("提交作业 <b>%s</b>：队列 %s，%d Pod × %d 卡（minAvailable=%d，%s）",
 			body.Name, body.Queue, body.Replicas, body.GPUPerPod, body.MinAvailable, body.PriorityCls),
 		Meta: "操作来源：控制台；作业由 Volcano 下一轮 session 调度", Source: "console-action"})
-	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "name": body.Name, "namespace": body.Namespace})
+	if quotaNote != "" {
+		a.events.add(Event{Time: time.Now(), Level: "warn", Kind: "action", Subject: body.Name,
+			Message: fmt.Sprintf("<b>%s</b> 提交时已超出队列配额：%s", body.Name, quotaNote),
+			Meta:    fmt.Sprintf("queue=%s · capability=%d · allocated=%d", q.Name, q.Capability, q.Allocated),
+			Source:  "console-action"})
+	}
+	out := map[string]interface{}{"ok": true, "name": body.Name, "namespace": body.Namespace}
+	if quotaNote != "" {
+		out["warning"] = quotaNote
+		out["queued"] = true
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (a *App) handleMeta(w http.ResponseWriter, r *http.Request) {

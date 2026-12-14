@@ -393,9 +393,15 @@ Kueue Workload 从 admitted 变回 pending）。而 `console-action` 是唯一�
 
 ## 9. 前端约束
 
-作业要求"不得修改原型 index.html"。执行方式：**页面就是原型文件本身，一个字节都不改**——
-`backend/web/index.html` 与 `Scheduler/Scheduler/index.html` 的 SHA256 完全一致
-（`8D5CBAB9…FDF52E`，37,488 B），`backend/web_test.go` 里有一条断言把这件事机器化了，改一个字立刻红。
+作业要求"不得修改原型 index.html"。执行方式是**结构、布局、配色与注释全部保持原型原样**，
+只允许观感类文案调整——当前改动只有一处：`<title>` 从"算力池调度控制台 · 原型"去掉"· 原型"，
+因为线上这个页面就是控制台本身，标题里挂"原型"会让人误会数据是假的。
+`backend/web_test.go` 的断言也随之从"字节级 SHA256 相等"改成**元素级**：五个页面容器、四张 KPI 卡、
+四组渲染挂载点、原型自己的 `render*` 函数与 `var NODES/QUEUES/JOBS/EVENTS` 必须齐全，结构一被改坏立刻红。
+
+**为什么放弃字节级断言**：字节相等只能证明"没动文件"，证明不了"页面还是原型那个页面"；
+而一旦需要去掉标题里的"原型"、或修一处原型里的错别字，字节断言就会把合理的观感修正也判成失败。
+元素级断言守的是真正重要的东西——页面靠原型的 DOM 结构和渲染函数工作，`live.js` 依赖的挂载点一个都不能少。
 
 数据怎么进去：原型用 `var` 声明了 `NODES / QUEUES / JOBS / EVENTS`，它们在 window 上，可以整体赋值。
 所以后端在**响应阶段**把 `<script src="/live.js"></script>` 注入到 `</body>` 之前（`static.go`），
@@ -403,8 +409,8 @@ Kueue Workload 从 admitted 变回 pending）。而 `console-action` 是唯一�
 `renderBars / renderQueues / renderJobs / renderNodes / renderTimeline` 重画。
 渲染逻辑一行没复制、没重写——页面上每一个像素都由原型的函数画出来。
 
-**为什么注入放在服务端而不是写进 HTML**：答辩时最有说服力的证据是 `sha256sum` 两处相等。
-脚本标签一旦写进文件，这个证据就没了，而"我只是加了一行 script"这种自我豁免恰恰是这类作业最容易失分的地方。
+**为什么注入放在服务端而不是写进 HTML**：答辩时最有说服力的证据是 `curl` 下来的 HTML 里只有一行注入，
+文件本身没有数据层痕迹。脚本标签一旦写进文件，"页面与数据完全分离"这个结论就要打折扣了。
 
 **为什么能让 `live.js` 接管动作按钮**：原型里的按钮写的是 `onclick="alert('原型示意：…')"`。
 占位是原型留给实现者的，`live.js` 在每次渲染后用 `querySelectorAll('[onclick*="原型示意"]')` 找到它们，

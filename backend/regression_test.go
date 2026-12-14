@@ -1,0 +1,158 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	schedulingv1 "k8s.io/api/scheduling/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// 评审 D1/D2/D3：超额提交必须是「排队」而不是「拒绝」。
+// 一旦这里恢复成 409，模块 C 的承诺（超额只排队）和模块 D 的借用路径就同时死掉，
+// 所以用测试把「200 + warning」钉住。
+func TestSubmitOverQuotaQueuesInsteadOfReject(t *testing.T) {
+	w := newWorld(t)
+	cl := w.build(t)
+	a := newApp(cl)
+	mustSnapshot(t, a)
+
+	mux, err := routes(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// dept-a 的 capability 是 8，这次要 10 Pod × 2 卡 = 20 张，必然超额
+	body := `{"name":"over-quota-probe","namespace":"gpu-pool","queue":"dept-a","replicas":10,"gpuPerPod":2,"minAvailable":10}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/jobs", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("超额提交应被接受（排队），实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	var out map[string]interface{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["ok"] != true {
+		t.Fatalf("响应缺少 ok: %v", out)
+	}
+	warn, _ := out["warning"].(string)
+	if warn == "" {
+		t.Fatal("超额提交应当返回非阻塞提示（warning），否则用户不知道为什么一直排队")
+	}
+	if !strings.Contains(warn, "排队") {
+		t.Fatalf("提示里要说清楚会排队，实际: %s", warn)
+	}
+	// 作业必须真的创建出来，否则「排队」无从谈起
+	if _, err := cl.dyn.Resource(gvrVcJob).Namespace("gpu-pool").Get(context.Background(), "over-quota-probe", metav1.GetOptions{}); err != nil {
+		t.Fatalf("超额作业没有被创建: %v", err)
+	}
+}
+
+// 评审 D5：降级不能再被打回 100000。
+func TestPriorityClassValueIsUsedForDowngrade(t *testing.T) {
+	cl := mustClusterWithPriorityClasses(t)
+	a := newApp(cl)
+
+	up, err := a.priorityClassValue(context.Background(), "gpu-urgent")
+	if err != nil || up != 100000 {
+		t.Fatalf("gpu-urgent 应为 100000，实际 %d / %v", up, err)
+	}
+	down, err := a.priorityClassValue(context.Background(), "gpu-normal")
+	if err != nil || down != 500 {
+		t.Fatalf("gpu-normal 应为 500，实际 %d / %v —— 降级如果解不对就会打回最高优先级", down, err)
+	}
+	if _, err := a.priorityClassValue(context.Background(), "no-such-class"); err == nil {
+		t.Fatal("不存在的 PriorityClass 必须报错，不能兜底成 0 或默认值")
+	}
+}
+
+// 评审 D10：k8s 原生事件要有中文结论（原文留在 meta 里可追溯）。
+func TestKubeEventTranslated(t *testing.T) {
+	cases := []struct {
+		kind, reason, msg string
+		want              string
+	}{
+		{"Pod", "Scheduled", "Successfully assigned gpu-pool/tc-fill-a-worker-0 to k3s-server", "已由调度器绑定到节点"},
+		{"Pod", "FailedScheduling", "0/3 nodes are available: 3 Insufficient nvidia.com/gpu.", "GPU 卡数不够"},
+		{"Pod", "Started", "Started container worker", "已启动"},
+		{"Pod", "Killing", "Stopping container worker", "收到停止指令"},
+	}
+	for _, c := range cases {
+		got, ok := zhKubeEvent(c.kind, c.reason, c.msg)
+		if !ok {
+			t.Fatalf("%s/%s 没被翻译: %s", c.kind, c.reason, c.msg)
+		}
+		if !strings.Contains(got, c.want) {
+			t.Fatalf("%s/%s 译文缺少 %q：%s", c.kind, c.reason, c.want, got)
+		}
+		for _, ascii := range []string{"Successfully assigned", "nodes are available"} {
+			if strings.Contains(got, ascii) {
+				t.Fatalf("%s/%s 译文里还留着英文原文: %s", c.kind, c.reason, got)
+			}
+		}
+	}
+}
+
+// 评审 D13：文档入口必须能打开。
+func TestDocsServed(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# 标题\n正文\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "docs", "01-architecture.md"), []byte("# 架构\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := &App{docsRoot: dir}
+	mux := http.NewServeMux()
+	h := a.docsHandler(dir)
+	mux.HandleFunc("GET /README.md", h.ServeHTTP)
+	mux.Handle("GET /docs/", h)
+
+	for _, p := range []string{"/README.md", "/docs/", "/docs/01-architecture.md"} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s = %d（评审点不到文档就是这个原因）", p, rec.Code)
+		}
+	}
+
+	// 目录穿越不能把仓库外的东西读出来
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/docs/../../etc/passwd", nil))
+	if rec.Code == http.StatusOK {
+		t.Fatal("路径穿越必须被挡住")
+	}
+}
+
+func mustClusterWithPriorityClasses(t *testing.T) *cluster {
+	t.Helper()
+	w := newWorld(t)
+	cl := w.build(t)
+	for _, pc := range []struct {
+		name  string
+		value int32
+	}{{"gpu-urgent", 100000}, {"gpu-high", 1000}, {"gpu-normal", 500}, {"gpu-low", 100}} {
+		_, err := cl.cs.SchedulingV1().PriorityClasses().Create(context.Background(), &schedulingv1.PriorityClass{
+			ObjectMeta: metav1.ObjectMeta{Name: pc.name},
+			Value:      pc.value,
+		}, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return cl
+}

@@ -319,7 +319,12 @@
     api('POST', '/api/jobs', {
       name: name.trim(), queue: queue.trim(), gpuPerPod: gpuPerPod,
       replicas: replicas, minAvailable: minAvailable
-    }).then(function () { refresh(true); })
+    }).then(function (r) {
+      // 超额不再拒绝：作业照常创建，只是会排队。这里把后端的 warning 原样转达，
+      // 否则用户会以为提交成功就一定会跑起来。
+      if (r && r.warning) window.alert('已提交，但会排队：\n\n' + r.warning);
+      refresh(true);
+    })
       .catch(function (e) { fail(e.message); });
   }
 

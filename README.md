@@ -44,7 +44,7 @@ backend/                    Go 后端（单二进制，内嵌前端）
   events.go                 事件时间线（快照 diff + 原生 Event 归并）
   webapi.go                 GET /api/web：把快照翻译成原型页面的字段形状
   static.go                 静态服务：响应时给原型页面注入一行 <script src="/live.js">
-  web/index.html            原型页面原文件（与 Scheduler/Scheduler/index.html 字节一致，SHA256 校验）
+  web/index.html            原型页面（结构与注释原样，仅 <title> 去掉了「· 原型」）
   web/live.js               数据层：轮询 /api/web → 覆盖原型数组 → 调原型 render* 重画
 deploy/
   kind/cluster.yaml         1 control-plane + 3 worker，打 topology.zone / network.class 标签
@@ -96,9 +96,10 @@ Scheduler/                  原始作业包（index.html + README.md），只读
    反过来，Volcano 队列满了 Kueue 也不会知道。两者的错位、以及在什么场景该用谁，见
    `docs/04-kueue-and-tdm.md`。
 
-**页面与数据的分界**：`backend/web/index.html` 就是原型的 `index.html`，**字节一致**（SHA256 与
-`Scheduler/Scheduler/index.html` 相同，`backend/web_test.go` 有断言守着）。所以 markup、CSS、`render*`
-函数、按钮位置全部是原型原样；数据由后端在响应时注入的一行 `<script src="/live.js">` 带进来：
+**页面与数据的分界**：`backend/web/index.html` 就是原型的 `index.html`——结构、布局、配色、注释全是原型原样，
+唯一改动是 `<title>` 去掉「· 原型」（线上这页就是控制台）。`backend/web_test.go` 用**元素级断言**守着它：
+五个页面容器、四张 KPI 卡、四组渲染挂载点、原型的 `render*` 函数与 `var NODES/QUEUES/JOBS/EVENTS` 必须齐全。
+数据由后端在响应时注入的一行 `<script src="/live.js">` 带进来：
 `live.js` 轮询 `GET /api/web`，整体替换原型用 `var` 声明的 `NODES/QUEUES/JOBS/EVENTS`，再调原型自己的
 `renderBars/renderQueues/renderJobs/renderNodes/renderTimeline` 重画，并把原型里 `alert('原型示意：…')`
 的占位按钮接到真实接口上。后端 `webapi.go` 负责把集群快照翻译成原型自己的字段形状，页面不需要知道

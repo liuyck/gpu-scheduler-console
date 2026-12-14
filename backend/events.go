@@ -299,14 +299,19 @@ func (a *App) ingestKubeEvents(ctx context.Context) {
 		case strings.Contains(ev.Reason, "Scheduled"), strings.Contains(ev.Reason, "Created"):
 			lv = "ok"
 		}
-		meta := fmt.Sprintf("%s/%s · reason=%s · source=%s", kind, ev.InvolvedObject.Name, ev.Reason, comp)
+		meta := fmt.Sprintf("%s/%s · reason=%s · source=%s · 原文：%s", kind, ev.InvolvedObject.Name, ev.Reason, comp, oneLine(ev.Message))
+		msg, ok := zhKubeEvent(kind, ev.Reason, ev.Message)
+		if !ok {
+			// 没有把握翻译的就不硬翻，保留原文但仍然加上中文主语，避免整屏英文
+			msg = fmt.Sprintf("<b>%s</b> %s（%s）", ev.InvolvedObject.Name, ev.Message, ev.Reason)
+		}
 		a.events.add(Event{
 			ID:      "k8s-" + string(ev.UID),
 			Time:    eventTime(ev),
 			Level:   lv,
 			Kind:    strings.ToLower(kind),
 			Subject: ev.InvolvedObject.Name,
-			Message: fmt.Sprintf("<b>%s</b> %s", ev.InvolvedObject.Name, ev.Message),
+			Message: msg,
 			Meta:    meta,
 			Source:  "k8s-event",
 		})
@@ -338,6 +343,140 @@ func (a *App) ingestKubeEvents(ctx context.Context) {
 }
 
 // jobNameFromPod 从 Pod 名反推作业名：Volcano 的 Pod 名是 <job>-<task>-<idx>。
+// zhKubeEvent 把 k8s 原生事件的英文原文翻成中文结论。
+//
+// 为什么要做这层：事件页 131 条里 101 条是 k8s 原文（"Successfully assigned ... to ..."、
+// "0/3 nodes are available: 3 Insufficient nvidia.com/gpu"），评审看两屏就放弃了。
+// 但这些原文也不能丢——它是现场唯一能拿去 kubectl 对照的东西，所以中文进正文、原文进 meta。
+// 只翻译有把握的那几类（调度、失败原因、容器生命周期），剩下的照旧保留原文并补一句中文语境。
+func zhKubeEvent(kind, reason, message string) (string, bool) {
+	low := strings.ToLower(message)
+	switch {
+	case strings.Contains(reason, "Scheduled") && strings.Contains(low, "successfully assigned"):
+		// "Successfully assigned gpu-pool/x-worker-0 to k3s-server"
+		if i := strings.LastIndex(message, " to "); i > 0 {
+			target := strings.TrimSpace(message[i+4:])
+			return "<b>" + shortPod(message) + "</b> 已由调度器绑定到节点 <b>" + target + "</b>", true
+		}
+
+	case strings.Contains(reason, "FailedScheduling") || strings.Contains(reason, "Unschedulable"):
+		return "<b>" + shortPod(message) + "</b> 调度失败：" + zhScheduleWhy(message), true
+
+	case strings.Contains(reason, "Started"):
+		if c := containerOf(message); c != "" {
+			return "容器 <b>" + c + "</b> 已启动（Pod " + shortPod(message) + "）", true
+		}
+		return "容器已启动（" + strings.TrimSuffix(message, ".") + "）", true
+
+	case strings.Contains(reason, "Created"):
+		if c := containerOf(message); c != "" {
+			return "已创建容器 <b>" + c + "</b>（Pod " + shortPod(message) + "）", true
+		}
+
+	case strings.Contains(reason, "Pulled"):
+		return "镜像拉取完成：" + imageOf(message), true
+
+	case strings.Contains(reason, "Pulling"):
+		return "开始拉取镜像：" + imageOf(message), true
+
+	case strings.Contains(reason, "Killing"), strings.Contains(reason, "Preempting"):
+		return "<b>" + shortPod(message) + "</b> 收到停止指令：" + zhKillReason(message), true
+
+	case strings.Contains(reason, "BackOff"), strings.Contains(reason, "Failed"):
+		return "<b>" + shortPod(message) + "</b> 启动/运行失败：" + zhBackoff(message), true
+	}
+	return "", false
+}
+
+// shortPod 从 k8s 事件原文里抠出 Pod 名：原文多数形如 "Pod sandbox changed, ..." 或
+// "Successfully assigned <ns>/<pod> to <node>"，抠不出来就退回整句。
+func shortPod(message string) string {
+	if i := strings.Index(message, "assigned "); i >= 0 {
+		rest := message[i+len("assigned "):]
+		if j := strings.Index(rest, " to "); j > 0 {
+			s := rest[:j]
+			if k := strings.LastIndex(s, "/"); k >= 0 {
+				return s[k+1:]
+			}
+			return s
+		}
+	}
+	for _, p := range strings.Fields(message) {
+		if strings.Contains(p, "-") && (strings.Contains(p, "worker") || strings.Contains(p, "-0") || strings.HasSuffix(p, "-1")) {
+			return strings.Trim(p, ",.:;")
+		}
+	}
+	return "Pod"
+}
+
+// containerOf 从 "Created container worker" / "Started container worker" 里取容器名
+func containerOf(message string) string {
+	if i := strings.Index(message, "container "); i >= 0 {
+		s := message[i+len("container "):]
+		s = strings.TrimSuffix(strings.TrimSpace(s), ".")
+		if !strings.Contains(s, " ") {
+			return s
+		}
+	}
+	return ""
+}
+
+func imageOf(message string) string {
+	if i := strings.Index(message, `image "`); i >= 0 {
+		s := message[i+len(`image "`):]
+		if j := strings.Index(s, `"`); j > 0 {
+			return s[:j]
+		}
+	}
+	return "—"
+}
+
+// zhScheduleWhy 把 k8s 的调度失败原因（"0/3 nodes are available: 3 Insufficient nvidia.com/gpu,
+// 1 node(s) had untolerated taint"）翻成人话，未知片段原样保留。
+func zhScheduleWhy(message string) string {
+	out := message
+	repl := [][2]string{
+		{"Insufficient nvidia.com/gpu", "GPU 卡数不够"},
+		{"Insufficient cpu", "CPU 不够"},
+		{"Insufficient memory", "内存不够"},
+		{"node(s) didn't match Pod's node affinity/selector", "节点不满足 nodeSelector / 亲和规则"},
+		{"node(s) had untolerated taint", "节点带不可容忍的污点"},
+		{"node(s) were unschedulable", "节点被标记为不可调度"},
+		{"node(s) didn't match pod anti-affinity rules", "不满足反亲和规则"},
+		{"nodes are available", "可用节点情况"},
+	}
+	for _, r := range repl {
+		out = strings.ReplaceAll(out, r[0], r[1])
+	}
+	if i := strings.LastIndex(out, ":"); i >= 0 {
+		out = strings.TrimSpace(out[i+1:])
+	}
+	return strings.TrimSuffix(out, ".")
+}
+
+func zhKillReason(message string) string {
+	switch {
+	case strings.Contains(message, "because of preempt"):
+		return "被更高优先级的作业抢占"
+	case strings.Contains(message, "because of reclaim"):
+		return "出借队列要回收自己的配额"
+	case strings.Contains(message, "Container failed"):
+		return "容器异常退出后重建"
+	}
+	return "驱逐或重建"
+}
+
+func zhBackoff(message string) string {
+	if i := strings.LastIndex(message, ":"); i >= 0 {
+		return strings.TrimSpace(message[i+1:])
+	}
+	return strings.TrimSuffix(message, ".")
+}
+
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
 func jobNameFromPod(pod string) string {
 	if i := strings.LastIndex(pod, "-"); i > 0 {
 		return pod[:i]

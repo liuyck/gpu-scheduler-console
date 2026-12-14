@@ -19,6 +19,7 @@ func main() {
 		addr       = flag.String("addr", env("ADDR", ":8080"), "监听地址")
 		kubeconfig = flag.String("kubeconfig", env("KUBECONFIG", ""), "kubeconfig 路径，留空则使用 in-cluster 配置")
 		interval   = flag.Duration("interval", 2*time.Second, "快照刷新周期")
+		docs       = flag.String("docs", env("DOCS_DIR", "."), "README.md 与 docs/ 所在的仓库根目录")
 	)
 	flag.Parse()
 
@@ -27,6 +28,7 @@ func main() {
 		log.Fatalf("初始化 k8s 客户端失败: %v", err)
 	}
 	app := newApp(c)
+	app.docsRoot = *docs
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go app.run(ctx, *interval)
@@ -72,6 +74,15 @@ func routes(app *App) (*http.ServeMux, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	// 文档入口：/README.md 与 /docs/（评审在演示环境里要能直接打开）
+	docs := app.docsHandler(app.docsRoot)
+	mux.HandleFunc("GET /README.md", docs.ServeHTTP)
+	mux.Handle("GET /docs/", docs)
+	mux.HandleFunc("GET /docs", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/docs/", http.StatusFound)
+	})
+
 	mux.Handle("/", app.staticHandler(sub, indexHTML))
 	return mux, nil
 }

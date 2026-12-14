@@ -177,6 +177,10 @@ type snapshot struct {
 	SchedulerVer   string
 	SchedulerPods  []string
 	Problems       []string
+	// PriorityClasses 是 name → value 的映射。作业表要显示「生效优先级」而不是 PodGroup 上那个
+	// 可能还没回写的 spec.priority：改了 priorityClassName 之后真正起作用的是 PriorityClass 的值，
+	// 只读 PodGroup 会出现「置顶了但列表里还是 0」这种现象。
+	PriorityClasses map[string]int64
 }
 
 // ---------------------------------------------------------------- 采集
@@ -202,6 +206,18 @@ func (c *cluster) snapshot(ctx context.Context) (*snapshot, error) {
 			continue
 		}
 		podsByNode[p.Spec.NodeName] = append(podsByNode[p.Spec.NodeName], p)
+	}
+
+	// PriorityClass 名字 → 数值。作业表显示「生效优先级」要用它：改的是 priorityClassName，
+	// 真正生效的是 class 的 value，PodGroup 上的 spec.priority 只是派生值，可能滞后。
+	if pcs, err := c.cs.SchedulingV1().PriorityClasses().List(ctx, metav1.ListOptions{}); err == nil {
+		s.PriorityClasses = make(map[string]int64, len(pcs.Items))
+		for _, pc := range pcs.Items {
+			s.PriorityClasses[pc.Name] = int64(pc.Value)
+		}
+	} else {
+		// 读不到不影响其它功能，页面退回显示 PodGroup 上的 priority
+		s.Problems = append(s.Problems, "读取 PriorityClass 失败: "+err.Error())
 	}
 
 	for _, n := range nodeList.Items {
