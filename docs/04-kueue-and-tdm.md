@@ -1,8 +1,11 @@
 # 04 · TDM 潮汐调度 与 Kueue × Volcano 分工
 
-> **Kueue API 版本**：本仓库清单按 `kueue.x-k8s.io/v1beta2` 写（Kueue 0.10 之后只 served 这个版本）。
-> 真集群实测如果发现 CRD 只 served `v1beta1`（老版本），把 `deploy/kueue/*.yaml` 里三处 apiVersion
-> 换回 `v1beta1` 即可，字段结构一致。查现场版本：
+> **Kueue API 版本**：本仓库清单按 `kueue.x-k8s.io/v1beta2` 写。版本线是这样的：`v1beta2` 自 **v0.16**
+> 起作为存储版本引入；**v0.20** 停止对外 serving `v1beta1`；**v0.21** 从 CRD 里彻底移除 `v1beta1`
+> 并清理 `status.storedVersions`。本项目集群是 **v0.21.1**，只有 `v1beta2`，所以清单与代码探测都以
+> `v1beta2` 为准、`v1beta1` 仅作兜底。（早期文档写"Kueue 0.10 之后只 served v1beta2"，是错的——
+> v0.10 时代还没有 v1beta2。）
+> 若在更老的集群上部署，把 `deploy/kueue/*.yaml` 里三处 apiVersion 换回 `v1beta1`，字段结构一致。查现场版本：
 > `kubectl get crd workloads.kueue.x-k8s.io -o jsonpath='{.spec.versions[*].name}'`。
 
 ## 1. TDM 的真实语义（先纠正两个常见误解）
@@ -26,7 +29,8 @@
 
 ## 2. 本项目的潮汐设计：白天推理优先，夜间训练优先
 
-集群有 3 台 worker：az1 两台（16 卡）、az2 一台（8 卡）。把它们当成两块"专属业务的地盘"：
+集群有 3 个可调度节点：az1 两台（16 卡）、az2 一台（8 卡）。把它们当成两块"专属业务的地盘"。
+（注意 k3s 环境里 `k3s-server` 也可调度，所以"节点"不等于"worker"；本段按标签分组，不按角色分组。）
 
 | zone | 专属业务 | 借给 K8s 的时间窗 | K8s 拿到的容量 |
 |---|---|---|---|
@@ -113,10 +117,17 @@ kubectl -n gpu-pool get job kueue-infer-4p -o jsonpath='{.spec.suspend}'   # 0
 kubectl -n gpu-pool get pods -l job-name=kueue-infer-4p                    # 4 个 Pending
 ```
 缓解手段（三选一，按需）：
-- 打开 Kueue 的 `waitForPodsReady`（`waitForPodsReady.enable: true` + `timeoutSeconds`）：
-  Pod 超时未就绪则把 Workload 标记为 `Evicted`/requeue，配额回收，Job 重新排队；
+- 打开 Kueue 的 `waitForPodsReady`：这是**控制器级**配置（`kueue-system/kueue-manager-config` 的
+  `waitForPodsReady` 段），不是队列级开关。做法是把 `waitForPodsReady.enable` 置 true 并设
+  `timeout`（Go duration，如 `10m`；旧文档写成 `timeoutSeconds` 是错的，那个字段名不存在），
+  超时未就绪则 Workload 被驱逐并 requeue，配额回收、Job 重新排队；
 - 让 Volcano 先把"能跑"的作业跑完（`preempt/reclaim` action），缩短占用时间；
 - 业务侧把 `minAvailable` 设小（先起部分 Pod 跑起来），把大规模 gang 拆成多个小 gang。
+
+**per-workload 的差异怎么设**：如果只想给某个作业单独的等待上限，用 workload 上的注解
+`kueue.x-k8s.io/pods-ready-timeout`（而**不是**在队列上设）。集群侧再用
+`waitForPodsReady.maxTimeoutOnWorkload` 给这个注解封顶——它同样在控制器配置里，是"注解最多能写多大"
+的上限，不是队列参数。这一点早期文档写成了"给业务队列设 maxTimeoutOnWorkload"，已校正。
 
 ### Q2：配额被 Kueue 扣了但 Pod 没起来，会不会泄漏？如何回收？
 
@@ -133,7 +144,9 @@ kubectl -n gpu-pool get pods -l job-name=kueue-infer-4p                    # 4 �
 工程上的做法：
 1. 监控 `ClusterQueue` 的 `status.flavorsReservation` 与 `kueue_pending_workloads` 类指标，配额长期
    100% 占用但 Running Pod 为 0 就是泄漏信号；
-2. 给业务队列设 `waitForPodsReady.maxTimeoutOnWorkload`，把"准入后长期起不来"变成可自动回收的事件；
+2. 在控制器配置里开 `waitForPodsReady`（集群级，`timeout` 如 10m），需要按作业区分时用 workload 注解
+   `kueue.x-k8s.io/pods-ready-timeout`，由 `maxTimeoutOnWorkload` 封顶——把"准入后长期起不来"变成
+   可自动回收的事件；
 3. 把"删除作业"统一走控制台/平台 API（本项目控制台的 evict 就是删 Pod 让 controller 重建，
    不会绕过 Kueue 的账）。
 

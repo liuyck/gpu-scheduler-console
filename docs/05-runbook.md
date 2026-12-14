@@ -4,8 +4,8 @@
 
 | 依赖 | 版本 | 说明 |
 |---|---|---|
-| Docker | 24+ | kind 需要；Linux 上要把当前用户加进 docker 组 |
-| kind | 0.22+ | 起集群 |
+| Docker | 24+ | kind 需要；Linux 上要把当前用户加进 docker 组（实机部署时服务器已装 29.10.2） |
+| kind | 0.31.0（实测版本） | 起集群；清单兼容 0.22+ |
 | kubectl | 1.28+ | |
 | helm | 3.12+ | 装 Volcano |
 | go | 1.22+ | 编译后端（`GOTOOLCHAIN=local` 亦可） |
@@ -83,7 +83,7 @@ Windows 也行，是新环境「先确认代码没问题」的第一道关口。
 |---|---|
 | `scheduler-plugin/zoneaware/zoneaware.go` | `AddNodeOrderFn` 的打分逻辑、软约束与硬约束的分界、revocable 扣分的意图 |
 | `scheduler-plugin/zoneaware/build.sh` | 为什么必须 in-tree 编译；`factory.go` 的幂等 patch 是否稳 |
-| `backend/reason.go` | 四类原因的判定顺序与 evidence 的出处；`candidateNodes` 对 nodeSelector/nodeAffinity 的处理 |
+| `backend/reason.go` | 八类原因的判定顺序与 evidence 的出处；`candidateNodes` 目前**只判 `nodeSelector`**（`nodeAffinity`/taints 未解析，属已知限制，见 `01` §5） |
 | `backend/api.go` | 视图模型如何把 Volcano 的 `allocated/deserved` 映射成 borrowed/lendable（推导值）；三个写接口的安全边界 |
 | `backend/kube.go` | 快照采集的字段与错误处理；卡数解析（`quantityGPU`）对 `nvidia.com/gpu` 的处理 |
 | `backend/events.go` | 三源事件的合并、去重、环形缓冲 |
@@ -93,15 +93,20 @@ Windows 也行，是新环境「先确认代码没问题」的第一道关口。
 
 ## 7. 交付自查清单
 
+**已能勾的（有实机或本地自测证据）**
+
 - [ ] `make up` 在干净机器上一次通过（首次 6~10 分钟）
 - [ ] `bash scripts/demo.sh all` 每段都有可复制的验证命令 + 可见输出
 - [ ] 控制台每个数字都能在 `kubectl` 里对上（抽查队列 allocated、节点剩余卡、作业状态）
 - [ ] 队列超额时其他队列不受影响（C 段）
 - [ ] 借用与回收有一次完整往返（D 段）
 - [ ] minMember=4 在 2 卡空闲时全 Pending（E 段）
-- [ ] 四类排队原因都能触达并有证据（F 段）
+- [ ] 八类排队原因中可触达的六类都有证据（F 段；`suspend`/`orphan` 见 J 段与 `07`）
 - [ ] 置顶/驱逐/冻结三项现场可演示（G 段）
-- [ ] 插件日志能看到 `zoneaware`，落点符合 annotation 偏好（H 段）
-- [ ] TDM 窗口切换时能观察到分批驱逐 + 重建（I 段）
 - [ ] Kueue 准入但 Pod 未起时配额确实被占用（J 段 Q1）
 - [ ] `Scheduler/Scheduler/index.html` 未被修改（`git diff --stat` 无该文件）
+
+**待补证据（现在勾不上，别在汇报里说成已完成）**
+
+- [ ] 插件日志能看到 `zoneaware`，落点符合 annotation 偏好（H 段）——需先构建自建调度器镜像，见 `09` §7
+- [ ] TDM 窗口切换时能观察到分批驱逐 + 重建（I 段）——受时间窗限制，见 `06` §5

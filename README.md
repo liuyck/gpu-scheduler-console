@@ -9,7 +9,7 @@ Go 后端每 2 秒抓一次 K8s/Volcano 状态，前端只渲染后端给的数�
 > 下面 `make up` 是给**没有现成集群**的人准备的一键复现路径。
 
 配套一套可复现的演示环境：kind 起 3 个 worker + 自研假 GPU device plugin（每台 8 卡）+ Volcano（含自研
-`zoneaware` 调度插件）+ Kueue，跑完作业 README 里的 A~J 十个模块。
+`zoneaware` 调度插件）+ Kueue，跑完 `Scheduler/README.md`（原型）里的 A~J 十个模块。
 
 ---
 
@@ -40,7 +40,7 @@ bash scripts/up.sh && bash scripts/demo.sh all && bash scripts/down.sh
 backend/                    Go 后端（单二进制，内嵌前端）
   kube.go                   客户端 + 快照采集（nodes/pods/queues/vcjobs/podgroups/workloads）
   api.go                    视图模型 + HTTP handler（置顶/驱逐/冻结 + 新建队列/改配额/提交作业）
-  reason.go                 四类排队原因分类器（带证据链）
+  reason.go                 八类排队原因分类器（带证据链）
   events.go                 事件时间线（快照 diff + 原生 Event 归并）
   web/index.html            真实数据前端（未修改原型文件）
 deploy/
@@ -53,7 +53,7 @@ deploy/
   tdm/                      可撤销（preemptable）训练作业
 scheduler-plugin/zoneaware/ 自定义 Volcano 插件（nodeOrderFn 打分）+ 构建脚本 + Dockerfile
 scripts/                    up.sh / down.sh / demo.sh / tdm.sh / lib.sh
-docs/                       设计文档（架构、原型诊断、A~J 逐模块、Kueue 与 TDM、运维手册、评审修复记录）
+docs/                       设计文档（架构、原型诊断、A~J 逐模块、Kueue 与 TDM、运维手册、评审修复记录、云部署手册与踩坑）
 Scheduler/                  原始作业包（index.html + README.md），只读参考
 ```
 
@@ -109,14 +109,15 @@ Scheduler/                  原始作业包（index.html + README.md），只读
   无 Docker 时用 ConfigMap 分片投送 device plugin 二进制的做法）。
 - **本机自测（不需要集群、不需要 Docker）**：`make check` 会跑 `backend/localtest_test.go`——用 client-go
   的 fake apiserver 把 `deploy/` 里的真实清单灌进去，再跑真实后端（真实 YAML 解析 → 真实快照聚合 →
-  真实 HTTP 路由 → 真实原因分类器），断言「4 节点 / 24 卡 / 已用 22 卡 / 4 队列 capability 8·4·6·4 /
-  四类排队原因各自命中 / 全部接口 200」，并把一份真实响应落到 `_build/local-test/overview.json`。
+  真实 HTTP 路由 → 真实原因分类器），断言「4 台节点 / 24 卡 / 已用 22 卡 / 4 队列 capability 8·4·6·4 /
+  八类原因中可触达的各类各自命中 / 全部接口 200」，并把一份真实响应落到 `_build/local-test/overview.json`。
   这条自测抓出过两个真 bug：Queue 的 `capability/allocated/deserved` 之前用 `unstructured.NestedInt64`
   直读（apiserver 存的是 Quantity 字符串，真集群里静默读成 0）；`explain()` 把"冻结"判定放在"已调度"
   之前，导致冻结队列里已运行的任务被标成"队列冻结"，与"冻结不影响已运行任务"自相矛盾。
   它验证的是**控制台这一侧**的代码，不能替代集群侧实测。
 - 版本锁定：Volcano `v1.12.0`（源码 + 镜像 + chart 三者对齐），Kueue 清单按 **`v1beta2`** 写
-  （Kueue 0.10 之后只 served 该版本；老集群若只有 `v1beta1` 需回改，字段结构一致），
+  （版本线：`v1beta2` 自 v0.16 起作为存储版本，v0.20 停止 serving `v1beta1`，v0.21 移除；
+  本项目集群 v0.21.1 只有 `v1beta2`。老集群若只有 `v1beta1` 需回改，字段结构一致），
   K8s 由 kind 决定（1.31）。插件与 scheduler 版本强耦合，升级要走 `VOLCANO_VERSION=x.y.z make plugin` 重新编译验证。
 
 ---
@@ -132,6 +133,8 @@ pwsh -File deploy/server/deploy-to-server.ps1 -Server 180.184.175.138 -Key C:\Us
 ```
 
 完整步骤、验证清单、运维命令见 **`docs/08-cloud-deploy-guide.md`**，踩坑记录见 **`docs/09-deploy-issues.md`**。
+目标机的 docker / go / git / kind 已补齐（docker 29.10.2、go 1.23.4、kind 0.31.0，含 `FORWARD` 策略修复），
+细节见手册 §9，可以直接在服务器上编译后端或构建 `zoneaware` 调度器镜像。
 
 ---
 

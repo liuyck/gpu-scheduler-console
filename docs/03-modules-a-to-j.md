@@ -1,44 +1,80 @@
 # 03 · A~J 逐模块：实现、验证、边界
 
 每段结构固定：**要求 → 实现 → 现场验证（要看到的输出）→ 边界/坑**。
-命令默认在仓库根目录执行，`kubectl` 已指向 kind 集群（`scripts/up.sh` 会导出 `.run/gpu-pool.kubeconfig`）。
+命令默认在仓库根目录执行。
+
+## 0. 环境声明（先看这一段，否则下面的命令会跑空）
+
+本仓库有**两套运行环境**，下面的命令统一用 `$KC` 指 kubeconfig，**先选一套**：
+
+```bash
+# 环境一（默认）：面试/演示用的云主机 k3s，3 节点 × 8 张假卡
+export KC=/etc/rancher/k3s/k3s.yaml            # 在服务器上执行
+# 本机远程访问则用：export KC=~/gpu-live.kubeconfig  （见 docs/06 §1，需 tls-server-name）
+
+# 环境二：自己用 make up 起的 kind 集群
+export KC=.run/gpu-pool.kubeconfig             # scripts/up.sh 结束时导出的路径
+```
+
+之后所有 `kubectl` 都写成 `kubectl --kubeconfig "$KC" …`。两套环境的差异只有三处，其它命令通用：
+节点名（k3s 是 `k3s-server/work01/work02`，kind 是 `gpu-pool-control-plane/gpu-pool-worker*`）、
+假卡的投送方式（k3s 用 ConfigMap 分片 + initContainer，kind 用镜像）、调度器镜像（k3s 是官方
+`vc-scheduler:v1.12.0`，kind 是自建 `…-zoneaware`）。
+
+**各模块的验证程度不同，先看结论再看命令**（口径与 `docs/01` §2.2 证据矩阵一致）：
+
+| 模块 | 程度 | 说明 |
+| --- | --- | --- |
+| A / B / C / D / E / F / G / J | ✅ 实机已验证 | 2026-12-13 在 k3s 集群跑通，记录见 `docs/06` |
+| H | ⚪ 仅设计 | 自建调度器镜像没构建出来，实机是官方镜像、tiers 里没有 `zoneaware`（`09` §7） |
+| I | ⚪ 仅设计 | TDM 时间窗与演示时刻冲突，未实机执行（`06` §5） |
+
+所以 **H、I 两段的"期望输出"是按设计推的，不是实测记录**。照抄命令会看到 `plugin not found` 或没有
+`zoneaware` 日志——那是预期内的失败，不是环境坏了。
 
 ---
 
-## A · 带加速卡的可用环境（≥2 worker、任务真跑、卡数不漂移）
+## A · 带加速卡的可用环境（≥2 工作节点、任务真跑、卡数不漂移） 【✅ 实机】
 
 **实现**
 - kind 1 control-plane + 3 worker（`deploy/kind/cluster.yaml`），每台打 `topology.zone` / `network.class` /
-  `node.kubernetes.io/instance-type=gpu-node-8x`。
+  `node.kubernetes.io/instance-type=gpu-node-8x`；k3s 环境是 1 server + 2 agent，同一套标签手工打上。
 - 加速卡由自研 device plugin 提供（`deploy/fake-gpu/`）：向 kubelet 注册 `nvidia.com/gpu`，
   `ListAndWatch` 返回 8 个 healthy device，`Allocate` 返回空设备（容器不需要真正的 /dev/nvidia*）。
-- **明确否决 `kubectl patch node` 造假**：kubelet 每 10s 上报 `node.status`，patch 会在下一轮被覆盖，
+- **明确否决 `kubectl --kubeconfig "$KC" patch node` 造假**：kubelet 每 10s 上报 `node.status`，patch 会在下一轮被覆盖，
   卡数"漂移"——这正是作业里"数量不漂移"要考的点。
 
 **验证**
 ```bash
-kubectl get nodes -o custom-columns='NODE:.metadata.name,GPU:.status.allocatable.nvidia\.com/gpu,ZONE:.metadata.labels.topology\.zone'
-# 期望：3 台 worker 各 8，合计 24
-kubectl -n kube-system get ds fake-gpu-plugin          # DESIRED 3 / READY 3
-kubectl -n gpu-pool get pods -o wide | head            # 演示作业真实 Running
+kubectl --kubeconfig "$KC" get nodes \
+  -o custom-columns='NODE:.metadata.name,GPU:.status.allocatable.nvidia\.com/gpu,ZONE:.metadata.labels.topology\.zone'
+# 期望：3 个节点各 8 卡，合计 24（k3s 环境里 k3s-server 也是 worker，见下）
+kubectl --kubeconfig "$KC" -n kube-system get ds fake-gpu-plugin    # DESIRED 3 / READY 3
+kubectl --kubeconfig "$KC" -n gpu-pool get pods -o wide | head      # 演示作业真实 Running
 ```
+
+**关于"≥2 个工作节点"**：k3s 默认不给 server 打 `NoSchedule` taint，所以 `k3s-server` 同时也是可调度
+worker，它那 8 张卡是真的能用的。因此实机上是 **3 个可调度节点 / 24 卡**，其中 `work01`、`work02`
+两台纯 worker 已满足原型"≥2 个工作节点"的要求，server 的 8 卡算额外收益。这个选择有个直接后果：
+`Σcapability = 22` 的基数包含了 server 的卡，所以任何"把 server 排除在卡池外"的口径都会让配额账对不上。
+想复现"2 worker / 16 卡"的话，给 server 打 taint 并把 `Σcapability` 降到 14 以内。
 
 **边界**：device plugin 只声明资源、不提供设备文件，所以容器里 `nvidia-smi` 会失败——这一点在文档里写清楚，
 不伪装成真卡。换真卡时只要把 DaemonSet 换成 NVIDIA 官方 plugin，其余清单不用改。
 
 ---
 
-## B · 证明业务负载由 Volcano 调度
+## B · 证明业务负载由 Volcano 调度 【✅ 实机】
 
 **实现**：所有演示作业 `spec.schedulerName: volcano`（VolcanoJob 会把它下传到 Pod）；
 每个作业由 `PodGroup` 承载 gang 语义，默认调度器没有这个对象。
 
 **验证（三条独立证据）**
 ```bash
-kubectl -n gpu-pool get pods -o custom-columns=NAME:.metadata.name,SCHEDULER:.spec.schedulerName,NODE:.spec.nodeName
+kubectl --kubeconfig "$KC" -n gpu-pool get pods -o custom-columns=NAME:.metadata.name,SCHEDULER:.spec.schedulerName,NODE:.spec.nodeName
 # 期望：SCHEDULER 列全是 volcano
-kubectl -n gpu-pool get podgroup                 # 每个 job 一个 PG，PHASE=Running/Inqueue
-kubectl -n volcano-system logs deploy/volcano-scheduler --tail=200 | grep -E 'ft-0918|zoneaware'
+kubectl --kubeconfig "$KC" -n gpu-pool get podgroup                 # 每个 job 一个 PG，PHASE=Running/Inqueue
+kubectl --kubeconfig "$KC" -n volcano-system logs deploy/volcano-scheduler --tail=200 | grep -E 'ft-0918|zoneaware'
 # 期望：allocation 日志 + zoneaware 的 placement 日志
 ```
 
@@ -47,7 +83,7 @@ kubectl -n volcano-system logs deploy/volcano-scheduler --tail=200 | grep -E 'ft
 
 ---
 
-## C · 4 个队列、配额 8/4/6/4、超额只排队
+## C · 4 个队列、配额 8/4/6/4、超额只排队 【✅ 实机】
 
 **实现**：`deploy/queues.yaml`（`capability` 硬上限 + `guarantee` 保底 + `reclaimable: true` + `weight: 1`）。
 基线负载让 dept-a 正好用满 8 卡，然后提交一个 8 卡新作业。
@@ -55,9 +91,9 @@ kubectl -n volcano-system logs deploy/volcano-scheduler --tail=200 | grep -E 'ft
 **验证**
 ```bash
 bash scripts/demo.sh c
-kubectl get queue dept-a          # allocated 8 / capability 8
-kubectl -n gpu-pool get vcjob     # train-multimodal Pending，其余 Running 不变
-kubectl -n gpu-pool get podgroup train-multimodal -o yaml | grep -A6 conditions
+kubectl --kubeconfig "$KC" get queue dept-a          # allocated 8 / capability 8
+kubectl --kubeconfig "$KC" -n gpu-pool get vcjob     # train-multimodal Pending，其余 Running 不变
+kubectl --kubeconfig "$KC" -n gpu-pool get podgroup train-multimodal -o yaml | grep -A6 conditions
 # 期望：Unschedulable，message 指向队列资源不足
 ```
 
@@ -66,7 +102,7 @@ kubectl -n gpu-pool get podgroup train-multimodal -o yaml | grep -A6 conditions
 
 ---
 
-## D · 借用与回收的完整往返
+## D · 借用与回收的完整往返 【✅ 实机】
 
 **实现**（`deploy/demo/06-d-borrow-base.yaml` → `07-reclaim.yaml`）
 1. 铺满 24 卡：`d-a-train` 8（dept-a 满）+ `d-b-gang` 4（dept-b 满）+ `d-c-base` 2 + `d-c-borrow` 4（dept-c = 6，
@@ -77,8 +113,8 @@ kubectl -n gpu-pool get podgroup train-multimodal -o yaml | grep -A6 conditions
 **验证**
 ```bash
 bash scripts/demo.sh d
-kubectl get queue                       # 回收前 dept-c 6 / dept-d 0；回收后 dept-c 3 / dept-d 3
-kubectl -n gpu-pool get pods -l volcano.sh/job-name=d-c-borrow
+kubectl --kubeconfig "$KC" get queue                       # 回收前 dept-c 6 / dept-d 0；回收后 dept-c 3 / dept-d 3
+kubectl --kubeconfig "$KC" -n gpu-pool get pods -l volcano.sh/job-name=d-c-borrow
 # 期望：部分 Pod 被删（Terminating），d-reclaim 起来
 ```
 控制台事件时间线会同时出现三类记录：dept-c 的 Pod 被驱逐、dept-d 从 Pending→Running、队列 allocated 变化。
@@ -88,7 +124,7 @@ kubectl -n gpu-pool get pods -l volcano.sh/job-name=d-c-borrow
 
 ---
 
-## E · gang：minMember=4，只剩 2 卡时全 Pending
+## E · gang：minMember=4，只剩 2 卡时全 Pending 【✅ 实机】
 
 **实现**：`09-fill-22.yaml` 把集群填到 22/24（空闲 2 卡），再提交 4 Pod × 1 卡、`minAvailable: 4` 的
 `ocr-batch-01`。gang 插件在 job 级判定：凑不齐 4 个 Pod 的落点，一个都不绑。
@@ -96,10 +132,10 @@ kubectl -n gpu-pool get pods -l volcano.sh/job-name=d-c-borrow
 **验证**
 ```bash
 bash scripts/demo.sh e
-kubectl -n gpu-pool get pods -l volcano.sh/job-name=ocr-batch-01   # 0/4 Running，全部 Pending
-kubectl -n gpu-pool get podgroup ocr-batch-01 -o jsonpath='{.status.conditions}'  # Unschedulable
+kubectl --kubeconfig "$KC" -n gpu-pool get pods -l volcano.sh/job-name=ocr-batch-01   # 0/4 Running，全部 Pending
+kubectl --kubeconfig "$KC" -n gpu-pool get podgroup ocr-batch-01 -o jsonpath='{.status.conditions}'  # Unschedulable
 # 对照实验：把 minAvailable 改成 2，立刻起 2 个 Pod
-kubectl -n gpu-pool patch vcjob ocr-batch-01 --type=merge -p '{"spec":{"minAvailable":2}}'
+kubectl --kubeconfig "$KC" -n gpu-pool patch vcjob ocr-batch-01 --type=merge -p '{"spec":{"minAvailable":2}}'
 ```
 
 **边界**：gang 只保证"要么全起、要么都不起"，不保证"卡在物理上连续"。连续卡是 NUMA/拓扑感知调度的事，
@@ -107,15 +143,18 @@ kubectl -n gpu-pool patch vcjob ocr-batch-01 --type=merge -p '{"spec":{"minAvail
 
 ---
 
-## F · 四类排队原因的区分
+## F · 四类排队原因的区分（控制台共 8 类，见 01 §5） 【✅ 实机】
 
-**实现**：`backend/reason.go` 的判定顺序 = 已调度 → 队列冻结 → 亲和性 → gang → 配额 → 等待。每类都带 `evidence`
-（`queue.status`、`podgroup.conditions`、逐节点空闲卡列表），前端弹窗直接展示，点击可复制对应 `kubectl` 命令。
+**实现**：`backend/reason.go` 的判定顺序（8 类，完整表见 `01` §5）=
+`orphan` → `suspend` → `已调度` → `队列冻结` → `亲和性` → `gang` → `配额` → `资源等待`。
+每类都带 `evidence`（`queue.status`、`podgroup.conditions`、逐节点空闲卡列表），前端弹窗直接展示，
+点击可复制对应 `kubectl` 命令。**注意两处已知限制**：归因本身不读 PodGroup conditions（只展示）；
+亲和性只判 `nodeSelector`（`nodeAffinity`/taints 未解析）。
 
 **验证**
 ```bash
 bash scripts/demo.sh f
-kubectl -n gpu-pool get podgroup
+kubectl --kubeconfig "$KC" -n gpu-pool get podgroup
 curl -s localhost:8080/api/jobs | grep -o '"name":"[^"]*"\|"reasonCode":"[^"]*"'
 ```
 期望四类同时出现：
@@ -150,7 +189,7 @@ can only submit job to queue with state `Open`, queue `dept-d` status is `Closed
 
 ---
 
-## G · 置顶 / 驱逐 / 冻结三项手动干预
+## G · 置顶 / 驱逐 / 冻结三项手动干预 【✅ 实机】
 
 三项都通过**控制台的真实 API** 执行（不是模拟按钮），用 `curl` 也能复现：
 
@@ -169,12 +208,23 @@ curl -X POST localhost:8080/api/queues/dept-c/state -d '{"state":"Closed"}'
 3. 驱逐 `d-c-borrow` → Pod 全删、作业回到排队；
 4. 冻结 dept-c → 新提交的 `g-low-3` 没有 Pod；此刻 dept-c 里在跑的作业不受影响；解冻后恢复。
 
-**边界**：置顶只是"排序靠前"，不能突破 capability（配额是硬上限），也不能让 gang 凑不齐的作业起来。
-所以演示里选的是"排在最前面抢一张空卡"，而不是"置顶就能插队进满配额队列"。
+**边界（两件事要分开讲）**：
+
+1. 置顶**不突破 `capability`**。配额是硬上限，队列额度用满时，置顶的作业照样排队——这一点不变。
+2. 但置顶改变的不只是"排序"，还有**抢占资格**：改完 `priorityClassName` / `podgroup.spec.priority` 之后，
+   Volcano 的 `preempt` action 会在下一个 session 里挑低优先级作业驱逐。实机上就发生过一次——
+   置顶 `ocr-batch-01` 后，6 卡的 `train-llm-01` 被真的赶走（`docs/06` §3 G 行）。
+
+所以演示有两种，**不是二选一**：弱版本是"抢一张刚空出来的卡"，强版本是"抢占低优作业"。实机拿到的是
+强版本，`03` 早期只写了弱版本并把机制说窄了，现已按实测校正。
 
 ---
 
-## H · 自定义 Volcano 插件（一个打分钩子真实生效）
+## H · 自定义 Volcano 插件（一个打分钩子真实生效） 【⚪ 仅设计】
+
+> **本段没有实机证据，以下命令与期望输出是按设计推的。** 实机用的是官方 `vc-scheduler:v1.12.0`，
+> tiers 里没有 `zoneaware`，照下面敲会得到 `plugin not found` 或 `grep -c` 为 0——这是预期内的失败，
+> 不是环境坏了。原因与补齐路径见 `docs/09` §7。
 
 **实现**（`scheduler-plugin/zoneaware/zoneaware.go`）
 - `OnSessionOpen` 里 `ssn.AddNodeOrderFn("zoneaware", fn)`，对每个 `(task, node)` 打分：
@@ -191,10 +241,10 @@ curl -X POST localhost:8080/api/queues/dept-c/state -d '{"state":"Closed"}'
 **验证**
 ```bash
 bash scripts/demo.sh h
-kubectl get nodes -L topology.zone -L network.class
-kubectl -n volcano-system logs deploy/volcano-scheduler | grep -c zoneaware     # > 0
-kubectl -n gpu-pool get pods -l volcano.sh/job-name=data-prep -o wide          # 落在 az2
-kubectl -n gpu-pool get pods -l volcano.sh/job-name=ft-0918 -o wide            # 落在 az1/rdma
+kubectl --kubeconfig "$KC" get nodes -L topology.zone -L network.class
+kubectl --kubeconfig "$KC" -n volcano-system logs deploy/volcano-scheduler | grep -c zoneaware     # > 0
+kubectl --kubeconfig "$KC" -n gpu-pool get pods -l volcano.sh/job-name=data-prep -o wide          # 落在 az2
+kubectl --kubeconfig "$KC" -n gpu-pool get pods -l volcano.sh/job-name=ft-0918 -o wide            # 落在 az1/rdma
 ```
 
 **边界**：打分只影响"多个满足硬约束的节点之间的选择"。如果任务声明 `az2`，但 az2 节点卡不够或
@@ -202,7 +252,10 @@ predicates 不通过，插件也不会违背硬约束去塞——这正是要现
 
 ---
 
-## I · TDM：白天推理优先 / 夜间训练优先
+## I · TDM：白天推理优先 / 夜间训练优先 【⚪ 仅设计】
+
+> **本段没有实机证据。** TDM 的启用时间窗会与演示时刻冲突（把 az1 两台直接判为"窗口关闭"），
+> 所以只做了本地逻辑自测。下面的"核心结论"是机制推演 + 单测结论，不是集群实测；完整说明见 `docs/04`。
 
 机制与完整回答见 `docs/04-kueue-and-tdm.md`，这里只给演示口径：
 
@@ -221,7 +274,7 @@ bash scripts/tdm.sh off     # 还原
 
 ---
 
-## J · Kueue + Volcano 共存，准入与放置分离
+## J · Kueue + Volcano 共存，准入与放置分离 【✅ 实机】
 
 **实现**：`deploy/kueue/`。Kueue 管准入（ClusterQueue 配额 8 卡），Pod 的 `schedulerName` 仍是 volcano，
 并用 `scheduling.volcano.sh/group-name` + `group-min-member` 注解让 Volcano 建 PodGroup 做 gang。
@@ -230,9 +283,9 @@ Kueue **没有官方 VolcanoJob 集成**，所以用 `batch/v1` Job + `suspend: 
 **验证**
 ```bash
 bash scripts/demo.sh j
-kubectl -n gpu-pool get workloads                     # 8 卡作业：ADMITTED；16 卡作业：空/未准入
-kubectl -n gpu-pool get job kueue-infer-4p -o jsonpath='{.spec.suspend}'   # 0 = 已放开
-kubectl -n gpu-pool get pods -l job-name=kueue-overquota                   # 没有 Pod
+kubectl --kubeconfig "$KC" -n gpu-pool get workloads                     # 8 卡作业：ADMITTED；16 卡作业：空/未准入
+kubectl --kubeconfig "$KC" -n gpu-pool get job kueue-infer-4p -o jsonpath='{.spec.suspend}'   # 0 = 已放开
+kubectl --kubeconfig "$KC" -n gpu-pool get pods -l job-name=kueue-overquota                   # 没有 Pod
 ```
 
 **边界**：Kueue 准入 ≠ 能跑起来（Pod 可能因 Volcano gang 不满足而 Pending）；

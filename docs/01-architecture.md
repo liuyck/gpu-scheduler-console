@@ -70,6 +70,24 @@
 尝试，`/api/meta` 会把实际命中的 `workloadApiVersion` 回给前端；队列状态读 `status.state`
 （v1.12 起 `spec.state` 已从 CRD 移除）。
 
+### 2.2 证据矩阵（唯一事实来源，其它文档一律引这张表）
+
+写"已验证"必须有落点。下表的判定口径只有三档：`✅ 实机` / `🟡 仅本地自测` / `⚪ 仅设计`。
+
+| 模块 | 内容 | 程度 | 证据 |
+| --- | --- | --- | --- |
+| A | 环境与卡数（3 节点 × 8 = 24 张假卡） | ✅ 实机 | `docs/06` §2；`evidence/live-overview.json` |
+| B | 调度器为 Volcano、任务真跑 | ✅ 实机 | `docs/06` §2、`evidence/live-after-fix.json`（`scheduler.version`） |
+| C | 4 队列配额 8/4/6/4、超额只排队 | ✅ 实机 | `docs/06` §3（`train-multimodal` 8 卡 → `quota`） |
+| D | 借出 → 回收往返 | ✅ 实机 | `docs/06` §3（dept-c 6→3） |
+| E | gang 调度 | ✅ 实机 | `docs/06` §3（22/24 后提 4 Pod → `gang`） |
+| F | 亲和性 / 冻结 | ✅ 实机（仅 `nodeSelector` 路径） | `docs/06` §3 |
+| G | 置顶 / 驱逐 / 冻结三项手动干预 | ✅ 实机（含一次真实抢占） | `docs/06` §3、§4 |
+| H | `zoneaware` 自定义插件打分 | ⚪ 仅设计 | 无实机证据，原因见 `09` §7 |
+| I | TDM 时间窗内借出 / 分批驱逐 | ⚪ 仅设计 | 无实机证据，原因见 `06` §5 |
+| J | Kueue 准入（admitted / suspend） | ✅ 实机 | `evidence/live-after-fix.json`（`/api/workloads`） |
+| 控制台全链路 | 接口语义、事件链、写操作 | 🟡 本地自测 + ✅ 实机复测 | `localtest_test.go`、`docs/07` §4 |
+
 ## 3. 数据流
 
 ```
@@ -119,11 +137,16 @@ PodGroup 是施工许可证，Pod 是已经盖起来的楼，报数当然要数�
 | 字段 | 来源 | 含义 | 常见误解 |
 |---|---|---|---|
 | `capability` | Queue.spec | 该队列**能拿到多少上限**（含借来的），硬约束 | 以为是"保底"，其实保底是 guarantee |
-| `guarantee` | Queue.spec | 保底份额；reclaim 时不会被压到它以下 | 以为 guarantee 是"独占且必须用满" |
-| `deserved` | Queue.status（proportion 插件算） | 当前应得份额：本队列 guarantee + 剩余空闲按 weight 分得的份额，且不超过 capability | 以为等于 capability，或以为是自己填的 |
+| `guarantee` | Queue.spec（嵌套在 `spec.guarantee.resource.<res>` 下） | 保底份额；reclaim 时不会被压到它以下 | 以为 guarantee 是"独占且必须用满"；以为它是顶层标量 |
+| `deserved` | **Queue.spec**（proportion 插件回写） | 当前应得份额：本队列 guarantee + 剩余空闲按 weight 分得的份额，且不超过 capability | 以为在 `status` 里；或以为是自己填的 |
 | `allocated` | Queue.status | 当前实际占用（所有已绑定 Pod 的 GPU 之和） | 以为等于 Running 的 Pod 数×卡数（含 Pending 已预留的情况） |
-| `reclaimable` | Queue.spec | 超出 deserved 的部分是否允许被其它队列回收 | 以为它能阻止抢占 |
+| `reclaimable` | Queue.spec | 超出 deserved 的部分是否允许被 `reclaim` **这个 action** 拿回去 | 以为它能阻止 `preempt`（抢占是另一套 action，不看它） |
 | `weight` | Queue.spec | 集群有空闲时按权重分配剩余份额 | 以为它压制 guarantee |
+
+**`deserved` 的位置是这张表唯一的反直觉点**：v1.12 的 proportion 插件把结果写回 **`spec.deserved`**（不是
+status），而且**只回写 `root`**，叶子队列（`dept-a`…）的 `spec.deserved` 常年为空。所以代码是
+`spec.deserved` 优先、`status.deserved` 兜底，两者都读不到时用 `guarantee` 当应得份额。
+现场核对：`kubectl get queue dept-a -o yaml | grep -A3 deserved` 在叶子队列上大概率看不到值——这不是 bug。
 
 本项目的具体配置（集群 24 卡）：
 
@@ -135,7 +158,8 @@ PodGroup 是施工许可证，Pod 是已经盖起来的楼，报数当然要数�
 | dept-d 数据平台部 | 4 | 2 | 特征/评估，被回收时的受害者或受益者 |
 | default（平台自用） | — | — | Volcano 内置队列。控制台把它标成 `system-default`：**不参与 borrowed/lendable 计算**，一旦有占用就直接报警（原因见下） |
 
-capability 之和 = 22 < 24，剩 2 卡留给 default。这样设计的好处是：部门队列之间可以互相借，
+capability 之和 = **22**（8+4+6+4），guarantee 之和 = **11**（4+2+3+2），总卡数 24。两个约束都满足：
+`Σcapability = 22 ≤ 24`、`Σguarantee = 11 ≤ 24`。这样设计的好处是：部门队列之间可以互相借，
 但**不可能所有部门同时吃满**，平台始终有 2 卡可用（用来跑运维/监控类作业）。
 
 **上线后实测到的一个真问题**：`kueue-infer-4p` 这个 batch Job 被 Kueue 准入后，Pod 上**没有**
@@ -152,9 +176,10 @@ Pod 模板补队列注解，控制台这边只负责把它喊出来。
 
 **如果 capability 之和 > 集群总卡数会怎样**：不会报错，也不会崩溃，只是"许诺过热"——每个队列都以为
 自己最多能到 8 卡，实际只有 24 卡可分，于是先到先得，后到的队列在 `allocated` 达不到 capability 时
-表现为长时间 Pending（原因不是配额不足，而是集群没有空闲卡），控制台会把它归到"集群容量"而不是
-"配额不足"，容易误判。实践建议：`Σcapability ≤ 总卡数`（本项目 22/24），`Σguarantee ≤ 总卡数`
-一定要满足（本项目 11/24），否则 guarantee 本身就不可能同时兑现。
+表现为长时间 Pending。**这时原因不是配额不足，而是集群没有空闲卡**：控制台把它归到 `gang`
+（"整组需求 > 集群空闲"），而**不是**单列一个"集群容量"原因——早期文档曾承诺过这样一个 code，
+实际代码里从未实现，现已按实现校正。实践建议：`Σcapability ≤ 总卡数`（本项目 22/24），
+`Σguarantee ≤ 总卡数` 一定要满足（本项目 11/24），否则 guarantee 本身就不可能同时兑现。
 
 **borrowed / lendable 为什么要推导**：Volcano 只暴露 `allocated` 与 `deserved`，没有"借了多少"这个字段。
 控制台的规则是：
@@ -164,7 +189,11 @@ borrowed = max(allocated - deserved, 0)     # 我现在用的比应得的多 →
 lendable = max(deserved - allocated, 0)     # 我应得但没用满 → 可被别人借走的量
 ```
 
-前端在这两个数字旁边标「推导」，鼠标悬停给出公式。**不装作这是调度器的事实**，这是本项目的原则之一。
+**这里有一个必须说清的口径坑**：叶子队列的 `spec.deserved` 为空时，代码回落到 `guarantee` 兜底，
+于是 `borrowed` 实际等于 `allocated - guarantee`，语义变成"**超出保底份额多少**"，而不是严格的
+"从别人那儿借了多少"。所以界面上的"跨队列借用"应当读作"超保底占用"。被问"这 8 张借的是谁家的"时，
+正确答案是"它超出自己 guarantee 的部分，谁家空着就是从谁家拿的，Volcano 不记录具体来源"——
+这也是为什么这个数只能标「推导」，不能当事实。
 
 ## 5. 排队原因分类器
 
@@ -190,8 +219,24 @@ lendable = max(deserved - allocated, 0)     # 我应得但没用满 → 可被�
   不存在的调度过程。
 - **配额按整组比，不按单 Pod**：6 Pod × 1 卡塞进 `capability=4` 的队列，第一个 Pod 放得进去、整组永远
   放不进去——这才是配额不足的真实形态。
-- 分类器会读 `PodGroup.status.conditions` 与 k8s Event 的 reason/message 作为佐证，Volcano 自己给出的
-  原因优先于我们的推断。
+
+**能力边界（诚实版，比早期文档收窄）**：分类器**没有**读 `PodGroup.status.conditions` 来决定 code，
+conditions 只是被解析进结构体、在详情弹窗里展示给用户自己看；也没有读 k8s Event 的 reason 做归因。
+早期文档写过"Volcano 给出的原因优先于我们的推断"，那句话目前**不成立**，属于待补能力。
+
+同理，**亲和性判定目前只支持 `nodeSelector`**：`parseSchedulingHints` 只解析 `nodeSelector`，
+`Affinity` 与 `Taints` 恒为空，`reason.go` 里的 `matchNodeAffinity` 虽然写了 `In/NotIn/Exists`
+三种算子，但入参永远是 nil，走不到。也就是说：
+
+| 场景 | 当前结论 | 是否正确 |
+| --- | --- | --- |
+| `nodeSelector: topology.zone=az3`（无此节点） | `affinity` | 正确 |
+| `nodeAffinity: network.class In [rdma]` 却排不上 | `gang` / `quota` / `waiting` | **可能误判**，属已知限制 |
+| Pod 带 `NoSchedule` 容忍、但节点有 taint | 不会因此判 `affinity` | 未建模 |
+| Kueue 的 batch Job 带 `nodeSelector` | 不解析，按资源原因解释 | **可能误判**，属已知限制 |
+
+补这块是纯函数工作量（`In/NotIn/Exists/DoesNotExist` + taint 匹配），但**在补完并写测试之前，文档按现在
+的实际能力说**。
 
 ## 6. 任务状态机
 

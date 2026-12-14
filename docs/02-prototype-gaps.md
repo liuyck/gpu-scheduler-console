@@ -48,7 +48,7 @@
 | `JOBS[].gpu` | 语义混用：`train-llm-01 gpu:8 pods:1` 是"每 Pod 8 卡"，`ft-0918 gpu:4 pods:4` 是"总 4 卡" | 拆成 `gpuPerPod` + `gpuRequired (= minMember × gpuPerPod)`，界面同时展示 |
 | `JOBS[].min` | 只有数字，没有对应实体 | 映射到 `PodGroup.spec.minMember`（真实对象），详情页可直接 `kubectl get podgroup` 核对 |
 | `QUEUES[].state` | 只有"正常" | 映射到队列 `status.state ∈ {Open, Closed}`（v1.12 起 `spec.state` 已从 CRD 移除），冻结时前端整条变灰并标注"冻结中" |
-| `QUEUES[].queued` | 手填数字 | 由快照统计：该队列下 `Running < minMember` 的作业数 |
+| `QUEUES[].queued` | 手填数字 | 由快照统计：`State ∈ {Pending, Preempted}` 的作业数（含 Kueue 里 `suspend` 的 batch Job），整组需求求和进 `queuedGpu` |
 | `QUEUES[].borrow/lend` | 假设存在该字段 | 按 `allocated vs deserved` 推导，标「推导」；**v1.12 的 proportion 只回写 `root` 的 `spec.deserved`，叶子队列为空，此时用 `guarantee` 兜底**（真集群实测，见 `docs/06`） |
 | `EVENTS[].t` | 固定字符串时间 | 真实时间戳（快照 diff / 原生 Event / console-action 三源合并） |
 | `NODES[].model` | "Ascend 910B 64G" 写在数据里 | 从节点 label `node.kubernetes.io/instance-type` 取，取不到就显示 `-`（假卡环境里我们打了 `gpu-node-8x`） |
@@ -64,12 +64,42 @@
 2. **许诺过热**：每个队列都以为自己能到 8 卡，实际总容量 24 卡。结果是"先到先得"——先提交的队列把卡占满，
    后提交的队列虽然 `allocated < capability`，却因为**集群没有空闲卡**而长时间 Pending。
 3. **诊断会误导人**：这时如果只看队列，会得出"配额还有余量，为什么排不上"的困惑；真正的瓶颈是集群容量。
-   本项目的排队原因分类器因此把"capability 未满但集群无空闲卡"单独标成 `Waiting/集群容量`，不混进"配额不足"。
+   本项目的排队原因分类器**把"capability 未满但集群无空闲卡"归入 `gang`**（判定条件就是"整组需求 > 集群
+   空闲"），不单独立类、也不混进"配额不足"。不单独立类的理由：这个状态的处置动作和 gang 完全一样
+   （等卡，不是等配额），单列只会让状态机多一个语义重叠的分支；要让用户看出差别，靠 `evidence`
+   里的「集群空闲 N 张 / 整组需要 M 张」这行字，而不是再加一个 code。
 4. **guarantee 之和超发更危险**：guarantee 是 reclaim 的下界，`Σguarantee > 总卡数` 意味着至少有一个队列的
    保底永远无法兑现，reclaim 会陷入"抢了又被抢回去"的振荡。
 5. 本项目的配置：`Σcapability = 22 ≤ 24`，`Σguarantee = 11 ≤ 24`，剩 2 卡给 `default`（平台自用）。
 
-## 6. 结论：控制台的三条铁律
+## 6. 原型元素 × 实现对照（页面级，评审可逐行打勾）
+
+§4 只对了字段。原型真正要交的是"5 个页面 + 每页的追问"，所以这张表按**控件**列，而不是按字段列。
+
+| 原型元素 | 原型要求 | 实现位置 | 数据来源 | 证据 / 备注 |
+| --- | --- | --- | --- | --- |
+| 总览 KPI「跨队列借用中」 | 反映真实借用 | `index.html` 卡片 + `api.go` `totals.borrowed` | `Σ max(allocated − deserved, 0)`；叶子队列 `deserved` 空时退化为 `allocated − guarantee` | `01` §4；**读作"超保底占用"**，不是严格借用 |
+| 总览 KPI「排队中（等待 N 张卡）」 | 等待卡数 = 未运行作业的整组需求 | `totals.queuedGpu` | 各作业 `minMember × gpuPerPod` 求和（不含已运行部分） | `01` §4/§5 |
+| 总览 KPI「利用率」 | used / 总卡数 | `totals.utilization` | 节点侧 `allocatable` 与已绑定 Pod 的 GPU 之和 | 实机 8/24 = 0.333 |
+| 队列页 借出 / 借入 两列 | 区分方向 | 前端标「推导」 | 同上公式的正负两侧 | `01` §4 |
+| 队列页 改配额 / 新建队列 | 内联编辑 | `POST /api/queues/{name}/capability`、`POST /api/queues` | 直写 Queue CR | `07` P2-1；实机建过 `dept-e` 再删掉 |
+| 队列页 冻结 / 解冻 | 一键切换 | `POST /api/queues/{name}/state` | `status.state ∈ {Open, Closed, Closing}` | `07` P0-4（非法值现在 400） |
+| 任务页 4 类排队原因 | 可下钻到证据 | `reason.go` 8 类 | Queue / Pod / PodGroup / Workload 快照 | `01` §5；弹窗同时显示 `evidence` 与 PodGroup conditions |
+| 任务页 置顶 / 驱逐 | 真写 API | `/priority`、`/evict` | patch PodGroup + 删 Pod | `03` G 段（含一次真实抢占） |
+| 任务页 详情 | 能看到 Pod / 节点 / 条件 | `GET /api/jobs/{ns}/{name}` | 与列表同一套视图模型 + conditions | `07` P1-6 |
+| 节点页 卡位 4 态图例 | 空闲 / 已分配 / 预留 / 故障 | 砍掉「预留」，保留 3 态 | Pod 绑定结果 | `07` P2-5；图例已同步 |
+| 事件「绑定至 gpu-node-01 卡位 #7」 | 可追溯到具体卡位 | 逻辑序号 | Pod 绑定 + 顺序占位 | 序号是**逻辑**序号，界面已标注 |
+| 事件页 导出 JSON | 原型有按钮 | `exportEvents()` | 前端已拉取的 `S.events` 数组 | **导出内容**：`{time, level, kind, subject, message, meta, source}`；最多最近 400 条；不脱敏（含 namespace / Pod 名），可用于复盘与贴给评审 |
+| 事件页 来源区分 | 能看出是谁说的 | `source` 列 | `k8s-event` / `volcano-condition` / `kueue-status` / `console-diff` / `console-action` | `01` §7 |
+
+两个口径补充，避免评审追问时答不上：
+
+- **"借用中"退化的原因**：v1.12 的 proportion 只回写 `root` 的 `spec.deserved`，叶子队列为空 → 代码回落
+  `guarantee`。所以这个 KPI 的准确读法是"超出自己保底份额的占用"，Volcano 不记录"从哪个队列借的"。
+- **"卡位 #N"**：K8s 没有物理 GPU index 的语义，序号由"按 Pod 名排序后顺序占位"生成，只用于人读，
+  不能拿去和 `nvidia-smi` 的 GPU 编号对照。
+
+## 7. 结论：控制台的三条铁律
 
 1. **不显示拿不到的数字**：要么来自 API，要么是**有公式且标注为推导**的值；
 2. **不为好看编状态**：没有 `reserved` 就不画 `reserved`，宁可让"gang 进度"待在任务详情里；

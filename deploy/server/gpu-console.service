@@ -1,0 +1,18 @@
+[Unit]
+Description=GPU Pool Scheduler Console (K8s + Volcano + Kueue)
+Documentation=file:///opt/gpu-console/README-deploy.md
+After=network-online.target k3s.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/opt/gpu-console/bin/console -addr 0.0.0.0:8080 -kubeconfig /etc/gpu-console/kubeconfig -interval 2s
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+StandardOutput=append:/var/log/gpu-console.log
+StandardError=append:/var/log/gpu-console.log
+
+[Install]
+WantedBy=multi-user.target

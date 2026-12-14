@@ -128,11 +128,11 @@ tier2 `overcommit(1.0)/drf/predicates/proportion/nodeorder`）。
 | 模块 | 场景 | 实机结果 |
 | --- | --- | --- |
 | A | 基线负载 | 6 个 vcjob 共 16 卡全部 Running，控制台读数 `总 24 / 已用 16 / 空闲 8` |
-| C | 配额硬上限 | `train-multimodal`（4 卡）进 Pending，原因码 `quota`：「capability=8，已分配 8，再放 4 卡会超硬上限」 |
+| C | 配额硬上限 | `train-multimodal`（2 Pod × 4 卡 = 8 卡）进 Pending，原因码 `quota`：「capability=8，已分配 8，这个作业整组需要 8 张，放不下」 |
 | E | gang 调度 | 先填到 22/24，再提 4 Pod 的 gang 作业 → 4 个 Pod 全 Pending，原因码 `gang`：「整组需要 4 张卡，集群只有 2 张空闲」 |
 | F-1 | 亲和性 | `nodeSelector: topology.zone=az3` → Pending，原因码 `affinity`（不是笼统的"资源不足"） |
 | F-2 | 队列冻结 | 关闭 `dept-d` 后提交被 webhook 拒绝；已在跑的 `feature-store` 不受影响，控制台队列状态显示 `Closed` |
-| D | 借出 → 回收 | `06` 造出 24/24 全满（dept-c 用 6 张、其中 3 张是借的）→ `07` 提 dept-d 3 卡 → dept-c 被回收掉 1 个 Pod、`d-reclaim` 3 个 Pod 全部 Running |
+| D | 借出 → 回收 | `06` 造出 24/24 全满（dept-c 用 6 张、其中 3 张是借的）→ `07` 提 dept-d 3 卡 → dept-c 被回收掉 3 个 Pod（每个 1 卡，6→3）、`d-reclaim` 3 个 Pod 全部 Running |
 | G | 手动干预 | 控制台「置顶」把 `ocr-batch-01` 提到 `gpu-urgent` → Volcano 下一轮真的抢占：`train-llm-01`（6 卡）被驱逐并回到 Pending |
 | J | Kueue 准入 | `kueue-infer-4p`（4×2=8 卡 = 配额上限）被准入，4 个 Pod 交给 Volcano 放置成功；`kueue-overquota`（16 卡）Workload 拿不到 flavor 分配、Job 一直 `suspend: true`、**集群里连 Pod 都不存在** |
 | H | zoneaware 打分 | **未实机验证**（见下节） |
