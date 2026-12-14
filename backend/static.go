@@ -60,6 +60,12 @@ func (a *App) staticHandler(webFS fs.FS, indexHTML []byte) http.Handler {
 			index(w, r)
 			return
 		}
+		// 原型没有 favicon，浏览器默认会来要一次；回 204 而不是 404，
+		// 免得控制台里挂着一条「加载失败」，被误当成接口坏了。
+		if p == "/favicon.ico" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		// 静态资源（含 live.js）不缓存：改完脚本刷新即生效，不用教用户清缓存
 		if strings.HasSuffix(p, ".js") {
 			w.Header().Set("Cache-Control", "no-store")
