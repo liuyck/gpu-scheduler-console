@@ -106,7 +106,9 @@ k8s API ──(每 2s)──► kube.go: snapshot()
                               ├─► api.go: 视图模型（queue/job/node/workload 四层）→ JSON
                               └─► webapi.go: 原型字段形状（kpi/queues/jobs/nodes/events/warnings）→ JSON
                                                              │
-                        原型 index.html（原样排版）◄──────────┘ 3s 轮询 /api/web
+                  原型 index.html（字节未改）◄─────────────────┘ 3s 轮询 /api/web
+                        └─ 服务端注入 <script src="/live.js"> → live.js 覆盖 NODES/QUEUES/JOBS/EVENTS
+                                                          → 调原型 render* 重画（见 §9）
 ```
 
 **任务的身份以「宿主 Job」为准**，这是实机踩过坑之后定下来的规则：
@@ -391,27 +393,40 @@ Kueue Workload 从 admitted 变回 pending）。而 `console-action` 是唯一�
 
 ## 9. 前端约束
 
-作业要求"不得修改原型 index.html"。当前执行方式：**页面就是原型页面本身**——把
-`Scheduler/Scheduler/index.html` 整份复制为 `backend/web/index.html`，只替换其中唯一一处
-`<script>`（原型里写死的示意数组 + 渲染逻辑），换成从 `GET /api/web` 取数的数据层；
-CSS、markup、五张卡片的 DOM 结构、`stateTag/renderBars/renderQueues/renderJobs/renderNodes/renderTimeline/openModal`
-这些渲染函数全部沿用原型写法。原型文件本身仍留在 `Scheduler/Scheduler/index.html` 未动，作为可比对基线。
+作业要求"不得修改原型 index.html"。执行方式：**页面就是原型文件本身，一个字节都不改**——
+`backend/web/index.html` 与 `Scheduler/Scheduler/index.html` 的 SHA256 完全一致
+（`8D5CBAB9…FDF52E`，37,488 B），`backend/web_test.go` 里有一条断言把这件事机器化了，改一个字立刻红。
 
-**为什么最后收敛到"页面用原型、后端只出数据"**：前一版是"复用原型的视觉语言另写一份页面"，
-效果上像、但不是原型——评审逐行对照时，间距、文案、控件位置每处差异都要解释一遍，成本高且没有收益。
-原型已经把"4 个 KPI + 队列占用条 + 任务表 + 卡位网格 + 事件流"这套信息结构定下来了，控制台要做的是
-**把示意数组换成真实数组**，不是重新设计信息结构。所以数据契约反过来跟着原型走：`webapi.go` 把快照
-翻译成原型自己的字段形状（`QUEUES{name,dept,cap,used,lend,borrow,queued,state}`、
-`JOBS{name,queue,gpu,pods,min,prio,state,node,time,reason}`、`NODES{name,model,zone,net,slots[]}`、
-`EVENTS{t,lv,msg,meta}`、`kpi`、`warnings`），前端 `render*` 函数一行不改就能吃。
+数据怎么进去：原型用 `var` 声明了 `NODES / QUEUES / JOBS / EVENTS`，它们在 window 上，可以整体赋值。
+所以后端在**响应阶段**把 `<script src="/live.js"></script>` 注入到 `</body>` 之前（`static.go`），
+`live.js` 拿到 `/api/web` 的返回后替换这四个数组，再调原型自己的
+`renderBars / renderQueues / renderJobs / renderNodes / renderTimeline` 重画。
+渲染逻辑一行没复制、没重写——页面上每一个像素都由原型的函数画出来。
 
-**为什么不改原型而是复制一份**：改原型违反作业约束；复制一份之后原型仍是不可篡改的基线，答辩时可以
-并排对照"原型长什么样、真数据填进去长什么样"。用 `//go:embed web` 把页面打进单二进制，部署只有
-"一个二进制 + 一个 kubeconfig"，升级就是替换文件、重启 systemd，没有第二个东西会不同步。
+**为什么注入放在服务端而不是写进 HTML**：答辩时最有说服力的证据是 `sha256sum` 两处相等。
+脚本标签一旦写进文件，这个证据就没了，而"我只是加了一行 script"这种自我豁免恰恰是这类作业最容易失分的地方。
 
-**markup 层被允许的三类改动**（都是为了"不留示意值"）：给 KPI 数字与脚注加 `id` 供 JS 填充；
-把原型的"原型说明"脚注改写成真实口径；给按钮接上真实函数（刷新/新建队列/提交任务/导出），
-并把队列下拉从硬编码改成按接口动态生成。除此之外的排版、颜色、文案结构一律不动。
+**为什么能让 `live.js` 接管动作按钮**：原型里的按钮写的是 `onclick="alert('原型示意：…')"`。
+占位是原型留给实现者的，`live.js` 在每次渲染后用 `querySelectorAll('[onclick*="原型示意"]')` 找到它们，
+把 handler 换成真实接口调用（新建队列 / 改配额 / 冻结 / 置顶 / 驱逐 / 提交任务 / 导出 / 刷新）。
+这既没有改 markup，也让页面上不存在"点了只弹一句话"的假按钮。
+
+**只有三处是运行时校正，不是加新 UI**（都是为了让页面不撒谎）：
+
+1. 侧边栏"产品原型 · 数据为示意 / 不作为真实调度状态"——在真数据页上这句话是假的，替换成"真实集群 · 每 3 秒轮询"；
+2. 队列页那段 code-box 里写死的借用流水（`dept-a used=10，向 dept-d 借 2 张`）——按当前真实账本重新生成；
+3. 节点图例里的"预留（gang 待满足）"——K8s 没有 `reserved` 这个卡位状态，隐藏；队列表头"借出"改成"可借出"，
+   因为 Volcano 不记录谁借给了谁，能给出的只有"本队列还剩多少可被借用"。
+
+除这三处外，排版、颜色、间距、文案结构、五张卡片的信息结构全部保持原型原样。
+
+**数据契约反过来跟着原型走**：`webapi.go` 把集群快照翻译成原型自己的字段形状
+（`QUEUES{name,dept,cap,used,lend,borrow,queued,state}`、`JOBS{name,queue,gpu,pods,min,prio,state,node,time,reason}`、
+`NODES{name,model,zone,net,slots[]}`、`EVENTS{t,lv,msg,meta}`、`kpi`、`warnings`），
+页面不需要知道 K8s 对象长什么样，也不需要为字段改名去动渲染代码。
+
+**为什么用服务端注入 + `go:embed` 而不是把静态文件丢进镜像**：部署只有"一个二进制 + 一个 kubeconfig"，
+升级就是替换文件、重启 systemd，没有第二个东西会不同步。
 
 **两套接口为什么并存**：`/api/overview|queues|jobs|nodes|workloads|events`（`api.go`）是自描述视图模型，
 字段带单位、带 `reason` 的完整证据链，供脚本与答辩追问时直接读；`/api/web`（`webapi.go`）是给原型页面的

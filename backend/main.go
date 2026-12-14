@@ -72,6 +72,6 @@ func routes(app *App) (*http.ServeMux, error) {
 	if err != nil {
 		return nil, err
 	}
-	mux.Handle("/", http.FileServer(http.FS(sub)))
+	mux.Handle("/", app.staticHandler(sub, indexHTML))
 	return mux, nil
 }

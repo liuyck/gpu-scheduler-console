@@ -3,8 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<link rel="icon" href="data:,">
-<title>算力池调度控制台</title>
+<title>算力池调度控制台 · 原型</title>
 <style>
 :root{
   --primary:#2F54EB; --primary-dark:#1D3EC7; --primary-light:#E0E7FF;
@@ -202,7 +201,7 @@ table{border-collapse:collapse;width:100%}
         <span>调度事件</span>
       </div>
     </nav>
-    <div class="sidebar-foot">数据来自真实集群<br>每 3 秒轮询 /api/web</div>
+    <div class="sidebar-foot">产品原型 · 数据为示意<br>不作为真实调度状态</div>
   </aside>
 
   <!-- ================= Main ================= -->
@@ -211,14 +210,13 @@ table{border-collapse:collapse;width:100%}
       <h1 id="pageTitle">调度总览</h1>
       <span class="sub" id="pageSub">Volcano 调度池 · 单集群</span>
       <div class="top-right">
-        <span class="chip" id="schedChip"><span class="dot"></span>scheduler: volcano</span>
-        <span class="chip" id="chipUpdated">快照 —</span>
+        <span class="chip"><span class="dot"></span>scheduler: volcano</span>
+        <span class="chip" id="chipUpdated">刷新于 14:32:08</span>
         <div class="avatar">运</div>
       </div>
     </header>
 
     <div class="content-area">
-      <div id="dataBanner" style="display:none;margin-bottom:12px;padding:10px 14px;border:1px solid #FEDF89;background:var(--warning-bg);border-radius:var(--r-card);color:#B54708;font-size:12.5px;line-height:1.6"></div>
 
       <!-- ---------- 总览 ---------- -->
       <section class="page-content active" id="page-overview">
@@ -226,30 +224,30 @@ table{border-collapse:collapse;width:100%}
           <h2>调度总览</h2>
           <p>整个算力池的配额分配、排队与抢占态势</p>
           <div class="right">
-            <button class="btn" onclick="load()">刷新</button>
+            <button class="btn" onclick="alert('原型示意：这里会触发一次实时刷新')">刷新</button>
           </div>
         </div>
 
         <div class="grid-kpi">
           <div class="kpi">
             <div class="label">总加速卡</div>
-            <div class="val" id="kpiTotal">-<span class="unit">张</span></div>
-            <div class="foot" id="kpiTotalFoot">-</div>
+            <div class="val">24<span class="unit">张</span></div>
+            <div class="foot">3 节点 · 单节点 8 卡</div>
           </div>
           <div class="kpi">
             <div class="label">已分配</div>
-            <div class="val" id="kpiUsed">-<span class="unit">张</span></div>
-            <div class="foot" id="kpiUsedFoot">-</div>
+            <div class="val" id="kpiUsed">18<span class="unit">张</span></div>
+            <div class="foot">利用率 75%</div>
           </div>
           <div class="kpi">
             <div class="label">排队中任务</div>
-            <div class="val" id="kpiQueued">-<span class="unit">个</span></div>
-            <div class="foot" id="kpiQueuedFoot">-</div>
+            <div class="val" id="kpiQueued">3<span class="unit">个</span></div>
+            <div class="foot">合计等待 13 张卡</div>
           </div>
           <div class="kpi">
             <div class="label">跨队列借用中</div>
-            <div class="val" id="kpiBorrowed">-<span class="unit">张</span></div>
-            <div class="foot" id="kpiBorrowedFoot">-</div>
+            <div class="val" id="kpiBorrowed">2<span class="unit">张</span></div>
+            <div class="foot">dept-a 借用 dept-d 配额</div>
           </div>
         </div>
 
@@ -274,8 +272,7 @@ table{border-collapse:collapse;width:100%}
         </div>
 
         <div class="foot-note">
-          数据来源：<b>/api/web</b>。四个 KPI、队列占用条、事件流每次都取自同一份集群快照（一次采集同一时刻），
-          页面没有本地示意值；看不清口径时看「借用」定义：只有 allocated &gt; capability 才算借用，条上画斜纹。
+          原型说明：本页仅表达「需要被呈现什么」，所有数值均为示意。实现时须来自真实调度器状态，不允许写死。
         </div>
       </section>
 
@@ -283,8 +280,8 @@ table{border-collapse:collapse;width:100%}
       <section class="page-content" id="page-queues">
         <div class="page-head">
           <h2>队列与配额</h2>
-          <p>每个部门一个队列，capability 为声明额度；已用超过额度的部分才算借用，必要时按 reclaimable 回收</p>
-          <div class="right"><button class="btn primary" onclick="newQueue()">新建队列</button></div>
+          <p>每个部门一个队列，配额为硬上限；空闲配额可被其他队列借用，必要时按 reclaimable 回收</p>
+          <div class="right"><button class="btn primary" onclick="alert('原型示意：新建队列')">新建队列</button></div>
         </div>
 
         <div class="card">
@@ -304,14 +301,19 @@ table{border-collapse:collapse;width:100%}
         <div class="card" style="margin-top:14px">
           <div class="card-hd"><h3>配额关系</h3><span class="hint">借用与回收的流向</span></div>
           <div class="card-bd">
-            <div class="code-box" id="quotaFlow">加载中…</div>
+            <div class="code-box">dept-a  capability=8   used=10   ↗ 向 dept-d 借用 2 张（reclaimable）
+dept-b  capability=4   used=4    ← 满配额
+dept-c  capability=6   used=2    ← 自身余 4 张（可被借用）
+dept-d  capability=4   used=2    ← 自身用 2 张，另 2 张已借给 dept-a → 可用 0
+
+回收触发条件：出借方（dept-d）有新任务提交但自身配额不足时，调度器按 reclaimable 回收被借用的配额。
+当前 eval-suite（dept-d，需 2 卡）已因这个原因排队。</div>
           </div>
         </div>
 
         <div class="foot-note">
-          口径：capability 是队列声明额度，Volcano 的 proportion <b>不构成准入拦截</b>（实测 8/8 时仍能调度新作业）；
-          控制台在提交口按 capability 前置校验并直接 409，集群级强拦需要把队列改造成 Kueue 的 ClusterQueue（nominalQuota）。
-          deserved 由调度器按比例算出，叶子队列常为空（v1.12 只回写 root），所以它只作为参考显示、不参与借用统计。
+          原型说明：本页要求实现者解释清楚 capability / deserved / reclaimable / proportion 各自的作用与相互关系，
+          并证明「超额提交只排队、不影响其他队列」。仅把 YAML 抄进去不算完成。
         </div>
       </section>
 
@@ -320,21 +322,19 @@ table{border-collapse:collapse;width:100%}
         <div class="page-head">
           <h2>任务队列</h2>
           <p>工作负载以 PodGroup 为单位调度；同一组内 Pod 必须全部满足才启动（gang）</p>
-          <div class="right"><button class="btn primary" onclick="submitJob()">提交任务</button></div>
+          <div class="right"><button class="btn primary" onclick="alert('原型示意：提交任务')">提交任务</button></div>
         </div>
 
         <div class="filters">
           <select class="select" id="fQueue" onchange="renderJobs()">
             <option value="">全部队列</option>
+            <option>dept-a</option><option>dept-b</option><option>dept-c</option><option>dept-d</option>
           </select>
           <select class="select" id="fState" onchange="renderJobs()">
             <option value="">全部状态</option>
             <option value="Running">Running</option>
             <option value="Pending">Pending</option>
             <option value="Preempted">Preempted</option>
-            <option value="Completed">Completed</option>
-            <option value="Failed">Failed</option>
-            <option value="Aborted">Aborted</option>
           </select>
           <input class="input" id="fKw" placeholder="搜索任务名" style="width:200px" oninput="renderJobs()">
         </div>
@@ -354,8 +354,8 @@ table{border-collapse:collapse;width:100%}
         </div>
 
         <div class="foot-note">
-          「排队原因」不是模板文案：由后端按 <b>无宿主 PodGroup → Kueue 未准入 → 已调度 → 队列冻结 → 亲和性 → gang 容量 → 配额</b>
-          的顺序判定，每条结论都带证据（PodGroup condition / Workload condition / Pod 绑定情况），点「排队原因」可下钻。
+          原型说明：<b>「查看排队原因」是本题的关键交互</b>——必须给出真实原因（配额不足 / 亲和性不满足 / gang 无法满足 / 队列被冻结），
+          而不是一句「资源不足」。数据应来自调度器事件或 PodGroup 状态。
         </div>
       </section>
 
@@ -373,15 +373,15 @@ table{border-collapse:collapse;width:100%}
             <div class="legend">
               <span><i></i>空闲</span>
               <span><i class="u"></i>已分配</span>
+              <span><i class="r"></i>预留（gang 待满足）</span>
               <span><i class="f"></i>故障 / 已隔离</span>
             </div>
           </div>
         </div>
 
         <div class="foot-note">
-          节点上的 zone / network-class 来自节点 label（由部署清单写入），可用于核对亲和与打分结果；
-          卡位是「逻辑序号」：K8s 不暴露物理 GPU index，序号按 Pod 绑定顺序占位，不能和 nvidia-smi 对照。
-          控制台不展示「预留」态——Volcano 的 gang 预留不占节点卡位，那一格只能靠猜。
+          原型说明：节点上的 zone / network-class 标签用于验证「亲和与打分」是否符合预期；
+          卡位状态必须与任务表、调度事件一致，三者对不上即视为未完成。
         </div>
       </section>
 
@@ -390,14 +390,13 @@ table{border-collapse:collapse;width:100%}
         <div class="page-head">
           <h2>调度事件</h2>
           <p>调度、排队、抢占、回收的完整链路，用于定位「为什么没调度上」</p>
-          <div class="right"><button class="btn" onclick="exportEvents()">导出</button></div>
+          <div class="right"><button class="btn" onclick="alert('原型示意：导出事件')">导出</button></div>
         </div>
 
         <div class="card"><div class="card-bd"><div class="timeline" id="eventTimeline"></div></div></div>
 
         <div class="foot-note">
-          事件来自三处：K8s Event（Pod 级）、Volcano PodGroup condition、Kueue Workload condition，外加控制台自己造成的状态变化。
-          10 分钟内同源同文案的事件会合并计数；Volcano 的英文原文保留在 meta 里，正文是中文结论（需要几张、空几张、缺几张）。
+          原型说明：事件必须可追溯到具体任务与节点，且能解释每一次抢占/回收的触发方与被影响方。
         </div>
       </section>
 
@@ -416,425 +415,247 @@ table{border-collapse:collapse;width:100%}
 
 <script>
 /* ============================================================
-   页面结构、样式、交互全部沿用原型 index.html；
-   唯一变化：原型里的示意数组（NODES / QUEUES / JOBS / EVENTS）
-   改为从后端 /api/web 拉取，后端数据全部由集群状态实算。
+   原型数据（全部为示意值）
    ============================================================ */
-var NODES = [], QUEUES = [], JOBS = [], EVENTS = [], KPI = {}, WARN = [];
+var NODES = [
+  { name:'gpu-node-01', model:'Ascend 910B 64G', zone:'az1', net:'rdma',
+    slots:['used','used','used','used','used','reserved','free','free'] },
+  { name:'gpu-node-02', model:'Ascend 910B 64G', zone:'az1', net:'rdma',
+    slots:['used','used','used','used','used','free','free','fault'] },
+  { name:'gpu-node-03', model:'Ascend 910B 64G', zone:'az2', net:'tcp',
+    slots:['used','used','used','used','used','used','used','used'] }
+];
 
-function esc(v) {
-  return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
-    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+var QUEUES = [
+  { name:'dept-a', dept:'大模型应用部',   cap:8, used:10, lend:0, borrow:2, queued:2, state:'正常' },
+  { name:'dept-b', dept:'智能计算平台部', cap:4, used:4,  lend:0, borrow:0, queued:0, state:'正常' },
+  { name:'dept-c', dept:'视觉检索部',     cap:6, used:2,  lend:0, borrow:0, queued:0, state:'正常' },
+  { name:'dept-d', dept:'数据平台部',     cap:4, used:2,  lend:2, borrow:0, queued:1, state:'正常' }
+];
+
+var JOBS = [
+  { name:'train-llm-01',      queue:'dept-a', gpu:8, pods:1, min:1, prio:100, state:'Running',   node:'gpu-node-03', time:'10-12 09:18',
+    reason:'已调度至 gpu-node-03（az2 / tcp），任务声明偏好 az1，但 az1 无满足 8 卡的节点' },
+  { name:'infer-rag-02',      queue:'dept-a', gpu:2, pods:1, min:1, prio:80,  state:'Running',   node:'gpu-node-01', time:'10-12 09:22',
+    reason:'已调度至 gpu-node-01（az1 / rdma），满足任务的地域亲和声明' },
+  { name:'ft-0918',           queue:'dept-b', gpu:4, pods:4, min:4, prio:60,  state:'Running',   node:'gpu-node-02', time:'10-12 09:30',
+    reason:'gang 已满足，4 个 Pod 全部绑定至 gpu-node-02' },
+  { name:'train-multimodal',  queue:'dept-a', gpu:8, pods:2, min:2, prio:90,  state:'Pending',   node:'—', time:'10-12 14:05',
+    reason:'配额不足：dept-a 配额 8 张，当前已用 10 张（含借用 2 张）。需等待自身任务结束释放配额，或等待 dept-d 回收借出的配额' },
+  { name:'ocr-batch-01',      queue:'dept-a', gpu:3, pods:3, min:3, prio:50,  state:'Pending',   node:'—', time:'10-12 14:11',
+    reason:'gang 无法满足：集群仅剩 5 张空闲卡，且分散在 gpu-node-01(1) 与 gpu-node-02(2)，无法凑出 minMember=3 且资源连续的分组' },
+  { name:'eval-suite',        queue:'dept-d', gpu:2, pods:1, min:1, prio:70,  state:'Pending',   node:'—', time:'10-12 14:20',
+    reason:'配额被占用：dept-d 配额 4 张，自身用 2 张，另 2 张已借给 dept-a，可用为 0。已触发 reclaim，等待被借用配额回收' },
+  { name:'nightly-train',     queue:'dept-a', gpu:4, pods:2, min:2, prio:30,  state:'Preempted', node:'—', time:'10-12 02:00',
+    reason:'被高优先级任务 train-multimodal(prio=90) 抢占，已于 14:05 驱逐' },
+  { name:'data-prep',         queue:'dept-c', gpu:1, pods:1, min:1, prio:20,  state:'Running',   node:'gpu-node-01', time:'10-12 11:40',
+    reason:'已调度至 gpu-node-01 卡位 #7。dept-c 队列自身配额充足，未发生借用' },
+  { name:'debug-shell',       queue:'dept-c', gpu:1, pods:1, min:1, prio:10,  state:'Running',   node:'gpu-node-02', time:'10-12 13:02',
+    reason:'开发实例（交互式），已调度至 gpu-node-02 卡位 #6' },
+  { name:'feature-store',     queue:'dept-d', gpu:2, pods:1, min:1, prio:40,  state:'Running',   node:'gpu-node-01', time:'10-12 08:50',
+    reason:'已调度至 gpu-node-01 卡位 #4-#5。dept-d 配额 4 张，自身用 2 张，另 2 张借给 dept-a' }
+];
+
+var EVENTS = [
+  { t:'14:20:11', lv:'warn', msg:'<b>eval-suite</b> 进入 Pending，原因：dept-d 配额 4 张已全部占用（自用 2 + 借出 2）', meta:'queue=dept-d · reclaim 条件已触发' },
+  { t:'14:11:03', lv:'warn', msg:'<b>ocr-batch-01</b> gang 无法满足，minMember=3，可用卡位分散', meta:'queue=dept-a · PodGroup 状态：Inqueue' },
+  { t:'14:05:47', lv:'err',  msg:'<b>train-multimodal(prio=90)</b> 抢占 <b>nightly-train(prio=30)</b>，驱逐 2 个 Pod', meta:'preempt · 释放 4 张卡' },
+  { t:'14:05:30', lv:'ok',   msg:'<b>train-multimodal</b> 调度失败：dept-a 配额不足（8/8 已用，含借用 2）', meta:'queue=dept-a' },
+  { t:'13:02:19', lv:'ok',   msg:'<b>debug-shell</b> 绑定至 gpu-node-02 卡位 #7', meta:'queue=dept-c · 交互式实例' },
+  { t:'11:40:02', lv:'ok',   msg:'<b>data-prep</b> 绑定至 gpu-node-01 卡位 #7', meta:'queue=dept-c · 未借用' },
+  { t:'08:50:31', lv:'ok',   msg:'<b>feature-store</b> 绑定至 gpu-node-01 卡位 #4-#5', meta:'queue=dept-d · 余 2 张已借出' },
+  { t:'09:30:55', lv:'ok',   msg:'<b>ft-0918</b> gang 满足，4/4 Pod 全部调度', meta:'queue=dept-b · minMember=4' },
+  { t:'09:22:40', lv:'ok',   msg:'<b>infer-rag-02</b> 绑定至 gpu-node-01 卡位 #1-#2', meta:'zone=az1 亲和命中' },
+  { t:'09:18:12', lv:'ok',   msg:'<b>train-llm-01</b> 绑定至 gpu-node-03 卡位 #1-#8', meta:'zone=az2 · 偏好未命中' },
+  { t:'02:00:00', lv:'ok',   msg:'<b>nightly-train</b> 提交并调度成功', meta:'queue=dept-a · prio=30' }
+];
+
+var TITLES = {
+  overview:['调度总览','Volcano 调度池 · 单集群'],
+  queues:  ['队列与配额','按部门划分的硬配额与借用关系'],
+  jobs:    ['任务队列','PodGroup 级调度'],
+  nodes:   ['节点与卡位','加速卡分配视图'],
+  events:  ['调度事件','调度链路追踪']
+};
+
+/* ============================================================
+   渲染
+   ============================================================ */
+function nav(key){
+  var items=document.querySelectorAll('.menu-item[data-page]');
+  for(var i=0;i<items.length;i++) items[i].classList.toggle('active', items[i].dataset.page===key);
+  var pages=document.querySelectorAll('.page-content');
+  for(var j=0;j<pages.length;j++) pages[j].classList.toggle('active', pages[j].id==='page-'+key);
+  document.getElementById('pageTitle').textContent=TITLES[key][0];
+  document.getElementById('pageSub').textContent=TITLES[key][1];
+  document.querySelector('.content-area').scrollTop=0;
+}
+
+function stateTag(s){
+  var map={Running:'running',Pending:'pending',Preempted:'preempted',正常:'ok',冻结:'frozen'};
+  return '<span class="tag '+(map[s]||'muted')+'"><span class="dot"></span>'+s+'</span>';
+}
+
+function renderBars(){
+  var el=document.getElementById('overviewBars'), h='';
+  QUEUES.forEach(function(q){
+    var total=q.cap, own=Math.min(q.used-q.borrow<0?0:q.used-q.borrow,total), borrow=Math.max(q.used-own,0);
+    var scale=12; // 满刻度显示 12 张
+    var wOwn=Math.min(own/scale*100,100), wBor=Math.min(borrow/scale*100,100-wOwn);
+    h+='<div class="bar-row">'
+      +'<div class="nm">'+q.name+'</div>'
+      +'<div class="bar-track">'
+        +'<div class="bar-seg own" style="width:'+wOwn+'%"></div>'
+        +(wBor>0?'<div class="bar-seg borrow" style="width:'+wBor+'%"></div>':'')
+      +'</div>'
+      +'<div class="meta">'+q.used+' / '+q.cap+' 张'+(borrow>0?'（借用 '+borrow+'）':'')+'</div>'
+    +'</div>';
   });
+  el.innerHTML=h;
 }
 
-async function api(path, opt) {
-  var r = await fetch(path, Object.assign({ headers: { 'Content-Type': 'application/json' } }, opt || {}));
-  var d = await r.json().catch(function () { return {}; });
-  if (!r.ok) throw new Error((d.error || ('HTTP ' + r.status)) + (d.hint ? ' · ' + d.hint : ''));
-  return d;
-}
-
-function toast(msg) {
-  var el = document.getElementById('toast');
-  if (!el) {
-    el = document.createElement('div');
-    el.id = 'toast';
-    el.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);bottom:26px;max-width:72vw;padding:9px 14px;'
-      + 'border-radius:8px;background:#111827;color:#fff;font-size:12.5px;line-height:1.6;z-index:9999;'
-      + 'opacity:0;transition:opacity .2s;box-shadow:0 6px 24px rgba(0,0,0,.22)';
-    document.body.appendChild(el);
-  }
-  el.textContent = msg;
-  el.style.opacity = '1';
-  clearTimeout(el._t);
-  el._t = setTimeout(function () { el.style.opacity = '0'; }, 4200);
-}
-
-function nav(key) {
-  var items = document.querySelectorAll('.menu-item[data-page]');
-  for (var i = 0; i < items.length; i++) items[i].classList.toggle('active', items[i].dataset.page === key);
-  var pages = document.querySelectorAll('.page-content');
-  for (var j = 0; j < pages.length; j++) pages[j].classList.toggle('active', pages[j].id === 'page-' + key);
-  document.getElementById('pageTitle').textContent = TITLES[key][0];
-  document.getElementById('pageSub').textContent = TITLES[key][1];
-  document.querySelector('.content-area').scrollTop = 0;
-}
-
-function stateTag(s) {
-  var map = {
-    Running: 'running', Pending: 'pending', Preempted: 'preempted', Completed: 'ok',
-    Failed: 'muted', Aborted: 'frozen', '正常': 'ok', '冻结': 'frozen'
-  };
-  return '<span class="tag ' + (map[s] || 'muted') + '"><span class="dot"></span>' + esc(s) + '</span>';
-}
-
-/* ---------------- KPI ---------------- */
-function renderKPI() {
-  var set = function (id, v, unit) {
-    var el = document.getElementById(id);
-    if (el) el.innerHTML = esc(v) + '<span class="unit">' + unit + '</span>';
-  };
-  set('kpiTotal', KPI.gpu || 0, '张');
-  set('kpiUsed', KPI.used || 0, '张');
-  set('kpiQueued', KPI.queuedJobs || 0, '个');
-  set('kpiBorrowed', KPI.borrowed || 0, '张');
-  document.getElementById('kpiTotalFoot').textContent =
-    (KPI.nodes || 0) + ' 节点 · 单节点 ' + (KPI.cardsPerNode || 0) + ' 卡';
-  document.getElementById('kpiUsedFoot').textContent = '利用率 ' + Math.round((KPI.utilization || 0) * 100) + '%';
-  document.getElementById('kpiQueuedFoot').textContent = '合计等待 ' + (KPI.queuedGpu || 0) + ' 张卡';
-  document.getElementById('kpiBorrowedFoot').textContent = (KPI.borrowed || 0) > 0
-    ? '已用超过自身 capability 的部分'
-    : '当前无借用 · 可借出余额 ' + (KPI.lendable || 0) + ' 张';
-}
-
-/* ---------------- 总览 ---------------- */
-function renderBars() {
-  var el = document.getElementById('overviewBars'), h = '';
-  var scale = 1;
-  QUEUES.forEach(function (q) { scale = Math.max(scale, q.cap || 0, q.used || 0); });
-  QUEUES.forEach(function (q) {
-    var total = q.cap, own = Math.min(q.used - q.borrow < 0 ? 0 : q.used - q.borrow, total);
-    var borrow = Math.max(q.used - own, 0);
-    var wOwn = Math.min(own / scale * 100, 100), wBor = Math.min(borrow / scale * 100, 100 - wOwn);
-    h += '<div class="bar-row">'
-      + '<div class="nm">' + esc(q.name) + '</div>'
-      + '<div class="bar-track">'
-      + '<div class="bar-seg own" style="width:' + wOwn + '%"></div>'
-      + (wBor > 0 ? '<div class="bar-seg borrow" style="width:' + wBor + '%"></div>' : '')
-      + '</div>'
-      + '<div class="meta">' + q.used + ' / ' + q.cap + ' 张' + (borrow > 0 ? '（借用 ' + borrow + '）' : '') + '</div>'
-      + '</div>';
+function renderQueues(){
+  var h='';
+  QUEUES.forEach(function(q){
+    h+='<tr>'
+      +'<td class="name mono">'+q.name+'</td>'
+      +'<td>'+q.dept+'</td>'
+      +'<td class="mono">'+q.cap+'</td>'
+      +'<td class="mono">'+q.used+(q.used>q.cap?' <span class="tag pending"><span class="dot"></span>超额</span>':'')+'</td>'
+      +'<td class="mono">'+(q.lend||'—')+'</td>'
+      +'<td class="mono">'+(q.borrow||'—')+'</td>'
+      +'<td class="mono">'+(q.queued||'—')+'</td>'
+      +'<td>'+stateTag(q.state)+'</td>'
+      +'<td><div class="acts">'
+        +'<button class="btn sm" onclick="showQueue(\''+q.name+'\')">详情</button>'
+        +'<button class="btn sm" onclick="alert(\'原型示意：修改 '+q.name+' 的配额\')">改配额</button>'
+        +'<button class="btn sm '+(q.state==='冻结'?'':'danger')+'" onclick="alert(\'原型示意：'+(q.state==='冻结'?'解冻':'冻结')+'队列\')">'+(q.state==='冻结'?'解冻':'冻结')+'</button>'
+      +'</div></td>'
+    +'</tr>';
   });
-  el.innerHTML = h || '<div class="empty">暂无队列</div>';
+  document.getElementById('queueRows').innerHTML=h;
 }
 
-/* ---------------- 队列 ---------------- */
-function renderQueues() {
-  var h = '';
-  QUEUES.forEach(function (q) {
-    h += '<tr>'
-      + '<td class="name mono">' + esc(q.name) + '</td>'
-      + '<td>' + esc(q.dept) + '</td>'
-      + '<td class="mono">' + q.cap + '</td>'
-      + '<td class="mono">' + q.used + (q.used > q.cap ? ' <span class="tag pending"><span class="dot"></span>超额</span>' : '') + '</td>'
-      + '<td class="mono">' + (q.lend || '—') + '</td>'
-      + '<td class="mono">' + (q.borrow || '—') + '</td>'
-      + '<td class="mono">' + (q.queued || '—') + '</td>'
-      + '<td>' + stateTag(q.state) + '</td>'
-      + '<td><div class="acts">'
-      + '<button class="btn sm" onclick="showQueue(\'' + esc(q.name) + '\')">详情</button>'
-      + '<button class="btn sm" onclick="editQuota(\'' + esc(q.name) + '\',' + q.cap + ')">改配额</button>'
-      + '<button class="btn sm ' + (q.state === '冻结' ? '' : 'danger') + '" onclick="toggleQueue(\'' + esc(q.name) + '\',\'' + (q.state === '冻结' ? 'Open' : 'Closed') + '\')">' + (q.state === '冻结' ? '解冻' : '冻结') + '</button>'
-      + '</div></td>'
-      + '</tr>';
-  });
-  document.getElementById('queueRows').innerHTML = h || '<tr><td colspan="9"><div class="empty">暂无队列</div></td></tr>';
-
-  // 配额关系：把原型里写死的示例数字换成当前快照的实算结果
-  var flow = document.getElementById('quotaFlow');
-  if (flow) {
-    var lines = QUEUES.filter(function (q) { return !q.system; }).map(function (q) {
-      var tail = q.used > q.cap ? '← 已用超过 capability ' + (q.used - q.cap) + ' 张（借用，条上斜纹）'
-        : (q.cap > q.used ? '← 配额内余 ' + (q.cap - q.used) + ' 张（可被其他队列借用）' : '← 正好用满配额');
-      return q.name + '  capability=' + String(q.cap).padEnd(4) + 'used=' + String(q.used).padEnd(4) + tail;
-    });
-    lines.push('');
-    lines.push('借用判定：只有 allocated > capability 才叫借用；deserved 是调度器算出的份额参考值，不参与借用统计。');
-    lines.push('回收触发：出借方自身有新任务但 capability 不足时，reclaim action 驱逐借用方超出 capability 的 Pod（需 spec.reclaimable=true）。');
-    flow.textContent = lines.join('\n');
-  }
-}
-
-/* ---------------- 任务 ---------------- */
-function fillQueueFilter() {
-  var sel = document.getElementById('fQueue');
-  if (!sel) return;
-  var cur = sel.value;
-  var opts = '<option value="">全部队列</option>';
-  QUEUES.forEach(function (q) { opts += '<option>' + esc(q.name) + '</option>'; });
-  sel.innerHTML = opts;
-  sel.value = cur && QUEUES.some(function (q) { return q.name === cur; }) ? cur : '';
-}
-
-function renderJobs() {
-  var fq = document.getElementById('fQueue').value;
-  var fs = document.getElementById('fState').value;
-  var kw = document.getElementById('fKw').value.trim().toLowerCase();
-  var h = '', n = 0;
-  JOBS.forEach(function (j) {
-    if (fq && j.queue !== fq) return;
-    if (fs && j.state !== fs) return;
-    if (kw && j.name.toLowerCase().indexOf(kw) < 0) return;
+function renderJobs(){
+  var fq=document.getElementById('fQueue').value;
+  var fs=document.getElementById('fState').value;
+  var kw=document.getElementById('fKw').value.trim().toLowerCase();
+  var h='', n=0;
+  JOBS.forEach(function(j){
+    if(fq && j.queue!==fq) return;
+    if(fs && j.state!==fs) return;
+    if(kw && j.name.toLowerCase().indexOf(kw)<0) return;
     n++;
-    h += '<tr>'
-      + '<td class="name mono">' + esc(j.name) + (j.orphan ? ' <span class="tag pending"><span class="dot"></span>无宿主</span>' : '') + '</td>'
-      + '<td class="mono">' + esc(j.queue) + '</td>'
-      + '<td class="mono">' + j.gpu + ' 卡 = ' + j.pods + ' Pod × ' + j.gpuPerPod + '</td>'
-      + '<td class="mono">' + j.min + ' / ' + j.pods + '</td>'
-      + '<td class="mono">' + j.prio + '</td>'
-      + '<td>' + stateTag(j.state) + '</td>'
-      + '<td class="mono">' + esc(j.node) + '</td>'
-      + '<td class="mono">' + esc(j.time) + '</td>'
-      + '<td><div class="acts">'
-      + '<button class="btn sm" onclick="showJob(\'' + esc(j.ns) + '\',\'' + esc(j.name) + '\')">排队原因</button>'
-      + (j.orphan ? '' : '<button class="btn sm" onclick="bump(\'' + esc(j.ns) + '\',\'' + esc(j.name) + '\')">置顶</button>')
-      + (j.state === 'Running' ? '<button class="btn sm danger" onclick="evict(\'' + esc(j.ns) + '\',\'' + esc(j.name) + '\')">驱逐</button>' : '')
-      + '</div></td>'
-      + '</tr>';
+    h+='<tr>'
+      +'<td class="name mono">'+j.name+'</td>'
+      +'<td class="mono">'+j.queue+'</td>'
+      +'<td class="mono">'+j.gpu+' 卡</td>'
+      +'<td class="mono">'+j.min+' / '+j.pods+'</td>'
+      +'<td class="mono">'+j.prio+'</td>'
+      +'<td>'+stateTag(j.state)+'</td>'
+      +'<td class="mono">'+j.node+'</td>'
+      +'<td class="mono">'+j.time+'</td>'
+      +'<td><div class="acts">'
+        +'<button class="btn sm" onclick="showJob(\''+j.name+'\')">排队原因</button>'
+        +'<button class="btn sm" onclick="alert(\'原型示意：提升 '+j.name+' 的优先级，使其插队\')">置顶</button>'
+        +(j.state==='Running'?'<button class="btn sm danger" onclick="alert(\'原型示意：驱逐 '+j.name+'\')">驱逐</button>':'')
+      +'</div></td>'
+    +'</tr>';
   });
-  document.getElementById('jobRows').innerHTML = n ? h : '<tr><td colspan="9"><div class="empty">当前筛选条件下没有任务</div></td></tr>';
-  document.getElementById('navJobs').textContent = JOBS.length;
+  document.getElementById('jobRows').innerHTML = n?h:'<tr><td colspan="9"><div class="empty">当前筛选条件下没有任务</div></td></tr>';
+  document.getElementById('navJobs').textContent=JOBS.length;
 }
 
-/* ---------------- 节点 ---------------- */
-function renderNodes() {
-  var h = '';
-  NODES.forEach(function (n) {
-    var used = n.slots.filter(function (s) { return s === 'used'; }).length;
-    var slots = '';
-    n.slots.forEach(function (s, i) {
-      var lbl = s === 'used' ? 'U' : (s === 'reserved' ? 'R' : (s === 'fault' ? '!' : ''));
-      slots += '<div class="slot ' + s + '" title="卡位 #' + (i + 1) + ' · ' + s + '">' + lbl + '</div>';
+function renderNodes(){
+  var h='';
+  NODES.forEach(function(n){
+    var used=n.slots.filter(function(s){return s==='used';}).length;
+    var slots='';
+    n.slots.forEach(function(s,i){
+      var lbl=s==='used'?'U':(s==='reserved'?'R':(s==='fault'?'!':''));
+      slots+='<div class="slot '+s+'" title="卡位 #'+(i+1)+' · '+s+'">'+lbl+'</div>';
     });
-    h += '<div class="node">'
-      + '<div class="node-hd"><span class="nm mono">' + esc(n.name) + '</span>'
-      + '<span class="right">' + (n.ready
-        ? (used >= n.gpu ? '<span class="tag pending"><span class="dot"></span>满载</span>' : '<span class="tag ok"><span class="dot"></span>可用</span>')
-        : '<span class="tag preempted"><span class="dot"></span>NotReady</span>') + '</span>'
-      + '</div>'
-      + '<div class="node-sub">' + esc(n.model)
-      + '<span class="sep">·</span>zone=<b>' + esc(n.zone || '-') + '</b>'
-      + '<span class="sep">·</span>network-class=<b>' + esc(n.net || '-') + '</b>'
-      + '<span class="sep">·</span>' + used + '/' + n.gpu + ' 卡已分配'
-      + '</div>'
-      + '<div class="slots">' + slots + '</div>'
-      + '</div>';
+    h+='<div class="node">'
+      +'<div class="node-hd"><span class="nm mono">'+n.name+'</span>'
+        +'<span class="right">'+(used===8?'<span class="tag pending"><span class="dot"></span>满载</span>':'<span class="tag ok"><span class="dot"></span>可用</span>')+'</span>'
+      +'</div>'
+      +'<div class="node-sub">'+n.model
+        +'<span class="sep">·</span>zone=<b>'+n.zone+'</b>'
+        +'<span class="sep">·</span>network-class=<b>'+n.net+'</b>'
+        +'<span class="sep">·</span>'+used+'/8 卡已分配'
+      +'</div>'
+      +'<div class="slots">'+slots+'</div>'
+    +'</div>';
   });
-  document.getElementById('nodeGrid').innerHTML = h || '<div class="empty">暂无节点</div>';
+  document.getElementById('nodeGrid').innerHTML=h;
 }
 
-function renderTimeline(target, list, limit) {
-  var h = '';
-  list.slice(0, limit || list.length).forEach(function (e) {
-    h += '<div class="tl-item ' + esc(e.lv) + '">'
-      + '<div class="tl-time mono">' + esc(e.t) + '</div>'
-      + '<div class="tl-body">' + e.msg + '</div>'
-      + '<div class="tl-meta">' + esc(e.meta) + '</div>'
-      + '</div>';
+function renderTimeline(target, list, limit){
+  var h='';
+  list.slice(0, limit||list.length).forEach(function(e){
+    h+='<div class="tl-item '+e.lv+'">'
+      +'<div class="tl-time mono">'+e.t+'</div>'
+      +'<div class="tl-body">'+e.msg+'</div>'
+      +'<div class="tl-meta">'+e.meta+'</div>'
+    +'</div>';
   });
-  document.getElementById(target).innerHTML = h || '<div class="empty">暂无事件</div>';
+  document.getElementById(target).innerHTML=h;
 }
 
 /* ============================================================
-   弹窗与写操作（真实调用后端接口）
+   弹窗
    ============================================================ */
-function openModal(title, html) {
-  document.getElementById('modalTitle').textContent = title;
-  document.getElementById('modalBody').innerHTML = html;
+function openModal(title, html){
+  document.getElementById('modalTitle').textContent=title;
+  document.getElementById('modalBody').innerHTML=html;
   document.getElementById('modal').classList.add('open');
 }
-function closeModal() { document.getElementById('modal').classList.remove('open'); }
+function closeModal(){ document.getElementById('modal').classList.remove('open'); }
 
-async function showJob(ns, name) {
-  openModal('任务详情 · ' + name, '<div class="empty">读取中…</div>');
-  try {
-    var d = await api('/api/jobs/' + encodeURIComponent(ns) + '/' + encodeURIComponent(name));
-    var j = d.job, r = d.reason || {};
-    var ev = (r.evidence || []).map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('');
-    var cmds = (d.kubectl || []).join('\n');
-    openModal('任务详情 · ' + name,
-      '<dl class="kv">'
-      + '<dt>类型</dt><dd class="mono">' + esc(j.kind) + (j.orphan ? '（无宿主 Job，不提供操作）' : '') + '</dd>'
-      + '<dt>队列</dt><dd class="mono">' + esc(j.queue || '—') + '</dd>'
-      + '<dt>资源需求</dt><dd class="mono">' + j.gpuTotal + ' 卡 = ' + j.replicas + ' Pod × ' + j.gpuPerPod + ' 卡/Pod</dd>'
-      + '<dt>PodGroup</dt><dd class="mono">minMember=' + j.minMember + ' / replicas=' + j.replicas + '</dd>'
-      + '<dt>Pod 状态</dt><dd class="mono">运行 ' + j.running + ' · 排队 ' + j.pending + '</dd>'
-      + '<dt>优先级</dt><dd class="mono">' + esc(j.priorityClass || j.priority || 0) + '</dd>'
-      + '<dt>状态</dt><dd>' + stateTag(j.state) + '</dd>'
-      + '<dt>绑定节点</dt><dd class="mono">' + esc((j.nodes || []).join(', ') || '—') + '</dd>'
-      + '<dt>提交时间</dt><dd class="mono">' + esc(j.createdAt) + '</dd>'
-      + '</dl>'
-      + '<div class="reason-box"><b>排队 / 调度原因：' + esc(r.label || '') + '（' + esc(r.code || '') + '）</b>'
-      + esc(r.detail || '') + (ev ? '<ul>' + ev + '</ul>' : '') + '</div>'
-      + (cmds ? '<div class="code-box">' + esc(cmds) + '</div>' : ''));
-  } catch (e) { openModal('任务详情 · ' + name, '<div class="reason-box"><b>读取失败</b>' + esc(e.message) + '</div>'); }
-}
-
-function showQueue(name) {
-  var q = null;
-  QUEUES.forEach(function (x) { if (x.name === name) q = x; });
-  if (!q) return;
-  openModal('队列详情 · ' + q.name,
+function showJob(name){
+  var j=null; JOBS.forEach(function(x){ if(x.name===name) j=x; });
+  if(!j) return;
+  openModal('任务详情 · '+j.name,
     '<dl class="kv">'
-    + '<dt>归属部门</dt><dd>' + esc(q.dept) + '</dd>'
-    + '<dt>capability</dt><dd class="mono">' + q.cap + ' 张（队列配额）</dd>'
-    + '<dt>deserved</dt><dd class="mono">' + q.deserved + ' 张（调度器份额参考值，不参与借用判定）</dd>'
-    + '<dt>当前已用</dt><dd class="mono">' + q.used + ' 张</dd>'
-    + '<dt>借出</dt><dd class="mono">' + (q.lend || 0) + ' 张（= max(0, capability − 已用)）</dd>'
-    + '<dt>借入</dt><dd class="mono">' + (q.borrow || 0) + ' 张（= max(0, 已用 − capability)）</dd>'
-    + '<dt>排队任务</dt><dd class="mono">' + (q.queued || 0) + ' 个</dd>'
-    + '<dt>状态</dt><dd>' + stateTag(q.state) + '</dd>'
-    + '</dl>'
-    + '<div class="code-box">apiVersion: scheduling.volcano.sh/v1beta1\nkind: Queue\nmetadata:\n  name: ' + esc(q.name)
-    + '\nspec:\n  capability:\n    nvidia.com/gpu: ' + q.cap + '\nstatus:\n  allocated: ' + q.used + '</div>'
-    + '<div class="reason-box"><b>口径</b>capability 是队列声明额度，但 Volcano 的 proportion 不构成准入拦截（超配作业仍会被调度）。'
-    + '控制台在提交口按 capability 做额度校验；集群级强拦需要把队列改造成 Kueue 的 ClusterQueue（nominalQuota）。</div>');
+    +'<dt>队列</dt><dd class="mono">'+j.queue+'</dd>'
+    +'<dt>资源需求</dt><dd class="mono">'+j.gpu+' 卡</dd>'
+    +'<dt>PodGroup</dt><dd class="mono">minMember='+j.min+' / replicas='+j.pods+'</dd>'
+    +'<dt>优先级</dt><dd class="mono">'+j.prio+'</dd>'
+    +'<dt>状态</dt><dd>'+stateTag(j.state)+'</dd>'
+    +'<dt>绑定节点</dt><dd class="mono">'+j.node+'</dd>'
+    +'<dt>提交时间</dt><dd class="mono">'+j.time+'</dd>'
+    +'</dl>'
+    +'<div class="reason-box"><b>排队 / 调度原因</b>'+j.reason+'</div>'
+    +'<div class="code-box">$ kubectl get podgroup '+j.name+' -o jsonpath=\'{.status.conditions}\'\n# 实现时请把真实 conditions / 调度事件填进上面的原因框</div>'
+  );
 }
 
-function editQuota(name, cap) {
-  openModal('修改配额 · ' + name,
-    '<div style="display:grid;grid-template-columns:96px 1fr;gap:10px 12px;align-items:center">'
-    + '<label style="font-size:12.5px;color:var(--text-hint)">capability</label>'
-    + '<input class="input" id="newCap" type="number" min="0" value="' + cap + '">'
-    + '</div>'
-    + '<div class="reason-box"><b>注意</b>改的是 Volcano Queue 的 capability（ClusterQueue 不存在，只有这一处）。'
-    + '若 Σcapability 超过集群总卡数，各队列 deserved 会被按比例压缩。</div>'
-    + '<div style="text-align:right;margin-top:12px"><button class="btn primary" onclick="applyQuota(\'' + esc(name) + '\')">提交</button></div>');
+function showQueue(name){
+  var q=null; QUEUES.forEach(function(x){ if(x.name===name) q=x; });
+  if(!q) return;
+  openModal('队列详情 · '+q.name,
+    '<dl class="kv">'
+    +'<dt>归属部门</dt><dd>'+q.dept+'</dd>'
+    +'<dt>capability</dt><dd class="mono">'+q.cap+' 张</dd>'
+    +'<dt>当前已用</dt><dd class="mono">'+q.used+' 张</dd>'
+    +'<dt>借出</dt><dd class="mono">'+(q.lend||0)+' 张</dd>'
+    +'<dt>借入</dt><dd class="mono">'+(q.borrow||0)+' 张</dd>'
+    +'<dt>排队任务</dt><dd class="mono">'+(q.queued||0)+' 个</dd>'
+    +'<dt>状态</dt><dd>'+stateTag(q.state)+'</dd>'
+    +'</dl>'
+    +'<div class="code-box">apiVersion: scheduling.volcano.sh/v1beta1\nkind: Queue\nmetadata:\n  name: '+q.name+'\nspec:\n  weight: 1\n  capability:\n    nvidia.com/gpu: '+q.cap+'\n  reclaimable: true</div>'
+    +'<div class="reason-box"><b>提示</b>capability 是该队列的硬上限；当本队列空闲时，其他队列可借用其配额，出借方提交新任务时按 reclaimable 回收。若把 capability 配成大于集群总卡数会发生什么？请在你的文档里回答。</div>'
+  );
 }
 
-async function applyQuota(name) {
-  try {
-    await api('/api/queues/' + encodeURIComponent(name) + '/capability', { method: 'POST', body: JSON.stringify({ capability: +document.getElementById('newCap').value }) });
-    toast('已提交修改：' + name);
-    closeModal();
-    setTimeout(load, 900);
-  } catch (e) { toast('修改失败：' + e.message); }
-}
-
-async function toggleQueue(name, state) {
-  try {
-    await api('/api/queues/' + encodeURIComponent(name) + '/state', { method: 'POST', body: JSON.stringify({ state: state }) });
-    toast('队列 ' + name + ' → ' + state);
-    setTimeout(load, 900);
-  } catch (e) { toast('操作失败：' + e.message); }
-}
-
-function newQueue() {
-  openModal('新建队列',
-    '<div style="display:grid;grid-template-columns:96px 1fr;gap:10px 12px;align-items:center">'
-    + '<label style="font-size:12.5px;color:var(--text-hint)">队列名</label><input class="input" id="nqName" placeholder="dept-e">'
-    + '<label style="font-size:12.5px;color:var(--text-hint)">归属部门</label><input class="input" id="nqDept" placeholder="新业务部">'
-    + '<label style="font-size:12.5px;color:var(--text-hint)">capability</label><input class="input" id="nqCap" type="number" min="0" value="4">'
-    + '<label style="font-size:12.5px;color:var(--text-hint)">guarantee</label><input class="input" id="nqGuar" type="number" min="0" value="2">'
-    + '</div>'
-    + '<div class="reason-box"><b>说明</b>直接创建 Volcano Queue；中文部门名写入 annotation（label 值必须是 ASCII）。'
-    + 'capability 是声明额度，控制台提交口据此校验，不受 Volcano 拦截保护。</div>'
-    + '<div style="text-align:right;margin-top:12px"><button class="btn primary" onclick="createQueue()">创建</button></div>');
-}
-
-async function createQueue() {
-  var body = {
-    name: document.getElementById('nqName').value.trim(),
-    dept: document.getElementById('nqDept').value.trim(),
-    capability: +document.getElementById('nqCap').value,
-    guarantee: +document.getElementById('nqGuar').value
-  };
-  try {
-    await api('/api/queues', { method: 'POST', body: JSON.stringify(body) });
-    toast('队列已创建：' + body.name);
-    closeModal();
-    setTimeout(load, 900);
-  } catch (e) { toast('创建失败：' + e.message); }
-}
-
-function submitJob() {
-  var opts = QUEUES.filter(function (q) { return !q.system; })
-    .map(function (q) { return '<option>' + esc(q.name) + '</option>'; }).join('');
-  openModal('提交任务',
-    '<div style="display:grid;grid-template-columns:96px 1fr;gap:10px 12px;align-items:center">'
-    + '<label style="font-size:12.5px;color:var(--text-hint)">队列</label><select class="select" id="sjQueue">' + opts + '</select>'
-    + '<label style="font-size:12.5px;color:var(--text-hint)">任务名</label><input class="input" id="sjName" placeholder="train-demo">'
-    + '<label style="font-size:12.5px;color:var(--text-hint)">Pod 数</label><input class="input" id="sjReplicas" type="number" min="1" value="2">'
-    + '<label style="font-size:12.5px;color:var(--text-hint)">minAvailable</label><input class="input" id="sjMin" type="number" min="1" value="2">'
-    + '<label style="font-size:12.5px;color:var(--text-hint)">卡/Pod</label><input class="input" id="sjGpu" type="number" min="1" value="1">'
-    + '</div>'
-    + '<div class="reason-box"><b>说明</b>提交的是 VolcanoJob（gang 调度）。'
-    + '控制台会先按队列 capability 校验：超出直接 409，不会产生「超配额还在跑」的任务。</div>'
-    + '<div style="text-align:right;margin-top:12px"><button class="btn primary" onclick="createJob()">提交</button></div>');
-}
-
-async function createJob() {
-  var body = {
-    queue: document.getElementById('sjQueue').value,
-    name: document.getElementById('sjName').value.trim(),
-    replicas: +document.getElementById('sjReplicas').value,
-    minAvailable: +document.getElementById('sjMin').value,
-    gpuPerPod: +document.getElementById('sjGpu').value
-  };
-  try {
-    await api('/api/jobs', { method: 'POST', body: JSON.stringify(body) });
-    toast('已提交：' + body.name);
-    closeModal();
-    setTimeout(load, 1200);
-  } catch (e) { toast('提交失败：' + e.message); }
-}
-
-async function bump(ns, name) {
-  try {
-    var d = await api('/api/jobs/' + encodeURIComponent(ns) + '/' + encodeURIComponent(name) + '/priority',
-      { method: 'POST', body: JSON.stringify({ priorityClass: 'gpu-urgent', priority: 100000 }) });
-    var g = d.diagnosis || {};
-    toast('已置顶：' + (g.effect || '下一轮调度生效') + (g.gapCards > 0 ? ' · 仍缺 ' + g.gapCards + ' 张卡' : ''));
-    setTimeout(load, 1200);
-  } catch (e) { toast('置顶失败：' + e.message); }
-}
-
-async function evict(ns, name) {
-  if (!confirm('确认驱逐 ' + name + ' 的所有 Pod？')) return;
-  try {
-    var d = await api('/api/jobs/' + encodeURIComponent(ns) + '/' + encodeURIComponent(name) + '/evict', { method: 'POST' });
-    toast('已删除 ' + d.deleted + ' 个 Pod');
-    setTimeout(load, 1200);
-  } catch (e) { toast('驱逐失败：' + e.message); }
-}
-
-function exportEvents() {
-  var blob = new Blob([JSON.stringify(EVENTS, null, 2)], { type: 'application/json' });
-  var a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = 'scheduler-events.json';
-  a.click();
-  URL.revokeObjectURL(a.href);
-}
-
-/* ---------------- 加载 ---------------- */
-async function load() {
-  try {
-    var d = await api('/api/web');
-    NODES = d.nodes || []; QUEUES = d.queues || []; JOBS = d.jobs || [];
-    EVENTS = d.events || []; KPI = d.kpi || {}; WARN = d.warnings || [];
-    renderKPI(); renderBars(); renderQueues(); fillQueueFilter(); renderJobs(); renderNodes();
-    renderTimeline('overviewTimeline', EVENTS, 8);
-    renderTimeline('eventTimeline', EVENTS);
-    document.getElementById('navQueues').textContent = QUEUES.length;
-    document.getElementById('chipUpdated').textContent = '快照 ' + (d.snapshotAt || new Date().toLocaleTimeString('zh-CN', { hour12: false }));
-    var sch = document.getElementById('schedChip');
-    if (sch) {
-      var dot = sch.querySelector('.dot');
-      sch.textContent = 'scheduler: ' + ((d.scheduler && d.scheduler.name) || 'unknown');
-      if (dot) { sch.insertBefore(dot, sch.firstChild); dot.style.background = (d.scheduler && d.scheduler.healthy) ? 'var(--success)' : 'var(--danger)'; }
-    }
-    var banner = document.getElementById('dataBanner');
-    if (WARN.length) { banner.style.display = 'block'; banner.textContent = '数据源告警：' + WARN.join('；'); }
-    else { banner.style.display = 'none'; }
-  } catch (e) {
-    var b = document.getElementById('dataBanner');
-    b.style.display = 'block';
-    b.textContent = '读取后端失败：' + e.message;
-  }
-}
-
-var TITLES = {
-  overview: ['调度总览', 'Volcano 调度池 · 单集群'],
-  queues: ['队列与配额', '按部门划分的配额与借用关系'],
-  jobs: ['任务队列', 'PodGroup 级调度'],
-  nodes: ['节点与卡位', '加速卡分配视图'],
-  events: ['调度事件', '调度链路追踪']
-};
-
-load();
-setInterval(load, 3000);
+/* ---------- 初始化 ---------- */
+renderBars();
+renderQueues();
+renderJobs();
+renderNodes();
+renderTimeline('overviewTimeline', EVENTS, 8);
+renderTimeline('eventTimeline', EVENTS);
+document.getElementById('navQueues').textContent=QUEUES.length;
 </script>
 </body>
 </html>

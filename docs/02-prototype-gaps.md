@@ -76,25 +76,27 @@
 
 §4 只对了字段。原型真正要交的是"5 个页面 + 每页的追问"，所以这张表按**控件**列，而不是按字段列。
 
-页面本身直接使用原型 `index.html`（只换掉写死的示意数组，改为 3s 轮询 `GET /api/web`），所以下表里的
-"实现位置"大多落在后端字段翻译（`backend/webapi.go`）与少量必须接线的 `id`/`onclick` 上。
+页面就是原型的 `index.html` 本身，**一个字节都没改**（SHA256 与 `Scheduler/Scheduler/index.html` 一致，
+`backend/web_test.go` 里有断言守着）。数据由服务端注入的 `web/live.js` 灌进原型的 `var NODES/QUEUES/JOBS/EVENTS`
+再调原型自己的 `render*` 重画，所以下表里"实现位置"分两类：**后端字段翻译**（`backend/webapi.go`）
+与**运行时接管**（`backend/web/live.js`，只填数据、接按钮，不改 markup）。
 
 | 原型元素 | 原型要求 | 实现位置 | 数据来源 | 证据 / 备注 |
 | --- | --- | --- | --- | --- |
-| 顶栏 scheduler chip + 快照时间 | 显示调度器与数据新鲜度 | `#schedChip` / `#chipUpdated` | `/api/web` `scheduler` / `snapshotAt` | 每 3s 刷新，时间取快照采集时刻而非浏览器当前时间 |
-| 总览 KPI「总加速卡 / 已分配 / 排队中 / 跨队列借用中」 | 4 个真实数字 | `#kpiTotal｜kpiUsed｜kpiQueued｜kpiBorrowed` | `kpi` 对象 | 脚注同原型，内容换真实口径（利用率、合计等待卡数、可借出余额） |
-| 队列占用条 | 配额内实心、借用画斜纹 | `renderBars()`（原型函数，未改） | `queues[].used/cap/borrow` | `01` §4；`borrow = max(0, used − cap)`，**只有超配额才算借用** |
-| 总览「配额关系」说明块 | 讲清 capability 与借用的关系 | `#quotaFlow` 由 JS 填充 | `queues` 聚合后的 Σcapability | Σcapability > 总卡数时常驻顶部告警条 `#dataBanner` |
+| 顶栏 scheduler chip + 快照时间 | 显示调度器与数据新鲜度 | `live.js` 写 `.top-right .chip`（原型无 id，按位置取） | `/api/web` `scheduler` / `snapshotAt` / `warnings` | 3s 刷新；有告警时 chip 上追加「告警 N」，点开是告警原文 |
+| 总览 KPI「总加速卡 / 已分配 / 排队中 / 跨队列借用中」 | 4 个真实数字 | `live.js` 按第 N 张 KPI 卡定位（原型只有后三张有 id） | `kpi` 对象 | 数字与脚注都换成真实口径：节点数/单节点卡数、利用率、合计等待卡数、可借出余量 |
+| 队列占用条 | 配额内实心、借用画斜纹 | `renderBars()`（原型原函数，未改） | `queues[].used/cap/borrow` | `01` §4；`borrow = max(0, used − cap)`，**只有超配额才算借用**；满刻度沿用原型写死的 12 张 |
+| 队列页「配额关系」code-box | 讲清 capability 与借用的流向 | `live.js` `paintQuotaFlow()` 重写文本 | 当前各队列 cap/used/borrow + Σcapability | 原型这段是示意流水（`dept-a used=10`），不换就是全页唯一的假数 |
 | 总览 KPI「排队中（等待 N 张卡）」 | 等待卡数 = 未运行作业的整组需求 | `kpi.queuedGpu` | 各作业 `minMember × gpuPerPod` 求和（不含已运行部分） | `01` §4/§5 |
-| 队列页 借出 / 借入 两列 | 区分方向 | `queues[].lend / borrow` | 同上公式的正负两侧 | `01` §4 |
-| 队列页 改配额 / 新建队列 | 内联编辑 | `editQuota()` / `newQueue()` → `POST /api/queues/{name}/capability`、`POST /api/queues` | 直写 Queue CR | `07` P2-1；实机建过 `dept-e` 再删掉 |
-| 队列页 冻结 / 解冻 | 一键切换 | `toggleQueue()` → `POST /api/queues/{name}/state` | `status.state ∈ {Open, Closed, Closing}` | `07` P0-4（非法值现在 400） |
-| 任务页 排队原因 | 可下钻到证据 | `showJob()` 弹窗（原型 `openModal`） | `reason.go` 8 类 + 每类 `evidence` | `01` §5；弹窗同时显示 evidence 与 PodGroup conditions，并给出可直接复制的 kubectl 命令 |
-| 任务页 置顶 / 驱逐 | 真写 API | `bump()` / `evict()` → `/priority`、`/evict` | patch PodGroup + 删 Pod | `03` G 段（含一次真实抢占） |
-| 任务页 状态筛选 | 全部状态可筛 | 下拉 `#fState` | Running/Pending/Preempted/Completed/Failed/Aborted | 与 `apiJob.State` 取值一一对应（`01` §6.3） |
-| 节点页 卡位图例 | 原型有 4 态 | 砍掉「预留」，保留 3 态 | Pod 绑定结果 | `07` P2-5；图例已同步 |
+| 队列页 可借出 / 借入 两列 | 区分方向 | `queues[].lend / borrow`；表头「借出」→「可借出」 | `lend = max(0, cap − used)`；`borrow = max(0, used − cap)` | `01` §4；Volcano 不记录"谁借给谁"，只能给余量，所以表头必须改词 |
+| 队列页 改配额 / 新建队列 | 内联编辑 | `live.js` 接管原型按钮 → `POST /api/queues/{name}/capability`、`POST /api/queues` | 直写 Queue CR | `07` P2-1；实机建过 `dept-e` 再删掉 |
+| 队列页 冻结 / 解冻 | 一键切换 | `live.js` 接管 → `POST /api/queues/{name}/state` | `status.state ∈ {Open, Closed, Closing}` | `07` P0-4（非法值现在 400） |
+| 任务页 排队原因 | 可下钻到证据 | `live.js` 覆写 `showJob()`，复用原型 `openModal` 与 `.kv/.reason-box/.code-box` 样式 | `reason.go` 8 类 + 每类 `evidence` | `01` §5；弹窗给出证据列表与可直接复制的 kubectl 命令 |
+| 任务页 置顶 / 驱逐 | 真写 API | `live.js` 接管 → `/priority`、`/evict` | patch PodGroup + 删 Pod | `03` G 段（含一次真实抢占）；置顶后弹回缺口/可抢占/可回收卡数 |
+| 任务页 状态筛选 | 全部状态可筛 | `live.js` 按真实数据补齐 `#fState` 选项 | Running/Pending/Preempted/Completed/Failed/Aborted | 原型只写死前三种（`01` §6.3） |
+| 节点页 卡位图例 | 原型有 4 态 | 运行时隐藏「预留（gang 待满足）」 | Pod 绑定结果 | `07` P2-5；K8s 没有 `reserved` 卡位状态，留着就是编状态 |
 | 事件「绑定至 gpu-node-01 卡位 #7」 | 可追溯到具体卡位 | 逻辑序号 | Pod 绑定 + 顺序占位 | 序号是**逻辑**序号，界面已标注 |
-| 事件页 导出 JSON | 原型有按钮 | `exportEvents()` | 前端已拉取的 `EVENTS` 数组 | 导出 `{t, lv, msg, meta}`；最多最近 400 条；不脱敏（含 namespace / Pod 名），可用于复盘与贴给评审 |
+| 事件页 导出 JSON | 原型有按钮 | `live.js` 接管 → `exportEvents()` | 前端已拉取的 `EVENTS` 数组 | 导出 `{t, level, message, meta}`；不脱敏（含 namespace / Pod 名），可用于复盘与贴给评审 |
 | 事件页 来源区分 | 能看出是谁说的 | 每条 `meta` 尾部「来源 X」 | `k8s-event` / `volcano-condition` / `kueue-status` / `console-diff` / `console-action` | `01` §7；合并多条时标「合并 N 条」 |
 
 两个口径补充，避免评审追问时答不上：

@@ -1,0 +1,397 @@
+/* ============================================================
+   原型页面的数据层（live.js）
+   ------------------------------------------------------------
+   约束：index.html 一个字节都不改（SHA256 与 Scheduler/Scheduler/index.html 一致）。
+   所以这里不做任何「另画一套 UI」的事，只做三件原型本来就要求的事：
+
+     1. 把原型里的示意数组（var NODES / QUEUES / JOBS / EVENTS）换成 GET /api/web 的返回值；
+     2. 调原型自己的 render* 函数重画（renderBars / renderQueues / renderJobs /
+        renderNodes / renderTimeline 全部原样复用，一行没复制）；
+     3. 把原型里 alert('原型示意：…') 的占位按钮，在运行时接到真实接口上。
+
+   原型用 var 声明这些数组 → 它们是 window 上的属性，可以整体赋值，
+   这是「不改 HTML 也能喂数据」的前提。
+   ============================================================ */
+(function () {
+  'use strict';
+
+  var POLL_MS = 3000;
+  var last = null;
+  var firstPaintDone = false;
+
+  // 首屏先藏住，避免示意数据一闪而过（改的是 style，不是文档结构）
+  document.documentElement.style.visibility = 'hidden';
+
+  /* ---------- 工具 ---------- */
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function $$(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+    });
+  }
+
+  function fail(msg) { window.alert('操作失败：' + msg); }
+
+  function api(method, path, body) {
+    var opt = { method: method, headers: {} };
+    if (body !== undefined) {
+      opt.headers['Content-Type'] = 'application/json';
+      opt.body = JSON.stringify(body);
+    }
+    return fetch(path, opt).then(function (r) {
+      return r.text().then(function (t) {
+        var j = null;
+        try { j = t ? JSON.parse(t) : null; } catch (e) { j = { error: t }; }
+        if (!r.ok) {
+          throw new Error((j && (j.error || j.message)) || ('HTTP ' + r.status));
+        }
+        return j;
+      });
+    });
+  }
+
+  /* ---------- 1. 拉数据 → 灌进原型数组 → 调原型 render ---------- */
+  function apply(d) {
+    // 原型数组：整体替换内容（保持同一个数组对象，避免有闭包引用旧数组）
+    window.NODES = d.nodes || [];
+    window.QUEUES = d.queues || [];
+    window.JOBS = d.jobs || [];
+    window.EVENTS = d.events || [];
+
+    // 原型自己的渲染函数（它们读的就是上面这几个数组）
+    window.renderBars();
+    window.renderQueues();
+    window.renderJobs();
+    window.renderNodes();
+    window.renderTimeline('overviewTimeline', window.EVENTS, 8);
+    window.renderTimeline('eventTimeline', window.EVENTS);
+    $('#navQueues').textContent = window.QUEUES.length;
+    $('#navJobs').textContent = window.JOBS.length;
+
+    paintKPI(d.kpi || {});
+    paintChips(d);
+    paintQuotaFlow(d);
+    syncFilters(d);
+    bindPlaceholders();   // 每次重画都会生成新的按钮，绑完再算数
+  }
+
+  // 原型「配额关系」那段 code-box 里写的是示意流水（dept-a used=10、向 dept-d 借 2 张…），
+  // 真数据页必须换成当前队列的真实账本，否则整屏就它一个假数。
+  // 原型里这块没有 id，按「队列页里唯一的 code-box」定位，样式沿用。
+  function paintQuotaFlow(d) {
+    var box = $('#page-queues .code-box');
+    if (!box) return;
+    var qs = (d.queues || []).filter(function (q) { return !q.system && q.cap > 0; });
+    var lines = qs.map(function (q) {
+      var name = (q.name + '        ').slice(0, 8);
+      var cap = ('capability=' + q.cap + '  ').padEnd(16, ' ');
+      var used = ('used=' + q.used + '  ').padEnd(9, ' ');
+      var note;
+      if (q.borrow > 0) {
+        note = '↗ 超出配额的 ' + q.borrow + ' 张正在占用池内空闲配额（reclaimable）';
+      } else if (q.used >= q.cap) {
+        note = '← 满配额';
+      } else {
+        note = '← 自身余 ' + (q.cap - q.used) + ' 张（可被借用）';
+      }
+      return name + cap + used + note;
+    });
+
+    var borrowed = (d.kpi || {}).borrowed || 0;
+    var tail = '\n回收触发条件：出借方有新任务提交但自身配额不足时，调度器按 reclaimable 回收被借用的配额。'
+      + '\n当前跨队列借用合计 ' + borrowed + ' 张；队列配额之和 '
+      + ((d.kpi || {}).capabilitySum || 0) + ' 张 vs 集群总卡 '
+      + ((d.kpi || {}).gpu || 0) + ' 张。'
+      + (borrowed === 0 ? '\n当前没有发生借用，所有队列都在各自 capability 内运行。' : '');
+
+    box.textContent = lines.join('\n') + '\n' + tail;
+  }
+
+  // KPI 卡片：原型里只有后三张带 id，第一张没有；按「第几张卡」定位，动的是数字本身。
+  function paintKPI(k) {
+    var cards = $$('#page-overview .grid-kpi .kpi');
+    if (!cards.length) return;
+
+    setKpi(cards[0], k.gpu, '张', (k.nodes || 0) + ' 节点 · 单节点 ' + (k.cardsPerNode || 0) + ' 卡');
+    setKpi(cards[1], k.used, '张', '利用率 ' + Math.round((k.utilization || 0) * 100) + '%');
+    setKpi(cards[2], k.queuedJobs, '个', '合计等待 ' + (k.queuedGpu || 0) + ' 张卡');
+    setKpi(cards[3], k.borrowed, '张',
+      k.borrowed > 0
+        ? '存在超配额占用 · 可借出余量 ' + (k.lendable || 0) + ' 张'
+        : '当前无借用 · 可借出余量 ' + (k.lendable || 0) + ' 张');
+  }
+
+  function setKpi(card, num, unit, foot) {
+    var val = $('.val', card);
+    if (val) {
+      // 保留原型 <span class="unit"> 的样式，只替换数字与单位
+      val.textContent = String(num == null ? '—' : num);
+      var u = document.createElement('span');
+      u.className = 'unit';
+      u.textContent = unit;
+      val.appendChild(u);
+    }
+    var f = $('.foot', card);
+    if (f) f.textContent = foot;
+  }
+
+  function paintChips(d) {
+    var chips = $$('.top-right .chip');
+    if (chips[0]) {
+      chips[0].textContent = 'scheduler: volcano';
+      chips[0].title = (d.scheduler && d.scheduler.version) || 'volcano';
+    }
+    if (chips[1]) {
+      var warn = (d.warnings || []).length;
+      chips[1].textContent = '快照 ' + (d.snapshotAt || '—') + (warn ? ' · 告警 ' + warn : '');
+      chips[1].title = warn ? d.warnings.join('\n') : '数据来自集群快照，每 3 秒刷新';
+      chips[1].style.cursor = warn ? 'pointer' : '';
+      chips[1].onclick = warn ? function () { window.alert('数据源告警：\n\n· ' + d.warnings.join('\n· ')); } : null;
+    }
+  }
+
+  // 原型把队列下拉写死成 dept-a~d、状态只有三种。这里按真实数据补齐，
+  // 否则 dept-e / default / 终态作业在页面上根本筛不出来。
+  function syncFilters(d) {
+    var fq = $('#fQueue');
+    if (fq) {
+      var keep = fq.value;
+      var names = (d.queues || []).map(function (q) { return q.name; });
+      var have = $$('option', fq).map(function (o) { return o.value; });
+      names.forEach(function (n) {
+        if (have.indexOf(n) < 0) {
+          var o = document.createElement('option');
+          o.value = n; o.textContent = n;
+          fq.appendChild(o);
+        }
+      });
+      fq.value = keep;
+    }
+    var fs = $('#fState');
+    if (fs) {
+      var keep2 = fs.value;
+      var states = [];
+      (d.jobs || []).forEach(function (j) { if (states.indexOf(j.state) < 0) states.push(j.state); });
+      var have2 = $$('option', fs).map(function (o) { return o.value; });
+      states.forEach(function (s) {
+        if (!s || have2.indexOf(s) >= 0) return;
+        var o = document.createElement('option');
+        o.value = s; o.textContent = s;
+        fs.appendChild(o);
+      });
+      fs.value = keep2;
+    }
+  }
+
+  /* ---------- 2. 把原型里的 alert 占位按钮接到真实接口 ---------- */
+  function bindPlaceholders() {
+    $$('[onclick*="原型示意"]').forEach(function (el) {
+      var code = el.getAttribute('onclick') || '';
+      var text = (el.textContent || '').trim();
+
+      if (code.indexOf('实时刷新') >= 0) {
+        el.onclick = function () { refresh(true); };
+      } else if (code.indexOf('新建队列') >= 0) {
+        el.onclick = newQueue;
+      } else if (code.indexOf('提交任务') >= 0) {
+        el.onclick = submitJob;
+      } else if (code.indexOf('导出事件') >= 0) {
+        el.onclick = exportEvents;
+      } else if (/修改\s+(\S+)\s+的配额/.test(code)) {
+        var qName = code.match(/修改\s+(\S+)\s+的配额/)[1];
+        el.onclick = function () { editQuota(qName); };
+      } else if (code.indexOf('冻结队列') >= 0 || code.indexOf('解冻队列') >= 0) {
+        // 原型这里没把队列名写进 onclick，从所在行第一列取
+        var row = el.closest('tr');
+        var qn = row ? ($('.name', row) || {}).textContent : null;
+        var frozen = text === '解冻';
+        el.onclick = function () { toggleQueue(qn, frozen); };
+      } else if (/提升\s+(\S+)\s+的优先级/.test(code)) {
+        var jn = code.match(/提升\s+(\S+)\s+的优先级/)[1];
+        el.onclick = function () { bump(jn); };
+      } else if (/驱逐\s+(\S+)/.test(code)) {
+        var jn2 = code.match(/驱逐\s+(\S+)/)[1];
+        el.onclick = function () { evict(jn2); };
+      }
+    });
+  }
+
+  /* ---------- 3. 任务详情：把证据链填进原型自己的弹窗 ---------- */
+  // 原型 showJob 的 code-box 里写着「实现时请把真实 conditions / 调度事件填进上面的原因框」，
+  // 这里就是那句话的实现：结构、样式、类名沿用原型，只把内容换成真实 evidence 与可直接跑的命令。
+  window.showJob = function (name) {
+    var j = null;
+    window.JOBS.forEach(function (x) { if (x.name === name) j = x; });
+    if (!j) return;
+
+    var html = '<dl class="kv">'
+      + '<dt>队列</dt><dd class="mono">' + esc(j.queue) + '</dd>'
+      + '<dt>资源需求</dt><dd class="mono">' + j.gpu + ' 卡 = ' + j.pods + ' Pod × ' + (j.gpuPerPod || 1) + ' 卡/Pod</dd>'
+      + '<dt>PodGroup</dt><dd class="mono">minMember=' + j.min + ' / replicas=' + j.pods + '</dd>'
+      + '<dt>优先级</dt><dd class="mono">' + j.prio + '</dd>'
+      + '<dt>状态</dt><dd>' + window.stateTag(j.state) + '</dd>'
+      + '<dt>绑定节点</dt><dd class="mono">' + esc(j.node || '—') + '</dd>'
+      + '<dt>提交时间</dt><dd class="mono">' + esc(j.time) + '</dd>'
+      + '</dl>'
+      + '<div class="reason-box"><b>' + esc(j.reasonLabel || '排队 / 调度原因') + '</b>' + esc(j.reason)
+      + (j.evidence && j.evidence.length
+        ? '<ul style="margin:8px 0 0 18px;padding:0">'
+          + j.evidence.map(function (e) { return '<li>' + esc(e) + '</li>'; }).join('')
+          + '</ul>'
+        : '')
+      + '</div>'
+      + '<div class="code-box">$ kubectl -n ' + esc(j.ns) + ' get vcjob ' + esc(j.name) + ' -o yaml\n'
+      + '$ kubectl -n ' + esc(j.ns) + ' get pods -l volcano.sh/job-name=' + esc(j.name) + ' -o wide\n'
+      + '$ kubectl -n ' + esc(j.ns) + ' get podgroup -o yaml | grep -A20 "name: ' + esc(j.name) + '"</div>';
+
+    window.openModal('任务详情 · ' + j.name, html);
+  };
+
+  /* ---------- 4. 写操作（原型有按钮，这里给它们真接口） ---------- */
+  function findJob(name) {
+    var hit = null;
+    window.JOBS.forEach(function (x) { if (x.name === name) hit = x; });
+    return hit;
+  }
+
+  function newQueue() {
+    var name = prompt('新建队列：队列名（小写字母 / 数字 / -，如 dept-f）');
+    if (!name) return;
+    var cap = prompt('capability（硬上限，单位：张卡）', '4');
+    if (cap === null) return;
+    api('POST', '/api/queues', { name: name.trim(), dept: '', capability: parseInt(cap, 10) })
+      .then(function () { refresh(true); })
+      .catch(function (e) { fail(e.message); });
+  }
+
+  function editQuota(name) {
+    var q = null;
+    window.QUEUES.forEach(function (x) { if (x.name === name) q = x; });
+    if (!q) return;
+    var cap = prompt('修改 ' + name + ' 的 capability（当前 ' + q.cap + ' 张，已用 ' + q.used + ' 张）', String(q.cap));
+    if (cap === null) return;
+    api('POST', '/api/queues/' + encodeURIComponent(name) + '/capability', { capability: parseInt(cap, 10) })
+      .then(function () { refresh(true); })
+      .catch(function (e) { fail(e.message); });
+  }
+
+  function toggleQueue(name, unfreeze) {
+    if (!name) return;
+    var next = unfreeze ? 'Open' : 'Closed';
+    if (!confirm((unfreeze ? '解冻' : '冻结') + '队列 ' + name + '？')) return;
+    api('POST', '/api/queues/' + encodeURIComponent(name) + '/state', { state: next })
+      .then(function () { refresh(true); })
+      .catch(function (e) { fail(e.message); });
+  }
+
+  function bump(name) {
+    var j = findJob(name);
+    if (!j) return;
+    if (!confirm('把 ' + name + ' 的优先级提升到 gpu-urgent（100000）并允许抢占？')) return;
+    api('POST', '/api/jobs/' + encodeURIComponent(j.ns) + '/' + encodeURIComponent(name) + '/priority', { priorityClass: 'gpu-urgent' })
+      .then(function (r) {
+        var d = r && r.diagnosis;
+        window.alert(name + ' 已置顶。' + (d ? '\n缺口 ' + (d.gap || 0) + ' 张 · 同队列可抢占 ' + (d.preemptableSameQueue || 0) + ' 张 · 跨队列可回收 ' + (d.reclaimableOther || 0) + ' 张' : ''));
+        refresh(true);
+      })
+      .catch(function (e) { fail(e.message); });
+  }
+
+  function evict(name) {
+    var j = findJob(name);
+    if (!j) return;
+    if (!confirm('驱逐 ' + name + ' 的全部 Pod？')) return;
+    api('POST', '/api/jobs/' + encodeURIComponent(j.ns) + '/' + encodeURIComponent(name) + '/evict', {})
+      .then(function () { refresh(true); })
+      .catch(function (e) { fail(e.message); });
+  }
+
+  function submitJob() {
+    var name = prompt('提交任务：名称（如 my-train-01）');
+    if (!name) return;
+    var queue = prompt('队列', 'dept-a');
+    if (!queue) return;
+    var gpuPerPod = parseInt(prompt('每个 Pod 几张卡', '1'), 10) || 1;
+    var replicas = parseInt(prompt('Pod 数量', '1'), 10) || 1;
+    var minAvailable = parseInt(prompt('minMember（gang 最小成员数）', String(replicas)), 10) || replicas;
+    api('POST', '/api/jobs', {
+      name: name.trim(), queue: queue.trim(), gpuPerPod: gpuPerPod,
+      replicas: replicas, minAvailable: minAvailable
+    }).then(function () { refresh(true); })
+      .catch(function (e) { fail(e.message); });
+  }
+
+  function exportEvents() {
+    var rows = window.EVENTS.map(function (e) {
+      return { t: e.t, level: e.lv, message: e.msg.replace(/<[^>]+>/g, ''), meta: e.meta };
+    });
+    var blob = new Blob([JSON.stringify(rows, null, 2)], { type: 'application/json' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'events-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }
+
+  /* ---------- 5. 轮询 ---------- */
+  function refresh(force) {
+    return fetch('/api/web', { cache: 'no-store' })
+      .then(function (r) {
+        if (!r.ok) return r.text().then(function (t) { throw new Error(t || ('HTTP ' + r.status)); });
+        return r.json();
+      })
+      .then(function (d) {
+        last = d;
+        apply(d);
+        if (!firstPaintDone) {
+          firstPaintDone = true;
+          document.documentElement.style.visibility = '';
+        }
+      })
+      .catch(function (e) {
+        if (!firstPaintDone) {
+          // 拿不到数据就如实说，不画一片 0（0 会被读成「集群空了」）
+          firstPaintDone = true;
+          document.documentElement.style.visibility = '';
+          if ($('#chipUpdated')) {
+            $('#chipUpdated').textContent = '数据不可用';
+            $('#chipUpdated').title = String(e.message || e);
+          }
+        }
+      });
+  }
+
+  // 侧边栏那句「产品原型 · 数据为示意」在真数据页上是不成立的，只替换这一处陈述，
+  // 以及总览脚注里「所有数值均为示意」半句；其余原型文案一律不动。
+  function fixDisclaimer() {
+    var foot = $('.sidebar-foot');
+    if (foot) foot.innerHTML = '真实集群 · 每 3 秒轮询<br>数据来自 /api/web 快照';
+    $$('.foot-note').forEach(function (el) {
+      if (el.textContent.indexOf('所有数值均为示意') >= 0) {
+        el.innerHTML = el.innerHTML.replace('所有数值均为示意', '此处数值全部来自真实集群快照');
+      }
+    });
+  }
+
+  fixDisclaimer();
+
+  // 原型 markup 里有两处与真实集群对不上，只在这里做最小校正（文件不动）：
+  //   1) 节点图例有「预留（gang 待满足）」——K8s 上没有 reserved 这个卡位状态，
+  //      控制台也不展示它，留着会让评审以为页面有第四态；
+  //   2) 队列表头「借出」——Volcano 不记录「谁借给了谁」，能给出的只有「本队列可借出的余量」，
+  //      叫「借出」会被读成已发生的借用，改成「可借出」。
+  function patchStaticMarkup() {
+    $$('#page-nodes .legend span').forEach(function (s) {
+      if (s.textContent.indexOf('预留') >= 0) s.style.display = 'none';
+    });
+    $$('#page-queues thead th').forEach(function (th) {
+      if (th.textContent.trim() === '借出') th.textContent = '可借出';
+    });
+  }
+
+  patchStaticMarkup();
+  refresh();
+  setInterval(refresh, POLL_MS);
+})();

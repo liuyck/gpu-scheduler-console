@@ -6,3 +6,6 @@ Dockerfile text eol=lf
 *.go      text eol=lf
 *.yaml    text eol=lf
 *.yml     text eol=lf
+
+# 原型页面：保持字节原样，禁止换行符/编码转换（要求与 Scheduler/Scheduler/index.html 的 SHA256 一致）
+backend/web/index.html -text

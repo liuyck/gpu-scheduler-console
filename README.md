@@ -43,7 +43,9 @@ backend/                    Go 后端（单二进制，内嵌前端）
   reason.go                 八类排队原因分类器（带证据链）
   events.go                 事件时间线（快照 diff + 原生 Event 归并）
   webapi.go                 GET /api/web：把快照翻译成原型页面的字段形状
-  web/index.html            原型页面本身（只把示意数组换成轮询 /api/web）
+  static.go                 静态服务：响应时给原型页面注入一行 <script src="/live.js">
+  web/index.html            原型页面原文件（与 Scheduler/Scheduler/index.html 字节一致，SHA256 校验）
+  web/live.js               数据层：轮询 /api/web → 覆盖原型数组 → 调原型 render* 重画
 deploy/
   kind/cluster.yaml         1 control-plane + 3 worker，打 topology.zone / network.class 标签
   fake-gpu/                 假加速卡 device plugin（DaemonSet，每节点 8 个 nvidia.com/gpu）
@@ -94,13 +96,13 @@ Scheduler/                  原始作业包（index.html + README.md），只读
    反过来，Volcano 队列满了 Kueue 也不会知道。两者的错位、以及在什么场景该用谁，见
    `docs/04-kueue-and-tdm.md`。
 
-**页面与数据的分界**：页面就是原型 `index.html`——CSS、markup、五张卡片的 DOM、`render*` 函数一行没改，
-唯一动过的是那一处 `<script>`：把写死的示意数组换成 3 秒轮询 `GET /api/web`。后端 `webapi.go` 负责把集群
-快照翻译成原型自己的字段形状（`QUEUES{name,dept,cap,used,lend,borrow,queued,state}`、
-`JOBS{name,queue,gpu,pods,min,prio,state,node,time,reason}`、`NODES{name,model,zone,net,slots[]}`、
-`EVENTS{t,lv,msg,meta}`、`kpi`、`warnings`），所以前端不需要知道 K8s 对象长什么样。
-`/api/overview|jobs|…` 这套自描述接口仍保留，供脚本与追问使用；两套接口共用同一份快照，不会各查一遍集群。
-细节见 `docs/01-architecture.md` §9。
+**页面与数据的分界**：`backend/web/index.html` 就是原型的 `index.html`，**字节一致**（SHA256 与
+`Scheduler/Scheduler/index.html` 相同，`backend/web_test.go` 有断言守着）。所以 markup、CSS、`render*`
+函数、按钮位置全部是原型原样；数据由后端在响应时注入的一行 `<script src="/live.js">` 带进来：
+`live.js` 轮询 `GET /api/web`，整体替换原型用 `var` 声明的 `NODES/QUEUES/JOBS/EVENTS`，再调原型自己的
+`renderBars/renderQueues/renderJobs/renderNodes/renderTimeline` 重画，并把原型里 `alert('原型示意：…')`
+的占位按钮接到真实接口上。后端 `webapi.go` 负责把集群快照翻译成原型自己的字段形状，页面不需要知道
+K8s 对象长什么样。细节见 `docs/01-architecture.md` §9。
 
 ---
 
