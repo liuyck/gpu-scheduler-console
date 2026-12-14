@@ -149,6 +149,9 @@
       chips[1].textContent = '快照 ' + (d.snapshotAt || '—') + (warn ? ' · 告警 ' + warn : '');
       chips[1].title = warn ? d.warnings.join('\n') : '数据来自集群快照，每 3 秒刷新';
       chips[1].style.cursor = warn ? 'pointer' : '';
+      // 有数据源告警就把 chip 染成告警色：只在 title 里藏着等于没提示
+      chips[1].style.color = warn ? 'var(--danger)' : '';
+      chips[1].style.borderColor = warn ? 'var(--danger)' : '';
       chips[1].onclick = warn ? function () { window.alert('数据源告警：\n\n· ' + d.warnings.join('\n· ')); } : null;
     }
   }
@@ -257,25 +260,81 @@
     return hit;
   }
 
+  // 表单弹窗：原型只有按钮、没有表单，早期实现用一串 prompt() 凑（提交任务要连点 5 次，
+  // 看不到默认值也校验不了）。这里用原型自己的弹窗骨架（openModal）+ 原型样式表里
+  // 已有的 .input / .select / .btn，把字段一次摆出来——不新增 CSS，也不改原型 markup。
+  function formModal(title, fields, submitText, onSubmit) {
+    var body = fields.map(function (f, i) {
+      var id = 'fmField' + i;
+      var ctl;
+      if (f.options) {
+        ctl = '<select class="select" id="' + id + '" style="width:100%">'
+          + f.options.map(function (o) {
+            return '<option value="' + esc(o.value) + '"' + (String(o.value) === String(f.value) ? ' selected' : '') + '>'
+              + esc(o.label) + '</option>';
+          }).join('') + '</select>';
+      } else {
+        ctl = '<input class="input" id="' + id + '" style="width:100%" value="' + esc(f.value == null ? '' : f.value) + '"'
+          + ' placeholder="' + esc(f.placeholder || '') + '"'
+          + (f.numeric ? ' inputmode="numeric"' : '') + '>';
+      }
+      return '<div style="margin-bottom:14px">'
+        + '<label style="display:block;font-size:12px;color:var(--text-hint);margin-bottom:6px">' + esc(f.label) + '</label>'
+        + ctl
+        + (f.hint ? '<div style="font-size:12px;color:var(--text-hint);margin-top:5px">' + esc(f.hint) + '</div>' : '')
+        + '</div>';
+    }).join('')
+      + '<div style="display:flex;justify-content:flex-end;margin-top:18px">'
+      + '<button class="btn primary" id="fmSubmit">' + esc(submitText) + '</button></div>';
+
+    window.openModal(title, body);
+    document.getElementById('fmSubmit').onclick = function () {
+      var values = {};
+      fields.forEach(function (f, i) {
+        var el = document.getElementById('fmField' + i);
+        values[f.key] = el ? el.value.trim() : '';
+      });
+      onSubmit(values, document.getElementById('fmSubmit'));
+    };
+    var first = document.getElementById('fmField0');
+    if (first) first.focus();
+  }
+
   function newQueue() {
-    var name = prompt('新建队列：队列名（小写字母 / 数字 / -，如 dept-f）');
-    if (!name) return;
-    var cap = prompt('capability（硬上限，单位：张卡）', '4');
-    if (cap === null) return;
-    api('POST', '/api/queues', { name: name.trim(), dept: '', capability: parseInt(cap, 10) })
-      .then(function () { refresh(true); })
-      .catch(function (e) { fail(e.message); });
+    formModal('新建队列', [
+      { key: 'name', label: '队列名', placeholder: '小写字母 / 数字 / -，如 dept-f' },
+      { key: 'dept', label: '归属部门（可留空）', placeholder: '如 推荐系统部' },
+      { key: 'capability', label: 'capability（硬上限，张卡）', value: '4', numeric: true, hint: '1..1024；超出上限的作业会排队，不会拒绝' },
+      { key: 'guarantee', label: 'guarantee（保底，张卡）', value: '0', numeric: true, hint: '0..capability；0 表示不设保底' }
+    ], '创建队列', function (v, btn) {
+      btn.disabled = true;
+      api('POST', '/api/queues', {
+        name: v.name, dept: v.dept,
+        capability: parseInt(v.capability, 10) || 0,
+        guarantee: parseInt(v.guarantee, 10) || 0
+      }).then(function () { window.closeModal(); refresh(true); })
+        .catch(function (e) { btn.disabled = false; fail(e.message); });
+    });
   }
 
   function editQuota(name) {
     var q = null;
     window.QUEUES.forEach(function (x) { if (x.name === name) q = x; });
     if (!q) return;
-    var cap = prompt('修改 ' + name + ' 的 capability（当前 ' + q.cap + ' 张，已用 ' + q.used + ' 张）', String(q.cap));
-    if (cap === null) return;
-    api('POST', '/api/queues/' + encodeURIComponent(name) + '/capability', { capability: parseInt(cap, 10) })
-      .then(function () { refresh(true); })
-      .catch(function (e) { fail(e.message); });
+    formModal('修改 ' + name + ' 的配额', [
+      {
+        key: 'capability', label: 'capability（硬上限，张卡）', value: String(q.cap), numeric: true,
+        hint: '当前 ' + q.cap + ' 张，已用 ' + q.used + ' 张；改小到已用量以下不会驱逐正在跑的作业，但新作业会排队'
+      },
+      { key: 'guarantee', label: 'guarantee（保底，张卡）', value: String(q.guar == null ? 0 : q.guar), numeric: true }
+    ], '保存', function (v, btn) {
+      btn.disabled = true;
+      api('POST', '/api/queues/' + encodeURIComponent(name) + '/capability', {
+        capability: parseInt(v.capability, 10) || 0,
+        guarantee: parseInt(v.guarantee, 10) || 0
+      }).then(function () { window.closeModal(); refresh(true); })
+        .catch(function (e) { btn.disabled = false; fail(e.message); });
+    });
   }
 
   function toggleQueue(name, unfreeze) {
@@ -310,23 +369,34 @@
   }
 
   function submitJob() {
-    var name = prompt('提交任务：名称（如 my-train-01）');
-    if (!name) return;
-    var queue = prompt('队列', 'dept-a');
-    if (!queue) return;
-    var gpuPerPod = parseInt(prompt('每个 Pod 几张卡', '1'), 10) || 1;
-    var replicas = parseInt(prompt('Pod 数量', '1'), 10) || 1;
-    var minAvailable = parseInt(prompt('minMember（gang 最小成员数）', String(replicas)), 10) || replicas;
-    api('POST', '/api/jobs', {
-      name: name.trim(), queue: queue.trim(), gpuPerPod: gpuPerPod,
-      replicas: replicas, minAvailable: minAvailable
-    }).then(function (r) {
-      // 超额不再拒绝：作业照常创建，只是会排队。这里把后端的 warning 原样转达，
-      // 否则用户会以为提交成功就一定会跑起来。
-      if (r && r.warning) window.alert('已提交，但会排队：\n\n' + r.warning);
-      refresh(true);
-    })
-      .catch(function (e) { fail(e.message); });
+    // 队列下拉只用真实存在的队列（含 default），别让人手打一个不存在的名字再吃 404
+    var queues = window.QUEUES.map(function (q) { return q.name; });
+    var pick = queues.indexOf('dept-a') >= 0 ? 'dept-a' : (queues[0] || 'default');
+    formModal('提交任务', [
+      { key: 'name', label: '任务名', placeholder: '如 my-train-01（小写字母 / 数字 / -）' },
+      { key: 'queue', label: '队列', value: pick, options: queues.map(function (n) { return { value: n, label: n }; }) },
+      { key: 'gpuPerPod', label: '每个 Pod 的卡数', value: '1', numeric: true },
+      { key: 'replicas', label: 'Pod 数量', value: '1', numeric: true },
+      {
+        key: 'minAvailable', label: 'minMember（gang 最小成员数）', value: '1', numeric: true,
+        hint: 'Volcano 的 gang 语义：凑不满这个数，整组都不启动；一般填 Pod 数量'
+      }
+    ], '提交', function (v, btn) {
+      btn.disabled = true;
+      var replicas = parseInt(v.replicas, 10) || 1;
+      var minAvailable = parseInt(v.minAvailable, 10) || replicas;
+      api('POST', '/api/jobs', {
+        name: v.name, queue: v.queue,
+        gpuPerPod: parseInt(v.gpuPerPod, 10) || 1,
+        replicas: replicas, minAvailable: minAvailable
+      }).then(function (r) {
+        window.closeModal();
+        // 超额不再拒绝：作业照常创建，只是会排队。把后端的 warning 原样转达，
+        // 否则用户会以为提交成功就一定会跑起来。
+        if (r && r.warning) window.alert('已提交，但会排队：\n\n' + r.warning);
+        refresh(true);
+      }).catch(function (e) { btn.disabled = false; fail(e.message); });
+    });
   }
 
   function exportEvents() {
