@@ -23,6 +23,8 @@ package zoneaware
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
@@ -57,10 +59,35 @@ type zoneAwarePlugin struct {
 // New 注册插件时被调用
 func New(arguments framework.Arguments) framework.Plugin {
 	p := &zoneAwarePlugin{arguments: arguments, zoneWeight: 60, networkWeight: 40}
-	// Arguments.GetFloat64 的签名是 (ptr *float64, key string)，缺失时保持默认值
-	arguments.GetFloat64(&p.zoneWeight, "zoneaware.zoneWeight")
-	arguments.GetFloat64(&p.networkWeight, "zoneaware.networkWeight")
+	if v, ok := argFloat(arguments, "zoneaware.zoneWeight"); ok {
+		p.zoneWeight = v
+	}
+	if v, ok := argFloat(arguments, "zoneaware.networkWeight"); ok {
+		p.networkWeight = v
+	}
 	return p
+}
+
+// argFloat 兼容 configmap 里的字符串与数值。
+// 不能用 framework.Arguments.GetFloat64：它只认 float64/int，而 configmap 里的
+// "60" 是字符串，会被判为无法解析并**静默回退默认值**（日志只有一行 warning）。
+func argFloat(a framework.Arguments, key string) (float64, bool) {
+	raw, ok := a[key]
+	if !ok {
+		return 0, false
+	}
+	switch v := raw.(type) {
+	case float64:
+		return v, true
+	case int:
+		return float64(v), true
+	case string:
+		if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+			return f, true
+		}
+	}
+	klog.Warningf("zoneaware: 参数 %s=%v 无法解析为数值，使用默认值", key, raw)
+	return 0, false
 }
 
 func (p *zoneAwarePlugin) Name() string { return PluginName }

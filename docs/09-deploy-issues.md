@@ -27,6 +27,10 @@
 | 16 | GitHub release 下载超时，kind 装不上 | 网络 | ✅ 改 `go install` |
 | 17 | `/usr/local/bin/kind` 残留 700 KB 半截文件，报 `Permission denied` | 收尾 | ✅ 已解决 |
 | 18 | `profile.d` 里的 `GOPROXY` 对非登录 shell 不生效 | 配置 | ✅ 改 `go env -w` |
+| 19 | 镜像源统一到火山引擎 `mirrors.ivolces.com`，但该站没有 golang / goproxy / dockerhub | 源策略 | ✅ 已切 apt+docker |
+| 20 | agent 节点没有 `k3s.service`，重启单元名是 `k3s-agent` | 踩坑 | ✅ 已解决 |
+| 21 | k3s 把仓库配置渲染成 `certs.d/<host>/hosts.toml`，`grep config.toml` 查不到 | 排查方式 | ✅ 已澄清 |
+| 22 | 改 `insecure-registries` 必须重启 dockerd，重启后又得复查 `FORWARD` | 连锁风险 | ✅ 已验证 |
 
 ---
 
@@ -145,12 +149,12 @@ proportion / nodeorder`，**没有 `zoneaware`**。
 `scheduler-plugin/zoneaware/build.sh` 打出自定义镜像；而这台服务器没有 docker/nerdctl，本地也起不了
 kind，构建链路缺环。README §5 已如实说明模块 H 只有设计层面证据。
 
-**待办**（构建工具已在 #12~#18 补齐，剩下是执行）：跑 `scheduler-plugin/zoneaware/build.sh` 出镜像 →
-`docker save gpu-console/volcano-scheduler:v1.12.0-zoneaware | k3s ctr images import -` →
-`kubectl -n volcano-system set image deploy/volcano-scheduler ...` → 在 `volcano-scheduler-configmap` 的
-tiers 里加 `- name: zoneaware` → 重启并确认日志出现 `zoneaware`。
+**待办** → **已于 2026-12-14 11:15 完成**：镜像 `v1.12.0-zoneaware2` 已推到内网仓库并上线，插件加载、
+权重 70/30 解析正确、az1/az2 偏好作业分别落 `k3s-server`/`work02`，验证记录见 `08` §11。
+执行中新踩了 #24~#27 四个坑。
 
-**结论**：控制台侧已能展示 `topology.zone` 打分所需的所有标签，插件补上即可闭环，但**现在不能说 H 已验证**。
+**结论**：控制台侧已能展示 `topology.zone` 打分所需的所有标签，插件补上即可闭环。
+（现已闭环，见本条待办说明。）
 
 ---
 
@@ -251,8 +255,8 @@ go.dev=000
 curl: (35) OpenSSL SSL_connect: Connection reset by peer in connection to download.docker.com:443
 ```
 
-**处理**：改用 aliyun 的 docker-ce 镜像源（gpg 和 packages 都从 `mirrors.aliyun.com/docker-ce/linux/ubuntu` 取），
-`deb [arch=amd64 signed-by=...] ... jammy stable`，装到 `docker-ce 29.10.2`。
+**处理**：当时改用 aliyun 的 docker-ce 镜像源（gpg 和 packages 同源），装到 `docker-ce 29.10.2`。
+后续（#19）已统一换成火山引擎 `https://mirrors.ivolces.com/docker/linux/ubuntu`，gpg 同样取自该站。
 
 **结论**：`xx.sohu/aliyun/tuna` 这类镜像源要**连 gpg key 一起换**，只换 packages 地址会在 `apt update` 报
 `NO_PUBKEY`。
@@ -351,3 +355,225 @@ go env -w GOPROXY=https://goproxy.cn,direct GOSUMDB=off
 验证：`ssh host 'go env GOPROXY'` → `https://goproxy.cn,direct`；随后 `go build` 56 秒编译本项目成功。
 
 **结论**：机器级的 Go 代理配置只认 `go env -w`，`profile.d` 只能管交互式登录。
+
+---
+
+## 19. 镜像源统一到火山引擎：能切的和不能切的
+
+**背景**：这台机器本来就在火山引擎上，apt 的 ubuntu 源已经是 `http://mirrors.ivolces.com/ubuntu/`，
+但 docker-ce 当时为了绕开 `download.docker.com` 的 gpg 重置，临时用了 aliyun。要求统一到
+`https://mirrors.ivolces.com`。
+
+**做了什么**：先把站点全部目录探了一遍，才发现这个镜像站**不是全量镜像**，只能切一部分：
+
+```
+✅ /ubuntu/                      200（jammy、jammy-security、jammy-updates、jammy-backports 齐全）
+✅ /docker/linux/ubuntu/         200（jammy stable 有 115 个 docker-ce 版本，gpg 同站可取）
+✅ /kubernetes/apt、/yum         200（但只有 kubernetes-xenial 旧 dist，已冻结）
+✅ /pypi/ /alpine/ /centos/ /debian/ /jenkins/
+❌ /golang/ /go/ /goproxy/       404 —— 没有 Go 仓库
+❌ /docker/v2/                   404 —— 不是 Registry v2 终点，做不了 pull-through 加速
+```
+
+**最终源策略**：
+
+| 用途 | 源 | 原因 |
+|---|---|---|
+| Ubuntu apt | `https://mirrors.ivolces.com/ubuntu` | 站内，且从 http 升到 https |
+| docker-ce | `https://mirrors.ivolces.com/docker/linux/ubuntu` | 站内有完整仓库，gpg 同站 |
+| Go 安装包 | `https://mirrors.aliyun.com/golang` | ivolces 无 golang |
+| Go 模块 | `https://goproxy.cn,direct` | ivolces 无 goproxy |
+| Docker Hub | `docker.1panel.live` 等 3 个社区加速 | ivolces 无 v2 端点 |
+
+**操作**：`sed` 把 ubuntu 源协议换成 https（suite 不动），重写 `docker.list` + 重取 gpg，`apt-get update`。
+源文件都留了 `.bak-20261214-104455` 备份。
+
+**验证**：`apt-cache policy docker-ce` 显示候选来自 `mirrors.ivolces.com/docker/linux/ubuntu`；
+5 个 docker 包与 git 包全部解析到 ivolces；docker active、`FORWARD` 仍 ACCEPT、k3s 3/3 Ready、控制台 200。
+
+**结论**：换镜像源前**先列目录站**，不要假设「国内镜像 == 全量镜像」。判断一个 URL 能不能当
+`registry-mirrors` 的标准是它能否响应 `/v2/`，别拿「首页 200」当依据。
+
+---
+
+## 私有镜像仓库阶段（2026-12-14 11:00 ~ 11:25）
+
+---
+
+## 20. agent 节点没有 `k3s.service`，重启报 `Unit k3s.service not found`
+
+**现象**：批量重启三节点时，`k3s-server` 正常，两个 worker 都报
+
+```
+Failed to restart k3s.service: Unit k3s.service not found.
+```
+
+**根因**：k3s 的 server 与 agent 是**两个不同的 systemd 单元**——control-plane 节点是 `k3s.service`，
+worker 节点是 `k3s-agent.service`。脚本里写死 `k3s` 就只对 server 有效。
+
+**处理**：脚本改成先探测单元名再重启：
+
+```bash
+u=$(systemctl list-unit-files | grep -oE "^k3s-agent?\.service" | head -1)
+systemctl restart "${u%.service}"
+```
+
+**影响**：因为这次重启没生效，worker 的 containerd 仍是旧配置，`certs.d` 里看不到新仓库 ——
+后续「Pod 拉不到内网镜像」的假象就是这么来的。**改完 registries.yaml 一定要确认单元真的重启了。**
+
+---
+
+## 21. k3s 不再把仓库配置写进 `config.toml`，而是 `certs.d/<host>/hosts.toml`
+
+**现象**：按老经验 `grep 172.31.11.166:5000 /var/lib/rancher/k3s/agent/etc/containerd/config.toml`
+得到 0 条匹配，一度以为配置没生效。
+
+**根因**：k3s v1.31+（containerd 2.x）改用 `config_path` 机制，主配置里只有：
+
+```toml
+[plugins.'io.containerd.cri.v1.images'.registry]
+  config_path = "/var/lib/rancher/k3s/agent/etc/containerd/certs.d"
+```
+
+真正的仓库配置是被渲染成**每个 host 一个目录**：
+
+```
+/var/lib/rancher/k3s/agent/etc/containerd/certs.d/172.31.11.166:5000/hosts.toml
+```
+
+**正确查法**：
+
+```bash
+ls /var/lib/rancher/k3s/agent/etc/containerd/certs.d
+cat /var/lib/rancher/k3s/agent/etc/containerd/certs.d/172.31.11.166:5000/hosts.toml
+```
+
+**结论**：验证「仓库配置是否生效」看 `certs.d` 目录，不要看 `config.toml`。
+
+---
+
+## 22. 生成的 `hosts.toml` 主地址是 https，http 只是 fallback
+
+**现象**：`hosts.toml` 长这样（脚本只配了 http endpoint）：
+
+```toml
+server = "https://172.31.11.166:5000/v2"
+[host."http://172.31.11.166:5000/v2"]
+  capabilities = ["pull", "resolve"]
+```
+
+**含义**：containerd 先试 https（仓库没开 TLS，必然失败）再回落 http。所以 **pull 没问题**（实测 12ms
+拉到），但 **push 会走 https 然后失败**，日志里还会带一条 TLS 握手错误噪音。
+
+**处理**：约定「**推送统一走本机 docker**（`127.0.0.1:5000`，daemon 已配 `insecure-registries`），
+集群侧只负责 pull」。若真需要 containerd push，得给仓库加 TLS 或用 `k3s ctr images push --plain-http`。
+
+---
+
+## 23. 改 `insecure-registries` 要重启 dockerd，重启后必须复查 `FORWARD`
+
+**现象**：`/etc/docker/daemon.json` 加 `insecure-registries` 后必须 `systemctl restart docker` 才生效；
+而 docker 重启会重新设置 iptables，第 15 条那个 `FORWARD DROP` 的坑就有机会复现。
+
+**处理**：`registry-setup.sh` 里在 `systemctl restart docker` 之后**立即**打印
+`iptables -S FORWARD | head -1` 作为断言，本次输出仍是 `-P FORWARD ACCEPT`（drop-in 生效）。
+
+**结论**：**任何** docker 重启操作后面都跟一条 FORWARD 检查，这是这台机器上最容易静默出事的点。
+
+---
+
+## 24. `git clone` 拿 Volcano 源码跑到 240s 超时；改用 goproxy 的模块 zip
+
+**现象**：`git clone --depth 1 --branch v1.12.0 https://github.com/volcano-sh/volcano` 一直不动，
+超时被杀；`github.com` release 下载慢是同源问题（见 #15）。
+
+**处理**：走 Go 模块代理拿源码包，17 MB 秒下：
+
+```bash
+curl -o volcano.zip https://goproxy.cn/volcano.sh/volcano/@v/v1.12.0.zip
+```
+
+**附带坑**：模块 zip 的根前缀是 `volcano.sh/volcano@v1.12.0/`，不是 `volcano@v1.12.0/`。
+第一版脚本按 `names[0].split('/')[0]` 截断，解出来是 `volcano-v1.12.0/volcano.sh/volcano@v1.12.0/...`
+多套两层，`go build` 直接报 `go.mod not found`。改成按 `@v1.12.0/` 定位前缀后，1186 个文件正常落地。
+
+**结论**：拿 Go 项目源码，goproxy 的 `@v/<ver>.zip` 比 clone 稳得多；解包时先 `print(z.namelist()[0])`
+看一眼前缀，别猜。
+
+---
+
+## 25. 跳过 clone 的判断造出空 `.git`，`go build` 报 VCS status 128
+
+**现象**：`build.sh` 用 `[ ! -d "$SRC/.git" ]` 决定要不要 clone，为了跳过慢 clone 手工 `mkdir .git`，
+`go build` 报：
+
+```
+error obtaining VCS status: exit status 128
+Use -buildvcs=false to disable VCS stamping.
+```
+
+**处理**：`GOFLAGS="-buildvcs=false -mod=mod" go build ./cmd/scheduler`。
+
+**结论**：源码树里存在残缺的 `.git`（空目录或非仓库）会触发这个错，编译容器化项目时统一带
+`-buildvcs=false` 最省事。脚本里已固化到 `build.sh`。
+
+---
+
+## 26. 真 bug：`Arguments.GetFloat64` 不认字符串，权重被静默丢弃
+
+**现象**：configmap 写 `zoneaware.zoneWeight: "60"`，插件启动日志却是默认值，另有一行
+`Could not parse argument: 60 for key zoneaware.zoneWeight to float64`。
+
+**根因**：`framework.Arguments` 是 `map[string]interface{}`，`GetFloat64` 只处理 `float64`/`int`；
+configmap 里的 `"60"` 是**字符串**，解析失败后**静默回退默认值**——权重怎么改都没反应，
+看起来像"插件没生效"。
+
+**处理**：在 `zoneaware.go` 里加 `argFloat()`，兼容 `float64`/`int`/`string`（`strconv.ParseFloat`），
+`New()` 改用它；日志级别提到 `Warningf`，无法解析时不再无声。
+
+**验证**：把权重设成非默认的 `70/30`，日志出现 `zoneaware: session open, zoneWeight=70.0 networkWeight=30.0`。
+
+**结论**：改插件参数一定要打日志回显实际生效值，**用非默认值验证**，否则"改了没效果"查不出是解析丢了还是逻辑没跑。
+
+---
+
+## 27. ⚠️ 最容易误判的一条：k3s 重启后假 GPU 设备插件不重新注册，节点 GPU 变 0
+
+**现象**：`zoneaware` 上线后建的两个 vcjob 4 个 Pod 全 `Pending`，`NODE` 空，
+调度器日志也没有任何放置记录，第一反应是"插件把调度搞坏了"。
+
+**真因**：`kubectl get nodes` 显示三节点 `nvidia.com/gpu` 的 capacity/allocatable **都是 0**。
+假 GPU 插件（`kube-system/fake-gpu-plugin`）是常驻进程，**kubelet 重启后不会重新注册设备**，
+进程还 `Running`、DaemonSet 也 3/3 Ready，但新的 kubelet 里没有这些设备，
+于是所有请求 GPU 的新 Pod 都无法调度（已在跑的 Pod 不受影响，所以集群"看起来正常"）。
+本次触发点是 §10 配 `registries.yaml` 时重启过 k3s 和 k3s-agent。
+
+**处理**：
+
+```bash
+kubectl -n kube-system rollout restart ds/fake-gpu-plugin
+kubectl -n kube-system rollout status ds/fake-gpu-plugin --timeout=120s
+kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{" alloc="}{.status.allocatable.nvidia\.com/gpu}{"\n"}{end}'
+# k3s-server alloc=8  work01 alloc=8  work02 alloc=8
+```
+
+**结论**：**每次重启 k3s/kubelet 之后，必须复查节点 `nvidia.com/gpu` 是否为 8**，
+这是判断"集群 GPU 资源是否还在"的最快指标。设备插件 DaemonSet Ready ≠ 设备已注册。
+排障顺序也要固定：先看资源是否存在，再看调度器逻辑。
+
+---
+
+## 28. vcjob 二次 `kubectl apply` 被 webhook 拒绝
+
+**现象**：复用同名 vcjob 改 annotation 时：
+
+```
+admission webhook "validatejob.volcano.sh" denied the request:
+job updates may not change fields other than `minAvailable`, `tasks[*].replicas under spec` and `PriorityClassName`
+```
+
+**处理**：`kubectl -n gpu-pool delete job h-pin-az1 h-pin-az2` 后重建。
+
+**结论**：Volcano Job 的可变字段被严格限制，测试脚本要先 delete 再 create，不要靠 apply 覆盖。
+另外 `minAvailable: 1` 时单个 Pod 能先跑起来，便于观察落点；设成 replicas 数量会变成 gang，
+一个卡不够就整组 Pending，反而不利于验证。

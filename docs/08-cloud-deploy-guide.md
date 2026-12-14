@@ -200,6 +200,15 @@ tail -f /var/log/gpu-console.log            # 应用日志
 ss -lntp | grep 8080                        # 端口占用排查
 ```
 
+**一键体检**（控制台/仓库/k3s/GPU 设备/调度器一次看完，重启 k3s 后必跑）：
+
+```bash
+bash deploy/server/health-check.sh
+```
+
+重点看第 4 段：三节点 `gpu=8` 才正常。若出现 `gpu=0`，见 `09-deploy-issues.md` #27
+（设备插件没跟着 kubelet 重注册，`kubectl -n kube-system rollout restart ds/fake-gpu-plugin` 解决）。
+
 ### 6.2 发布新版本（滚动替换二进制）
 
 ```powershell
@@ -261,11 +270,10 @@ systemctl disable --now gpu-console && rm -rf /opt/gpu-console /etc/gpu-console 
 
 ## 8. 已知缺口（如实说明，不要当成已完成的成果）
 
-1. **模块 H（`zoneaware` 自定义插件）在当前服务器上仍未生效**：`volcano-scheduler` 还跑官方镜像
-   `docker.io/volcanosh/vc-scheduler:v1.12.0`，`volcano-scheduler-configmap` 里也没有 `zoneaware` 条目。
-   阻碍已经从「没有构建工具」变成「只差执行」——§9 已把 docker/buildx 装好，现在可以直接
-   `bash scheduler-plugin/zoneaware/build.sh` 出镜像，再 `docker save | k3s ctr images import -`
-   导进 k3s containerd。控制台的 `/api/nodes` 已经能展示 `topology.zone` 标签，插件补上即可看到打分差异。
+1. ~~**模块 H（`zoneaware` 自定义插件）在当前服务器上仍未生效**~~ → **已于 2026-12-14 11:10 完成并实测生效**，
+   见 §11。线上 `volcano-scheduler` 现跑
+   `172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware2`，`zoneaware` 在 configmap tiers 里，
+   权重 `70/30` 已确认被实时解析，偏好 az1+rdma 的作业落 `k3s-server`、偏好 az2+rdma 的落 `work02`。
 2. **集群里有两处遗留脏数据**，会在控制台里显示成告警/失败：`gpu-pool/kueue-infer-4p` 为 `Failed`、
    它的 4 个 Pod 处于 `Unknown`（节点重启后的孤儿 Pod），`kueue-overquota` 长期 `Suspended` 等配额。
    本次部署没有清理集群资源，需要时用 `kubectl -n gpu-pool delete job kueue-infer-4p --cascade=foreground` 收尾。
@@ -286,32 +294,35 @@ systemctl disable --now gpu-console && rm -rf /opt/gpu-console /etc/gpu-console 
 
 | 工具 | 版本 | 安装方式 | 路径 |
 |---|---|---|---|
-| git | 2.34.1 | `apt install git` | `/usr/bin/git` |
-| go | 1.23.4 | aliyun 镜像 tar 包解压 | `/usr/local/go/bin/go`（软链 `/usr/local/bin/go`） |
-| docker | 29.10.2 | aliyun docker-ce apt 源 | `/usr/bin/docker` |
+| git | 2.34.1 | `apt install git`（ivolces ubuntu 源） | `/usr/bin/git` |
+| go | 1.23.4 | aliyun 镜像 tar 包解压（ivolces 无 golang） | `/usr/local/go/bin/go`（软链 `/usr/local/bin/go`） |
+| docker | 29.10.2 | ivolces docker-ce apt 源 | `/usr/bin/docker` |
 | buildx | 0.39.1 | `docker-buildx-plugin` | docker 插件 |
 | compose | 5.8.1 | `docker-compose-plugin` | docker 插件 |
 | kind | 0.31.0 | `go install sigs.k8s.io/kind@v0.31.0` | `/usr/local/bin/kind` |
 
 `kubectl v1.37.3+k3s1`、`helm v3.22.2`、`make 4.3` 是机器自带的，没动。
 
-### 9.2 安装要点（每一条都对应一次踩坑，见 `09-deploy-issues.md` #12~#17）
+### 9.2 安装要点（每一条都对应一次踩坑，见 `09-deploy-issues.md` #12~#19）
+
+镜像源策略（2026-12-14 10:45 起统一调整，见 §9.6）：**apt 与 docker-ce 走火山引擎镜像站 `mirrors.ivolces.com`，
+Go 走 aliyun（ivolces 没有 golang 仓库），Go 模块走 goproxy.cn，Docker Hub 走社区加速**。
 
 ```bash
-# 1) git
+# 1) git（apt 源已是 ivolces，见 §9.6）
 apt-get update && apt-get install -y git
 
-# 2) go：go.dev 不可达（10s 超时），走 aliyun 镜像
+# 2) go：go.dev 不可达（10s 超时），ivolces 也没有 golang 目录，走 aliyun
 curl -fsSL -o /tmp/go.tgz https://mirrors.aliyun.com/golang/go1.23.4.linux-amd64.tar.gz
 rm -rf /usr/local/go && tar -C /usr/local -xzf /tmp/go.tgz
 ln -sf /usr/local/go/bin/go /usr/local/bin/go
 # 关键：代理必须写进 go env，profile.d 对非登录 shell 不生效
 go env -w GOPROXY=https://goproxy.cn,direct GOSUMDB=off
 
-# 3) docker：官方源 gpg 下载被重置，换 aliyun 镜像源
-curl -fsSL https://mirrors.aliyun.com/docker-ce/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+# 3) docker：源统一到 ivolces（gpg 也取自同站）
+curl -fsSL https://mirrors.ivolces.com/docker/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
 echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] \
-  https://mirrors.aliyun.com/docker-ce/linux/ubuntu jammy stable" > /etc/apt/sources.list.d/docker.list
+  https://mirrors.ivolces.com/docker/linux/ubuntu jammy stable" > /etc/apt/sources.list.d/docker.list
 apt-get update && apt-get install -y docker-ce docker-ce-cli containerd.io \
   docker-buildx-plugin docker-compose-plugin
 
@@ -370,3 +381,284 @@ ExecStartPost=/sbin/iptables -P FORWARD ACCEPT
 - **在服务器上直接编译后端**（`go build`，已实测 56s），不用再走 Windows 交叉编译；
 - **构建 `zoneaware` 自定义调度器镜像**（`build.sh` + `docker save | k3s ctr images import -`），
   补上模块 H 的唯一缺环。
+
+### 9.6 镜像源统一到火山引擎（`https://mirrors.ivolces.com`）
+
+这台机器本身就在火山引擎上，站内镜像站比第三方源更稳、延迟更低，所以把 apt 与 docker-ce 源全部切过去。
+
+**站点实测清单**（2026-12-14 探测，只有这些目录存在）：
+
+| 路径 | 状态 | 用途 |
+|---|---|---|
+| `/ubuntu/` | ✅ 200 | Ubuntu apt（jammy / jammy-security / jammy-updates / jammy-backports 都有） |
+| `/docker/linux/ubuntu/` | ✅ 200 | docker-ce apt 仓库，jammy stable 含 115 个 `docker-ce` 版本，`gpg` 同站可取 |
+| `/kubernetes/apt`、`/kubernetes/yum` | ✅ 200 | 只有 `kubernetes-xenial` 旧 dist（已冻结），本机 kubectl 来自 k3s，用不上 |
+| `/pypi/`、`/alpine/`、`/centos/`、`/debian/`、`/jenkins/` | ✅ 200 | 备用 |
+| `/golang/`、`/go/`、`/goproxy/` | ❌ 404 | **没有 Go 仓库**，Go 仍走 aliyun + goproxy.cn |
+| `/docker/v2/` | ❌ 404 | **没有 Docker Hub pull-through**，`registry-mirrors` 保持不变 |
+
+**切换步骤**（已固化为 `deploy/server/switch-mirrors.sh`，幂等）：
+
+```bash
+# 1) ubuntu 源换 https（只换协议，suite 不动）
+sed -i 's#http://mirrors\.ivolces\.com#https://mirrors.ivolces.com#g' /etc/apt/sources.list
+
+# 2) docker-ce 源从第三方换到 ivolces
+curl -fsSL https://mirrors.ivolces.com/docker/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] \
+  https://mirrors.ivolces.com/docker/linux/ubuntu jammy stable" > /etc/apt/sources.list.d/docker.list
+
+# 3) 刷新并验证来源
+apt-get update
+apt-cache policy docker-ce     # 应显示 mirrors.ivolces.com/docker/linux/ubuntu
+```
+
+**切换后验证记录**：
+
+| 检查项 | 结果 |
+|---|---|
+| `apt update` | ok，无 GPG/404 报错 ✅ |
+| `docker-ce` 候选来源 | `https://mirrors.ivolces.com/docker/linux/ubuntu jammy/stable` ✅ |
+| 5 个 docker 包 + git 的来源 | 全部解析到 ivolces ✅ |
+| docker 服务 | active，`29.10.2`，`FORWARD` 仍 ACCEPT ✅ |
+| k3s 集群 | 3/3 Ready ✅ |
+| 控制台 | `/api/overview` 200 ✅ |
+| 备份 | `/etc/apt/sources.list.bak-20261214-104455`、`docker.list.bak-*` ✅ |
+
+**保留非 ivolces 的三处**（因为站上没有，接不了）：Go 安装包（aliyun）、Go 模块（goproxy.cn）、
+Docker Hub 拉取（`docker.1panel.live` 等社区加速）。换云厂商或该站补齐仓库后，改
+`install-toolchain.sh` / `switch-mirrors.sh` 顶部的 `MIRROR`、`GO_MIRROR` 变量即可。
+
+---
+
+## 10. 私有镜像仓库（内网 HTTP，无鉴权）
+
+用于存放自建镜像（`zoneaware` 调度器、自定义 device plugin 等），避免每次都走 `docker save | ctr import`。
+
+### 10.1 结果
+
+| 项 | 值 |
+|---|---|
+| 仓库地址 | `172.31.11.166:5000`（VPC 内网 IP:5000） |
+| 本机推送地址 | `127.0.0.1:5000`（同一容器，多绑一个回环端口） |
+| 实现 | `registry:2` 容器，`--restart always`，无鉴权、无 TLS |
+| 数据 | `/opt/registry/data`（bind mount，容器重建不丢） |
+| 暴露面 | **只监听内网 IP 与回环**，公网不可达 |
+| 已有的镜像 | `gpu-console/smoke:v1`（验证用，来自 busybox:1.36） |
+
+为什么不上鉴权/TLS：这是 VPC 内网单租户环境，流量不出内网；加 htpasswd + 自签证书要多维护一套
+CA 分发和密码轮转，收益低。**如果哪天要跨公网用，先加 TLS + 鉴权，再谈暴露。**
+
+### 10.2 部署步骤
+
+```bash
+# 1) 起仓库（幂等）
+bash deploy/server/registry-setup.sh
+
+# 2) 三个节点信任该仓库（合并 registries.yaml + 重启对应单元）
+bash deploy/server/registry-distribute.sh
+```
+
+第 2 步脚本干的事，逐节点展开就是：
+
+```yaml
+# /etc/rancher/k3s/registries.yaml（三个节点都要有，保留原有 mirrors）
+mirrors:
+  172.31.11.166:5000:
+    endpoint:
+      - http://172.31.11.166:5000
+  docker.io:
+    endpoint: ["https://docker.m.daocloud.io"]
+  registry.k8s.io:
+    endpoint: ["https://k8s.m.daocloud.io"]
+```
+
+```bash
+systemctl restart k3s          # server 节点
+systemctl restart k3s-agent    # agent 节点（单元名不是 k3s！）
+```
+
+### 10.3 用起来：构建 → 推送 → 在 K8s 引用
+
+```bash
+# 1) 本机构建（示例：自定义调度器镜像）
+cd scheduler-plugin/zoneaware && bash build.sh
+#    产出 gpu-console/volcano-scheduler:v1.12.0-zoneaware
+
+# 2) 推内网仓库（自动打标签 + 打印可用地址）
+bash deploy/server/push-image.sh \
+  gpu-console/volcano-scheduler:v1.12.0-zoneaware \
+  gpu-console/volcano-scheduler:v1.12.0-zoneaware
+# → 172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware
+
+# 3) 清单里直接用该地址（同一 VPC，无需 imagePullSecrets）
+kubectl -n volcano-system set image deploy/volcano-scheduler \
+  volcano-scheduler=172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware
+```
+
+### 10.4 验证记录（实测）
+
+| 验证项 | 路径 | 结果 |
+|---|---|---|
+| 仓库 API | `GET http://172.31.11.166:5000/v2/` | 200 ✅ |
+| 本机 docker 推送 | `docker push …/gpu-console/smoke:v1` | digest 写入成功 ✅ |
+| catalog | `GET /v2/_catalog` | `{"repositories":["gpu-console/smoke"]}` ✅ |
+| containerd 直拉（work01） | `k3s ctr -n k8s.io images pull --plain-http …` | 成功 ✅ |
+| **kubelet 拉取（work02）** | 建 Job 用该镜像 | `Successfully pulled … in 12ms`，容器输出 `pulled-from-private-registry-ok` ✅ |
+| 三节点 certs.d | `ls …/containerd/certs.d` | 3/3 都出现 `172.31.11.166:5000` ✅ |
+| 集群健康 | `kubectl get nodes` | 3/3 Ready ✅ |
+
+### 10.5 运维
+
+```bash
+# 看有哪些镜像
+curl -s http://172.31.11.166:5000/v2/_catalog?n=100
+curl -s http://172.31.11.166:5000/v2/gpu-console/smoke/tags/list
+
+# 看磁盘占用（超过 30 GB 要清理）
+du -sh /opt/registry/data
+
+# 删某个 tag：先删 manifest，再 GC
+DIGEST=$(curl -sI -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+  http://172.31.11.166:5000/v2/gpu-console/smoke/manifests/v1 | awk -F': ' '/Docker-Content-Digest/{print $2}' | tr -d '\r')
+curl -s -X DELETE "http://172.31.11.166:5000/v2/gpu-console/smoke/manifests/$DIGEST"
+# GC 期间建议先置只读，避免边写边删
+docker exec registry registry garbage-collect /etc/docker/registry/config.yml
+
+# 日志
+docker logs --tail 50 registry
+```
+
+注意事项：
+
+- `/opt/registry/data` 是唯一数据源，**不要手工删子目录**，删镜像走 API + GC。
+- 仓库容器跟着 docker 走，`systemctl restart docker` 后会自动拉起（`--restart always`）。
+- 机器内存 2C/8G 还要跑 k3s，registry 常驻约 30 MB，无需额外调优。
+- 备份：`tar czf registry-$(date +%F).tgz /opt/registry/data`（镜像可重推，备份优先级低于集群数据）。
+
+---
+
+## 11. 模块 H：自定义调度插件 `zoneaware` 上线（2026-12-14 10:00 ~ 11:15）
+
+### 11.1 结果
+
+线上 `volcano-scheduler` 已换成自建镜像，插件在真实集群里参与打分，且**打分确实改变了放置结果**。
+
+| 项目 | 值 |
+|---|---|
+| 镜像 | `172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware2`（244 MB） |
+| Deployment | `volcano-system/volcano-scheduler`，1/1 Ready |
+| 插件配置 | `volcano-scheduler-configmap` → `volcano-scheduler.conf` 的 tiers 中新增 `- name: zoneaware`，权重 `zoneWeight: "70"` / `networkWeight: "30"` |
+| 验证日志 | `zoneaware: session open, zoneWeight=70.0 networkWeight=30.0`、`zoneaware: task gpu-pool/h-pin-az1-probe-0 placed on node k3s-server` |
+
+### 11.2 插件做了什么
+
+任务用 annotation 表达偏好，插件只做 node 打分（`AddNodeOrderFn`）：
+
+```yaml
+metadata:
+  annotations:
+    scheduler.zoneaware.volcano.sh/preferred-zone: az1      # 对应节点标签 topology.zone
+    scheduler.zoneaware.volcano.sh/preferred-network: rdma  # 对应节点标签 network.class
+```
+
+| 情况 | 得分（权重 70/30） |
+|---|---|
+| zone + 网络都命中 | 100 |
+| 只命中 zone | 70 |
+| 只命中网络 | 30 |
+| 都不命中 | 0 |
+| 无任何偏好 | 50（中性分，避免全塞一台） |
+| 节点带 `volcano.sh/revocable-zone` 或 `revocable-node=true` | 再 −50（TDM 借来的机器不塞长任务） |
+
+节点标签现状：`k3s-server` = `az1`/`rdma`，`work01` = `az1`/`tcp`，`work02` = `az2`/`rdma`。
+
+### 11.3 源码从哪来、怎么编
+
+Volcano 的插件是**编译期注册**的，必须把 `zoneaware.go` 放进 Volcano 源码树一起编：
+
+```bash
+# 1) 源码：走 goproxy 拿模块 zip 比 git clone 稳（github clone 240s 超时）
+curl -o /opt/gpu-scheduler-console/.build/volcano.zip \
+  https://goproxy.cn/volcano.sh/volcano/@v/v1.12.0.zip
+cd /opt/gpu-scheduler-console/.build && python3 - <<'PY'
+import zipfile
+z = zipfile.ZipFile('volcano.zip')
+for n in z.namelist():          # 注意：zip 根前缀是 volcano.sh/volcano@v1.12.0/
+    if '@v1.12.0/' not in n: continue
+    z.extract(n, 'volcano-v1.12.0-tmp')
+PY
+# 结果为 .build/volcano-v1.12.0/（含 go.mod、cmd/scheduler、pkg/scheduler）
+
+# 2) 插件落到源码树并注册
+cp -r scheduler-plugin/zoneaware .build/volcano-v1.12.0/pkg/scheduler/plugins/
+#    pkg/scheduler/plugins/factory.go 里加 import + factory.RegisterPluginBuilder(zoneaware.PluginName, zoneaware.New)
+
+# 3) 编译（关键：-buildvcs=false）
+GOFLAGS="-buildvcs=false -mod=mod" go build -o _build/volcano-scheduler ./cmd/scheduler
+docker build -t gpu-console/volcano-scheduler:v1.12.0-zoneaware2 .
+docker push 172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware2
+```
+
+一键脚本：`scheduler-plugin/zoneaware/build.sh`（`VOLCANO_SRC` 指源码目录，`SRC/.git` 存在即跳过 clone）。
+
+### 11.4 切到线上
+
+```bash
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+
+# 0) 先备份
+mkdir -p .build/backup
+kubectl -n volcano-system get cm volcano-scheduler-configmap -o yaml > .build/backup/cm-scheduler-$(date +%H%M%S).yaml
+kubectl -n volcano-system get deploy volcano-scheduler -o yaml > .build/backup/deploy-scheduler-$(date +%H%M%S).yaml
+
+# 1) configmap 里加插件（放在 nodeorder 前面，args 用带前缀的 key）
+#    tiers:
+#      - plugins:
+#          - name: zoneaware
+#            arguments:
+#              zoneaware.zoneWeight: "70"
+#              zoneaware.networkWeight: "30"
+#          - name: nodeorder
+kubectl -n volcano-system create configmap volcano-scheduler-configmap \
+  --from-file=volcano-scheduler.conf=.build/volcano-scheduler-zoneaware.conf \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+# 2) 换镜像
+kubectl -n volcano-system set image deploy/volcano-scheduler \
+  volcano-scheduler=172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware2
+kubectl -n volcano-system rollout status deploy/volcano-scheduler --timeout=180s
+
+# 3) 确认插件加载 + 参数解析
+kubectl -n volcano-system logs deploy/volcano-scheduler --tail=200 | grep -i zoneaware
+```
+
+**要不要开 `tdm`**：本次**刻意没开**。TDM 的时间窗会把 `az1` 在某些时段标成不可调度区，
+演示「zone 偏好生效」时结果会被时间窗污染。要用 TDM 请单独验证，见 `04-kueue-and-tdm.md`。
+
+### 11.5 验证记录（实测）
+
+| 验证项 | 命令/现象 | 结果 |
+|---|---|---|
+| 插件已加载 | 日志 `zoneaware: session open` | ✅ |
+| 参数真解析（修 bug 后） | `zoneWeight=70.0 networkWeight=30.0`（与 configmap 一致，非默认 60/40） | ✅ |
+| 打分留痕 | 日志 `zoneaware: task … placed on node …` 持续输出 | ✅ |
+| 偏好 az1+rdma | `h-pin-az1` 的 Pod → `k3s-server`（az1/rdma，满分 100） | ✅ |
+| 偏好 az2+rdma | `h-pin-az2` 的 2 个 Pod → `work02`（az2/rdma，满分 100） | ✅ |
+| 无偏好任务不被绑定 | `tc-gang-8` 8 个 Pod 分散到三节点 | ✅ |
+| 控制台同步 | `/api/overview` 的 `scheduler.version` 显示新镜像，`healthy: true` | ✅ |
+
+复现脚本见 `scheduler-plugin/zoneaware/test-h.sh`（建 vcjob → 等 20s → 打印 Pod 落点与节点 zone/network 对照）。
+**注意**：新建的 vcjob 用 `kubectl apply` 二次修改会被 webhook 拒绝（只允许改 `minAvailable`/`replicas`/`PriorityClassName`），
+重跑前先 `kubectl -n gpu-pool delete job h-pin-az1 h-pin-az2`。
+
+### 11.6 回滚
+
+```bash
+kubectl -n volcano-system apply -f .build/backup/cm-scheduler-<时间>.yaml
+kubectl -n volcano-system set image deploy/volcano-scheduler \
+  volcano-scheduler=docker.io/volcanosh/vc-scheduler:v1.12.0
+kubectl -n volcano-system rollout status deploy/volcano-scheduler
+```
+
+回滚后 `zoneaware` 会因插件未注册而报 `failed to find plugin`，所以 **configmap 和镜像必须一起回滚**。
