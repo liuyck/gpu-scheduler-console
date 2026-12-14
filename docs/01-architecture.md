@@ -53,7 +53,7 @@
 还是集群本来就这样"。代价也很清楚：控制台需要一份 kubeconfig（实机上给的是 admin 权限，所以必须自己
 补鉴权，见 `09` §9），并且它的可用性依赖外部网络。
 
-——所有"为什么不选另一条路"的取舍汇总在 §10。
+——所有"为什么不选另一条路"的取舍汇总在 §11。
 
 ### 2.1 版本基线（这张表比任何截图都重要）
 
@@ -193,7 +193,98 @@ lendable = max(deserved - allocated, 0)     # 我应得但没用满 → 可被�
 - 分类器会读 `PodGroup.status.conditions` 与 k8s Event 的 reason/message 作为佐证，Volcano 自己给出的
   原因优先于我们的推断。
 
-## 6. 事件时间线
+## 6. 任务状态机
+
+任务状态不是一个字段，是**三层对象各自推进、再由控制台折算成一层显示态**。搞清楚这三层，
+才能回答"为什么任务显示 Pending，但 Pod 已经在跑了"这类问题。
+
+### 6.1 三层真实状态机
+
+```
+【准入层】Kueue Workload（只在 Kueue 管的 batch Job 上存在）
+   pending ──配额够──► quotaReserved ──► admitted
+      │                    │                │
+      └──配额不足──┐        └──被抢占──┐     └──作业结束──► finished
+                  ▼                  ▼
+              (停在 pending)      (回到 pending，重排队)
+   └─ 现象：Job.spec.suspend=true，Pod 数为 0
+
+【调度层】Volcano Job / PodGroup
+   Pending ──入队──► Inqueue ──gang 满足、卡够──► Running ──► Completed
+      │                  │                          │
+      │                  └──放不下（冻结/亲和/gang/配额）── 停在 Inqueue
+      └──被抢占 / 重试──────────────────────────────► Restarting ──► Running
+                                                       └──► Failed / Aborted
+
+【运行层】Pod
+   Pending（未绑定） ──调度成功──► Running ──► Succeeded / Failed
+        └─ 关键判据：spec.nodeName 非空 == 这张卡真的被占了
+```
+
+三层之间是**因果链而不是同一件事**：Kueue 准入决定"能不能创建 Pod"，Volcano 的 gang 决定"这一批 Pod
+能不能同时放下"，Pod 的 `nodeName` 决定"卡到底有没有被占"。所以会出现合法的中间态：
+`Workload=admitted + Job Inqueue + Pod Pending`（准入过了但 gang 还差两个 Pod）——这时任务**没有**占卡。
+
+### 6.2 状态迁移与"谁在推"
+
+| 从 → 到 | 触发者 | 判断依据（可 `kubectl` 复核） |
+| --- | --- | --- |
+| （无）→ Job `Pending` | 用户 apply / VolcanoJob controller | 对象已存在，PodGroup 已建，Pod 还没建 |
+| `Pending` → `Inqueue` | volcano-scheduler 的 enqueue 动作 | `PodGroup.status.phase=Inqueue` |
+| `Inqueue` → `Running` | volcano-scheduler session | PodGroup `phase=Running`，Pod 全部 `Running` 且有 `nodeName` |
+| `Running` → `Restarting` | VolcanoJob controller（Pod 失败重试） | `status.state.phase=Restarting`，Pod 重建中 |
+| `Running` → `Completed` | VolcanoJob controller | `status.state.phase=Completed`，`Succeeded=replicas` |
+| 任意 → `Failed` / `Aborted` | VolcanoJob controller / 用户 abort | `status.state.phase`，`status.failed>0` |
+| `Pending` ↔ `Inqueue`（被驱逐） | volcano-scheduler 抢占 | Pod 被删、PodGroup 回 `Inqueue`，Event 里有 `preempt` |
+| batch Job `Suspended=true` | Kueue | `Job.spec.suspend=true`、`status.active=0`、无 Pod |
+
+**卡是什么时候被占、什么时候释放**：只有 Pod 绑定了节点（`spec.nodeName` 非空）才真正占卡，
+`Inqueue` 和 `Pending` 阶段不占。释放发生在 Pod 被删除或进入 `Succeeded`/`Failed`——控制台的快照
+**会过滤掉终态 Pod**，所以完成/失败的 Pod 不再计入任务卡数，这也是"任务 8 卡变成了 0 卡"的正当解释。
+
+### 6.3 控制台怎么折算（`apiJob.State`）
+
+控制台不自己发明状态，只做两件事：**取字段**与**必要时降级兜底**。
+
+| 输出态 | 来源 | 说明 |
+| --- | --- | --- |
+| `Pending` | VolcanoJob `status.state.phase` 原值 / batch Job 折算 | 字段为空时兜底为 Pending（比空字符串诚实） |
+| `Inqueue` / `Running` / `Restarting` / `Completing` / `Completed` / `Failed` / `Aborting` | 原值透传 | 不做语义改写，用户在弹窗里看到的就是集群里的字符串 |
+| `Preempted` | 控制台**推断**：`recentPreempt(job)` 命中且原态是 Pending/Restarting/Inqueue | 这是唯一一个集群里不存在的显示态，前端必须标注"推断" |
+| `Job（无宿主）` | 宿主找不到的 PodGroup 打 `Orphan=true` | 状态照实给，但原因码固定 `orphan`，不参与排队归因 |
+
+batch Job 的折算规则写死在 `batchJobPhase()`：`Failed=True → Failed`、`Complete=True → Completed`、
+`Suspended=True → Pending`、`active>0 → Running`、其余 `Pending`。**`Suspended → Pending` 这条是必须的**：
+`status.active=0` 既可能是"刚创建还没调度"，也可能是"Kueue 卡着不让建"，两者都表现为"没有 Pod"，
+只有读 `spec.suspend` 才能区分，否则界面上会把一个根本没被准入的作业画成"已调度"。
+
+### 6.4 状态与原因是两个正交维度
+
+这是本控制台和原型最大的结构差异：原型只有一个 `state` 字段，把"在排队"和"为什么排队"混在一起。
+
+```
+             │ suspended  冻结  亲和   gang   配额   其他
+Pending      │ 准入等待    队列冻结  —     —      —     资源等待
+Inqueue      │    —       队列冻结 亲和   gang   配额   资源等待
+Running      │    —         —      —     —      —     已调度
+```
+
+- **状态是事实**（集群里能查到），**原因是解释**（`reason.go` 算出来，带 evidence）；
+- 两者组合后才是用户要的答案："`Inqueue` + `配额不足：capability=4 已分配 4`"；
+- 只给状态会逼用户自己猜，只给原因会丢掉"到底有没有在跑"，所以详情弹窗里两栏都显示。
+
+### 6.5 四个已知的坑（都是实机踩过的）
+
+1. **把 `suspend` 当"刚创建"**：批量提交后 Kueue 没准入，界面上 20 个作业整整齐齐显示"已调度/无 Pod"，
+   实际一张卡都没占。必须读 `spec.suspend` + Pod 数为 0 才能归到"准入等待"。
+2. **用 `minMember` 当副本数**：`minMember` 是 gang 的**下限**（可以小于副本数），拿它算卡数会偏小，
+   这也是"任务 0 卡但节点显示已用 8 卡"的来源之一。副本数一律数 Pod。
+3. **完成态 Pod 被算进已用**：终态 Pod 还在 etcd 里，如果不过滤，`kueue-infer-4p` 跑完后会永远显示
+   占着 8 张卡，与节点侧对不上。
+4. **`Restarting` 被当成失败**：Volcano 的重试是正常的，`Restarting` 期间 Pod 会短暂消失，
+   这时报 `Failed` 会误导人去重提交作业——它下一轮就会回到 `Running`。
+
+## 7. 事件时间线
 
 Volcano 没有事件流 API，时间线由多路合并（每条带 `source`，前端用不同颜色区分），**按时间倒序插入**：
 
@@ -233,7 +324,7 @@ Kueue Workload 从 admitted 变回 pending）。而 `console-action` 是唯一�
 错误语义统一：参数非法 400、对象不存在 404、状态冲突（队列冻结 / 无 Pod 可删）409、
 真实故障 500。评审抓到过 `{"state":"Bogus"}` 被原样写进集群（200），现在有白名单。
 
-## 7. 卡位（slot）模型
+## 8. 卡位（slot）模型
 
 原型里每台机器画 8 个卡位，用颜色区分 used/reserved/fault。真实系统里：
 
@@ -245,10 +336,10 @@ Kueue Workload 从 admitted 变回 pending）。而 `console-action` 是唯一�
 
 **为什么明知"逻辑槽位"不严谨还要画**：卡位图是原型的主视觉，也是运维判断"这台机器还能塞几个 Pod"最快的
 入口。完全照 API 只给一个"剩 5 张"，信息量反而不如 8 个小格。折中办法是**画，但把不确定性写在脸上**：
-编号标成逻辑序号、tooltip 里给出推导公式、`reserved` 这种集群没有的状态直接不画（见 §10 第 7 条）。
+编号标成逻辑序号、tooltip 里给出推导公式、`reserved` 这种集群没有的状态直接不画（见 §11 第 7 条）。
 宁可少画一种颜色，也不画一个查不到出处的状态。
 
-## 8. 前端约束
+## 9. 前端约束
 
 作业要求"不得修改原型 index.html"。执行方式：**原型文件原样留在 `Scheduler/Scheduler/index.html`**，
 后端把前端放在 `backend/web/index.html`，复用了原型的视觉语言（配色、卡片、队列条、卡位网格）和交互
@@ -261,7 +352,7 @@ Kueue Workload 从 admitted 变回 pending）。而 `console-action` 是唯一�
 文件丢进镜像：部署只有"一个二进制 + 一个 kubeconfig"，升级就是替换文件、重启 systemd，没有第二个东西
 会不同步。
 
-## 9. 失败与降级（都是实机上真见过的场景）
+## 10. 失败与降级（都是实机上真见过的场景）
 
 - **apiserver 不可达**（云主机被回收、安全组变动、控制台先于集群启动）：首个快照拿不到时接口返回
   **503** `{"error":"集群快照尚未就绪: …"}`，页面顶部显示原因，而不是渲染一片 0。**不会**伪造空数据——
@@ -279,7 +370,7 @@ Kueue Workload 从 admitted 变回 pending）。而 `console-action` 是唯一�
 读成"集群空了、作业都跑完了"，比报错危险得多；只有明确说"我拿不到数据"，用户才会去查集群。同一个道理
 贯穿到写操作：不做乐观更新，错误原样透出，`deleted=0` 不算成功。
 
-## 10. 设计决策与取舍（为什么不选另一条路）
+## 11. 设计决策与取舍（为什么不选另一条路）
 
 面试里"你怎么做的"往往问的是"你为什么不那么做"。下表是全部关键取舍，每条都写了放弃的方案与代价——
 代价不是缺点，是知情选择。
@@ -300,6 +391,7 @@ Kueue Workload 从 admitted 变回 pending）。而 `console-action` 是唯一�
 | 12 | 断连返回 503 + 原因 | 返回空快照 | 空数据会被读成"集群空了"，比报错更危险 | 首屏不可用（但这是事实） |
 | 13 | 卡位图画逻辑槽位并标注 | 只显示"剩余 N 张" | 卡位是原型主视觉，也是判断"还能塞几个"的最快入口 | 槽位号不是物理 index，必须标注 |
 | 14 | 前端复制一份到 `backend/web`，`go:embed` 打包 | 改原型 / 另起新 UI | 改原型违约；另画一套丢掉"同一个产品"的说服力；embed 让部署只剩一个文件 | 前端两份存在，需自律只改副本 |
+| 15 | 状态原值透传，不自己造词（`Preempted` 是唯一例外且标注推断） | 把三层状态合并成一个简化枚举 | 集群里的 `Inqueue`/`Restarting`/`Aborting` 有诊断价值，压成"排队中"等于丢掉证据；`Preempted` 集群没有，所以只作为"推断"叠加，不覆盖原态 | 前端要处理的状态值变多，样式表要覆盖全（见 §6.3） |
 
 两条贯穿全局的原则，写在最后：
 
