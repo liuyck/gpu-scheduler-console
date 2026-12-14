@@ -340,6 +340,11 @@ func (a *App) handleOverview(w http.ResponseWriter, r *http.Request) {
 		QueuedGPU   int64   `json:"queuedGpu"`
 		Borrowed    int64   `json:"borrowed"`
 		Lendable    int64   `json:"lendable"`
+		// 第三轮 D9：队列 allocated 与 Pod 快照来自同一次采集，但两次轮询之间会出现
+		// 「KPI 18 / 队列合计 17」的瞬时差异。把快照采集时间显式给前端，用户看到的就是
+		// 「这是某一刻的一致读数」，而不是「数字在跳」。
+		SnapshotAt    string `json:"snapshotAt"`
+		CapabilitySum int64  `json:"capabilitySum"`
 	}
 	type sched struct {
 		Name    string   `json:"name"`
@@ -375,11 +380,21 @@ func (a *App) handleOverview(w http.ResponseWriter, r *http.Request) {
 		}
 		t.Borrowed += q.Borrowed
 		t.Lendable += q.Lendable
+		t.CapabilitySum += q.Capability
 	}
+	t.SnapshotAt = s.At.Format(time.RFC3339)
 
 	// 一条「口径告警」：Kueue 准入后创建的 Pod 如果没有带 volcano.sh/queue-name 注解，
 	// 会落到 Volcano 的 default 队列，部门配额对它完全失效。这不是 UI 问题，必须显式暴露。
 	warnings := append([]string{}, s.Problems...)
+
+	// 第三轮报告漏掉但更要紧的一条：`Σcapability > 集群总卡数` 会让所有队列的份额失真，
+	// 而界面上毫无提示（测试时建了一个 dept-e cap=8，Σcapability 变成 30 > 24 卡，之后所有借用/配额读数都不可信）。
+	if t.CapabilitySum > t.GPU && t.GPU > 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"队列配额之和 %d 张 > 集群总卡数 %d 张：份额（deserved）会被按比例压缩，借用/配额读数不再代表真实余量",
+			t.CapabilitySum, t.GPU))
+	}
 	for _, q := range queues {
 		if q.System && q.Used > 0 {
 			warnings = append(warnings, fmt.Sprintf(
@@ -449,7 +464,10 @@ func (a *App) workloadViews(s *snapshot) []map[string]interface{} {
 			"name": w.Name, "namespace": w.Namespace, "localQueue": w.Queue,
 			"clusterQueue": w.ClusterQ, "admitted": w.Admitted, "quotaReserved": w.QuotaRes,
 			"gpuAllocated": w.GPU,
-			"ownerKind":    w.OwnerKind, "ownerName": w.OwnerName,
+			// 第三轮 D8：Workload 的 8 卡是 Kueue 准入时的**配额预留**，和节点侧「已用」不是同一个东西，
+			// 界面上必须分开叫，否则「Workload 8 卡 / KPI 0」看起来像数字打架。
+			"gpuNote":   "Kueue 准入预留（QuotaReserved），不是节点实占",
+			"ownerKind": w.OwnerKind, "ownerName": w.OwnerName,
 			"conditions": w.Conditions,
 			"createdAt":  w.CreatedAt.Format("01-02 15:04"),
 		})
@@ -617,9 +635,112 @@ func (a *App) handlePriority(w http.ResponseWriter, r *http.Request) {
 	if pending != "" {
 		msg += "；" + pending
 	}
+
+	// 第三轮 TC-08：置顶被当成「点一下就会抢占」。置顶只改变**排队顺序与抢占资格**，
+	// 不会凭空变出卡。所以响应里必须给出「缺口 / 可抢占受害者」，否则用户看到的就是「点了没反应」。
+	diag := map[string]interface{}{}
+	gpuPerPod := job.GPUPerPod
+	if gpuPerPod <= 0 {
+		gpuPerPod = 1
+	}
+	minMember := job.MinMember
+	if minMember <= 0 {
+		minMember = job.Replicas
+	}
+	need := minMember * gpuPerPod
+	runningCards := job.Running * gpuPerPod
+	free := s.freeGPU()
+	gap := need - runningCards - free
+	victims := preemptCandidates(s, job)
+	diag["required"] = need
+	diag["runningCards"] = runningCards
+	diag["freeCards"] = free
+	diag["gapCards"] = gap
+	diag["preemptableVictims"] = victims
+	switch {
+	case job.Running >= minMember && minMember > 0:
+		diag["effect"] = "作业已在运行，置顶只影响后续同队列作业的排队顺序"
+	case gap <= 0:
+		diag["effect"] = "缺口为 0，下一轮调度即可放置；置顶只影响它与其他排队作业的先后"
+	case len(victims) == 0:
+		diag["effect"] = fmt.Sprintf("仍缺 %d 张卡，且当前没有可抢占的受害者：置顶不会让它跑起来，需要等资源或降低整组需求", gap)
+	default:
+		// 同队列的才是 preempt 受害者；跨队列要等 proportion 判定为「超额借用」后由 reclaim 回收，
+		// 两者机制不同，混在一个「可抢占」数字里会误导（第三轮 TC-08 的诉求正是「别只说会抢」）。
+		var sameCards, otherCards int64
+		var same, other []victimInfo
+		for _, v := range victims {
+			if v.Queue == job.Queue {
+				sameCards += v.Cards
+				same = append(same, v)
+			} else {
+				otherCards += v.Cards
+				other = append(other, v)
+			}
+		}
+		diag["preemptableCards"] = sameCards
+		diag["reclaimableCards"] = otherCards
+		diag["preemptableVictims"] = same
+		diag["reclaimableVictims"] = other
+		switch {
+		case sameCards >= gap:
+			diag["effect"] = fmt.Sprintf("仍缺 %d 张卡，同队列可抢占 %d 张（%s）：下一轮 session 由 Volcano 的 preempt 决定实际驱逐谁",
+				gap, sameCards, strings.Join(victimNames(same), ", "))
+		case sameCards+otherCards >= gap:
+			diag["effect"] = fmt.Sprintf("仍缺 %d 张卡：同队列只能抢 %d 张，还需跨队列回收 %d 张（%s）；跨队列要走 reclaim，份额不足时才会发生",
+				gap, sameCards, gap-sameCards, strings.Join(victimNames(other), ", "))
+		default:
+			diag["effect"] = fmt.Sprintf("仍缺 %d 张卡，全部低优先级运行作业合计 %d 张、仍不够（同队列 %d + 跨队列 %d）：置顶不会让它整组起来，只能等资源释放或降低整组需求",
+				gap, sameCards+otherCards, sameCards, otherCards)
+		}
+	}
+	msg += "；" + fmt.Sprint(diag["effect"])
+
 	a.events.add(Event{Time: time.Now(), Level: "warn", Kind: "action", Subject: name,
 		Message: msg, Meta: "操作来源：控制台；Volcano 下一轮 session 生效", Source: "console-action"})
-	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "applied": actions, "note": pending})
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "applied": actions, "note": pending, "diagnosis": diag})
+}
+
+// victimInfo 描述一个「可被抢占的受害者」。
+type victimInfo struct {
+	Job      string
+	Queue    string
+	Priority int64
+	Cards    int64
+}
+
+// preemptCandidates 列出潜在受害者：运行中、优先级低于当前作业的任务，按优先级升序（先抢最低的）。
+// 这只是「可能被抢」的候选集合，Volcano 实际是否驱逐还要看 proportion 的份额判断。
+func preemptCandidates(s *snapshot, job jobInfo) []victimInfo {
+	var out []victimInfo
+	gpuPerPod := func(j jobInfo) int64 {
+		if j.GPUPerPod > 0 {
+			return j.GPUPerPod
+		}
+		return 1
+	}
+	for _, j := range s.Jobs {
+		if j.Name == job.Name || j.Namespace != job.Namespace {
+			continue
+		}
+		if j.Phase != "Running" || j.Running == 0 {
+			continue
+		}
+		if j.Priority >= job.Priority && job.Priority > 0 {
+			continue
+		}
+		out = append(out, victimInfo{Job: j.Name, Queue: j.Queue, Priority: j.Priority, Cards: j.Running * gpuPerPod(j)})
+	}
+	sort.Slice(out, func(i, k int) bool { return out[i].Priority < out[k].Priority })
+	return out
+}
+
+func victimNames(v []victimInfo) []string {
+	out := make([]string, 0, len(v))
+	for _, x := range v {
+		out = append(out, fmt.Sprintf("%s(%d 卡, prio=%d)", x.Job, x.Cards, x.Priority))
+	}
+	return out
 }
 
 func findJob(s *snapshot, ns, name string) (jobInfo, bool) {
@@ -972,6 +1093,26 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 			"error": fmt.Sprintf("队列 %s 处于 %s，Volcano 的 admission webhook 会直接拒绝新作业（先解冻）", q.Name, q.State),
 		})
 		return
+	}
+
+	// 队列额度前置校验（第三轮 TC-02）。
+	// 需求要的是「超额提交只排队、不影响其它队列」，但 Volcano 的 proportion **不拦**超配作业
+	// （实测 dept-a 8/8 时提交 2 卡作业仍被调度）。集群侧没有干净的强拦手段，所以控制台在提交口
+	// 做一次显式拒绝：宁可早失败，也不要在界面上显示一个「超配额还在跑」的任务。
+	if q.Capability > 0 {
+		need := body.MinAvailable * body.GPUPerPod
+		if q.Allocated+need > q.Capability {
+			writeJSON(w, http.StatusConflict, map[string]interface{}{
+				"error": fmt.Sprintf("队列 %s 额度不足：capability=%d，已分配 %d，本次需要 %d 张（%d Pod × %d 卡）",
+					q.Name, q.Capability, q.Allocated, need, body.MinAvailable, body.GPUPerPod),
+				"hint": "Volcano 的 capability 不构成准入拦截，超配作业在集群侧仍能被调度；此拒绝来自控制台的队列额度策略。集群级强拦需要把队列改造成 Kueue 的 ClusterQueue（nominalQuota）",
+				"queue": map[string]interface{}{
+					"name": q.Name, "capability": q.Capability, "allocated": q.Allocated,
+					"free": q.Capability - q.Allocated, "required": need,
+				},
+			})
+			return
+		}
 	}
 	if _, exists := findJob(s, body.Namespace, body.Name); exists {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("job %s/%s 已存在", body.Namespace, body.Name)})

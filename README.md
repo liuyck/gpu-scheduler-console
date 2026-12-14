@@ -135,8 +135,16 @@ pwsh -File deploy/server/deploy-to-server.ps1 -Server 180.184.175.138 -Key C:\Us
 完整步骤、验证清单、运维命令见 **`docs/08-cloud-deploy-guide.md`**，踩坑记录见 **`docs/09-deploy-issues.md`**。
 目标机的 docker / go / git / kind 已补齐（docker 29.10.2、go 1.23.4、kind 0.31.0，含 `FORWARD` 策略修复），
 细节见手册 §9，可以直接在服务器上编译后端或构建 `zoneaware` 调度器镜像。
+另有一个内网私有镜像仓库 `172.31.11.166:5000`（无鉴权 HTTP，三节点已信任，`deploy/server/push-image.sh` 一键推送），
+见手册 §10。
+
+**模块 H 已在真集群上线**：`volcano-scheduler` 跑自建镜像
+`172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware2`，`zoneaware` 插件权重 70/30，
+偏好 `az1+rdma` 的作业落 `k3s-server`、偏好 `az2+rdma` 的落 `work02`（实测，见手册 §11）。
+一键体检：`sudo bash deploy/server/health-check.sh`；打分验证：`bash scheduler-plugin/zoneaware/test-h.sh`。
 
 ---
+
 
 ## 6. 第三方评审报告的 15 项缺陷与修复
 
@@ -156,9 +164,20 @@ pwsh -File deploy/server/deploy-to-server.ps1 -Server 180.184.175.138 -Key C:\Us
 顺带发现的部署侧问题（不属于控制台）：Kueue 准入的 Pod 没有带 `volcano.sh/queue-name`，
 作业落进 Volcano 的 `default` 队列，**部门配额对它完全失效**。控制台已把它显式暴露成告警。
 
+## 7. 第二轮测试（真实任务）的 14 项缺陷
+
+`算力池调度控制台-测试用例记录（真实任务）.md`（TC-01 ~ TC-20）里 D1 ~ D14 的定性、修复与实机验证
+见 **`docs/10-third-round-fixes.md`**。要点：
+
+- 9 条是真 bug（终态作业被误报「资源等待」、事件英文原文 / 重复 / 缺因果、Workload 与 KPI 同名不同义等），已修；
+- D1「capability 是硬上限」是**界面文案错**，Volcano 的 proportion 不拦超配作业：改正文案，并在提交口按 capability 做 409 前置校验；
+- D2「置顶不触发抢占」是**用例不可能通过**：置顶只改排队顺序与抢占资格，接口改为回显缺口与可抢占/可回收卡数；
+- D3「回收打散 gang」根因在 Volcano（preempt 以 Pod 为单位），控制台只如实解释、不掩盖；
+- 报告漏掉的一条更严重：**Σcapability > 总卡数时界面无告警**，现已写入 `warnings` 并常驻告警条。
+
 ---
 
-## 7. 常见问题
+## 8. 常见问题
 
 - **控制台打开是空白/接口 503**：`.run/console.log` 看后端有没有拿到快照；`kubectl get nodes` 是否可用。
 - **节点没有 nvidia.com/gpu**：`kubectl -n kube-system logs ds/fake-gpu-plugin`，确认挂了

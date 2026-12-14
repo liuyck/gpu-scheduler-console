@@ -287,7 +287,7 @@ function toast(msg){const t=document.getElementById('toast');t.textContent=msg;t
 async function api(path,opt){
   const r=await fetch(path,Object.assign({headers:{'Content-Type':'application/json'}},opt||{}));
   const data=await r.json().catch(()=>({}));
-  if(!r.ok) throw new Error(data.error||('HTTP '+r.status));
+  if(!r.ok) throw new Error((data.error||('HTTP '+r.status))+(data.hint?' · '+data.hint:''));
   return data;
 }
 
@@ -296,7 +296,11 @@ async function refresh(manual){
     const [ov,nodes,events,meta]=await Promise.all([api('/api/overview'),api('/api/nodes'),api('/api/events?limit=200'),api('/api/meta')]);
     S.overview=ov;S.nodes=nodes.nodes||[];S.events=events.events||[];S.meta=meta;
     renderOverview();renderQueues();renderJobs();renderNodes();renderEvents();renderWorkloads();
-    document.getElementById('chipUpdated').textContent='刷新于 '+new Date().toLocaleTimeString('zh-CN',{hour12:false});
+    // D9：区分「页面刷新时间」和「后端数据快照时间」。后端一次快照要读队列/Pod/Job/Workload 多家数据，
+    // 把耗时摊平后各 KPI 取自同一个快照点，所以口径时间要用服务器的 snapshotAt，而不是浏览器 now()。
+    const snap=ov.snapshotAt?('数据快照 '+fmtTime(ov.snapshotAt)):'';
+    document.getElementById('chipUpdated').textContent=(snap?snap+' · ':'')+'刷新于 '+new Date().toLocaleTimeString('zh-CN',{hour12:false});
+    document.getElementById('chipUpdated').title='快照时间来自后端同一次采样；刷新时间只是浏览器发起请求的时间';
     document.getElementById('schedChip').textContent='scheduler: '+(ov.scheduler&&ov.scheduler.name||'unknown');
     document.getElementById('schedDot').className='dot'+((ov.scheduler&&ov.scheduler.healthy)?'':' bad');
     const banner=document.getElementById('banner');
@@ -375,7 +379,7 @@ function renderWorkloads(){
   document.getElementById('wlRows').innerHTML=wl.map(w=>
     '<tr><td class="name mono">'+esc(w.name)+'</td>'+
     '<td class="mono">'+esc(w.ownerName||'—')+(w.ownerKind?' <span class="tag muted"><span class="dot"></span>'+esc(w.ownerKind)+'</span>':'')+'</td>'+
-    '<td class="mono">'+esc(w.localQueue||'—')+'</td><td class="mono">'+esc(w.clusterQueue||'—')+'</td><td class="mono">'+(w.gpuAllocated||0)+' 卡</td>'+
+    '<td class="mono">'+esc(w.localQueue||'—')+'</td><td class="mono">'+esc(w.clusterQueue||'—')+'</td><td class="mono">'+(w.gpuAllocated||0)+' 卡'+(w.gpuNote?' <span class="tag muted" title="'+esc(w.gpuNote)+'">预留</span>':'')+'</td>'+
     '<td>'+(w.quotaReserved?'<span class="tag ok"><span class="dot"></span>已预留</span>':'<span class="tag pending"><span class="dot"></span>未预留</span>')+'</td>'+
     '<td>'+(w.admitted?'<span class="tag ok"><span class="dot"></span>已准入</span>':'<span class="tag pending"><span class="dot"></span>未准入</span>')+'</td>'+
     '<td class="mono">'+esc(w.createdAt)+'</td></tr>'
@@ -427,9 +431,19 @@ function renderNodes(){
   }).join('')||'<div class="empty">暂无节点</div>';
 }
 
+// D14：全站只用一种时间格式 MM-DD HH:mm:ss（本地时区）。toLocaleString('zh-CN') 在不同浏览器/系统语言下
+// 输出不一致（有的带「上午」、有的年月日顺序不同），会让同一条事件在两个时间位置看起来不同。
+function fmtTime(v){
+  if(!v) return '—';
+  const d=new Date(v); if(isNaN(d.getTime())) return String(v);
+  const p=n=>String(n).padStart(2,'0');
+  return p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
+}
+
 function renderTimeline(id,list){
   document.getElementById(id).innerHTML=list.map(e=>
-    '<div class="tl-item '+esc(e.level)+'"><div class="tl-time mono">'+new Date(e.time).toLocaleString('zh-CN',{hour12:false})+'</div>'+
+    '<div class="tl-item '+esc(e.level)+'"><div class="tl-time mono" title="首次 '+fmtTime(e.time)+'">'+fmtTime(e.time)+
+    (e.count>1?' <span class="tag muted" title="10 分钟内同源同文案的事件已合并">×'+e.count+'</span>':'')+'</div>'+
     '<div class="tl-body">'+e.message+'</div><div class="tl-meta">'+esc(e.meta)+' · '+esc(e.source)+'</div></div>'
   ).join('')||'<div class="empty">暂无事件</div>';
 }
@@ -470,7 +484,7 @@ function formRow(label,id,val,type){
 
 function newQueue(){
   openModal('新建队列',
-    '<p style="font-size:12.5px;color:var(--text-hint);margin-bottom:14px">直接创建 Volcano Queue（capability 为硬上限，guarantee 为保底份额）。中文部门名会写进 annotation——label 的值必须是 ASCII，真实 apiserver 会拒绝中文 label。</p>'+
+    '<p style="font-size:12.5px;color:var(--text-hint);margin-bottom:14px">直接创建 Volcano Queue。capability 是<b>本队列的声明额度</b>（不是调度硬上限：Volcano 的 proportion 不拦超配作业，控制台会在提交口按它做额度校验），guarantee 是保底份额。中文部门名会写进 annotation——label 的值必须是 ASCII，真实 apiserver 会拒绝中文 label。注意 Σcapability 超过集群总卡数时，各队列的 deserved 会被按比例压缩。</p>'+
     formRow('队列名','nqName','dept-e')+formRow('归属部门','nqDept','新业务部')+
     formRow('capability（卡）','nqCap',4,'number')+formRow('guarantee（卡）','nqGuar',2,'number')+
     '<div style="text-align:right"><button class="btn primary" onclick="doNewQueue()">创建</button></div>');
@@ -530,8 +544,15 @@ function showQueue(name){
 }
 
 async function bump(ns,name){
-  try{await api('/api/jobs/'+encodeURIComponent(ns)+'/'+encodeURIComponent(name)+'/priority',{method:'POST',body:JSON.stringify({priorityClass:'gpu-urgent',priority:100000})});
-    toast('已提交置顶请求');setTimeout(()=>refresh(),1200);}catch(e){toast('置顶失败：'+e.message);}
+  try{
+    const d=await api('/api/jobs/'+encodeURIComponent(ns)+'/'+encodeURIComponent(name)+'/priority',{method:'POST',body:JSON.stringify({priorityClass:'gpu-urgent',priority:100000})});
+    // TC-08：置顶只改排队顺序，不会凭空变出卡。必须把「缺口 / 可抢占受害者」直接回显，
+    // 否则用户会以为按钮没生效（作业照样 Pending）。
+    const g=d.diagnosis||{};
+    const gaps=g.gapCards>0?(' · 仍缺 '+g.gapCards+' 张卡'):'';
+    toast('已置顶：'+(g.effect||'下一轮调度生效')+gaps);
+    setTimeout(()=>refresh(),1200);
+  }catch(e){toast('置顶失败：'+e.message);}
 }
 async function evict(ns,name){
   if(!confirm('确认驱逐 '+name+' 的所有 Pod？'))return;

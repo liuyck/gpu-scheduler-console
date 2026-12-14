@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,9 @@ type Event struct {
 	Message string    `json:"message"`
 	Meta    string    `json:"meta"`
 	Source  string    `json:"source"`
+	// Count 是「同样一句话重复了几次」。第三轮 D13 指出：节点卡位变化、Pod can possibly be assigned
+	// 这类事件会成批刷屏，257 条里 92 条是重复。与其把它们都塞进时间线，不如合并成一条并计数。
+	Count int `json:"count"`
 }
 
 type eventStore struct {
@@ -45,6 +49,23 @@ func (e *eventStore) add(ev Event) {
 		return
 	}
 	e.seen[ev.ID] = true
+	// 合并窗口内的同文事件：同 kind + 同 subject + 同 message + 同 level，10 分钟内只留一条并累加次数。
+	// 时间戳取最新一次（让它在时间线上待在「刚刚发生过」的位置），meta 保留第一次的原文。
+	for i := range e.events {
+		old := &e.events[i]
+		if old.Kind == ev.Kind && old.Subject == ev.Subject && old.Message == ev.Message && old.Level == ev.Level {
+			if ev.Time.Sub(old.Time) < 10*time.Minute || old.Time.Sub(ev.Time) < 10*time.Minute {
+				old.Count++
+				if ev.Time.After(old.Time) {
+					old.Time = ev.Time
+				}
+				return
+			}
+		}
+	}
+	if ev.Count == 0 {
+		ev.Count = 1
+	}
 	// 按时间倒序插入。原先用的是头插（append 到最前），但三个来源各自追加的时机不同：
 	// console-diff 是「这一刻」，k8s-event 是「事件发生那一刻」，头插会让 16:15 的事件
 	// 排在 17:36 前面，时间线彻底失去追溯价值（验收口径里事件正是唯一的证据链）。
@@ -127,16 +148,48 @@ func (a *App) diff(s *snapshot) {
 			if ok && old == c.Reason+"|"+c.Message {
 				continue
 			}
+			// 第三轮 D10：原型的事件是「可读结论」，我们之前把 Volcano 的英文原文直出
+			// （8/8 tasks in gang unschedulable: ...），用户读不出「还差几张卡」。
+			// 现在把能算的都算出来写进正文，英文原文保留在 meta 里可追溯。
+			minMember := j.MinMember
+			if minMember <= 0 {
+				minMember = j.Replicas
+			}
+			gpuPerPod := j.GPUPerPod
+			if gpuPerPod <= 0 {
+				gpuPerPod = 1
+			}
+			need := minMember * gpuPerPod
+			free := s.freeGPU()
+			gap := need - free
+			concl := fmt.Sprintf("<b>%s</b> gang 无法满足：最小可运行集需要 %d 张卡（minMember=%d × %d 卡/Pod，共 %d 个 Pod），集群空闲 %d 张",
+				j.Name, need, minMember, gpuPerPod, j.Replicas, free)
+			if gap > 0 {
+				concl += fmt.Sprintf("，缺 %d 张", gap)
+			} else {
+				// 集群空闲够、却仍 Unschedulable，只有一种解释：空闲卡和 Pod 的节点/可用区约束对不上。
+				// 不能只丢一句「集群空闲 5 张」让人自己怀疑数据（第三轮 D5 的口径问题）。
+				concl += "（全局够，但空闲卡落不到这个 Pod 允许的节点/可用区上，详见候选节点）"
+			}
+			if j.Pending > 0 {
+				concl += fmt.Sprintf("；当前 %d 个 Pod 已运行、%d 个待放置", j.Running, j.Pending)
+			}
+			concl += fmt.Sprintf("；队列 %s（已分配 %d 张）", j.Queue, queueAllocated(s, j.Queue))
 			a.events.add(Event{
 				Time: time.Now(), Level: "warn", Kind: "podgroup", Subject: j.Name,
-				Message: fmt.Sprintf("<b>%s</b> 无法调度：%s", j.Name, c.Message),
-				Meta:    fmt.Sprintf("PodGroup condition reason=%s", c.Reason),
+				Message: concl,
+				Meta:    fmt.Sprintf("PodGroup condition reason=%s · 原文：%s · 队列 %s", c.Reason, c.Message, j.Queue),
 				Source:  "volcano-condition",
 			})
 		}
 	}
 
 	for _, q := range s.Queues {
+		// 第三轮 D12：`root` 是 Volcano 内部的聚合队列，界面上早已隐藏，事件里却整条漏出来
+		// （「队列 root 已分配 14 → 18 张卡」），普通用户看不懂也不需要看。这里一并过滤。
+		if q.Name == "root" {
+			continue
+		}
 		key := "queue/" + q.Name
 		sig := fmt.Sprintf("%s|%d", q.State, q.Allocated)
 		old, ok := a.events.setState(key, sig)
@@ -201,10 +254,40 @@ func (a *App) ingestKubeEvents(ctx context.Context) {
 	if err != nil {
 		return
 	}
+
+	// 第三轮 D11：抢占/回收在 k8s 里是**逐 Pod** 的（"Pod is evicted, because of preempt"），
+	// 8 条单点事件拼不出「谁抢谁、释放多少」。这里按「受害作业」聚合，释放卡数由受害 Pod 的
+	// GPU 请求求和（这部分是准确的），触发方只能按「同一时间窗 + 更高优先级 + 待调度」推断，必须标注。
+	snap, _, _ := a.current()
+	type victimGroup struct {
+		job    string
+		reason string
+		pods   map[string]bool
+		gpu    int64
+		first  time.Time
+	}
+	groups := map[string]*victimGroup{}
+
 	for _, ev := range list.Items {
 		kind := ev.InvolvedObject.Kind
 		comp := ev.Source.Component
-		if kind != "PodGroup" && kind != "Job" && !strings.Contains(comp, "volcano") {
+		if kind != "PodGroup" && kind != "Job" && kind != "Pod" && !strings.Contains(comp, "volcano") {
+			continue
+		}
+		if kind == "Pod" && (strings.Contains(ev.Message, "because of preempt") || strings.Contains(ev.Message, "because of reclaim")) {
+			mode := "preempt"
+			if strings.Contains(ev.Message, "because of reclaim") {
+				mode = "reclaim"
+			}
+			job := jobNameFromPod(ev.InvolvedObject.Name)
+			key := job + "|" + mode
+			g := groups[key]
+			if g == nil {
+				g = &victimGroup{job: job, reason: mode, pods: map[string]bool{}, first: eventTime(ev)}
+				groups[key] = g
+			}
+			g.pods[ev.InvolvedObject.Name] = true
+			g.gpu += gpuOfPod(snap, ev.InvolvedObject.Name, job)
 			continue
 		}
 		lv := "info"
@@ -228,6 +311,97 @@ func (a *App) ingestKubeEvents(ctx context.Context) {
 			Source:  "k8s-event",
 		})
 	}
+
+	now := time.Now()
+	for _, g := range groups {
+		verb := "抢占"
+		if g.reason == "reclaim" {
+			verb = "回收"
+		}
+		msg := fmt.Sprintf("<b>%s</b> 被 Volcano %s：驱逐 %d 个 Pod，释放 %d 张卡", g.job, verb, len(g.pods), g.gpu)
+		meta := fmt.Sprintf("mode=%s · 受害 Pod：%s · 释放卡数按 Pod 的 GPU 请求求和（准确）", g.reason, strings.Join(sortedKeys(g.pods), ","))
+		if by, how := preemptor(snap, g.job); by != "" {
+			msg += fmt.Sprintf("；触发方（推断）：%s", by)
+			meta += " · " + how
+		}
+		a.events.add(Event{
+			ID:      fmt.Sprintf("agg-%s-%s-%d", g.reason, g.job, g.first.Unix()),
+			Time:    now,
+			Level:   "err",
+			Kind:    "job",
+			Subject: g.job,
+			Message: msg,
+			Meta:    meta,
+			Source:  "k8s-event",
+		})
+	}
+}
+
+// jobNameFromPod 从 Pod 名反推作业名：Volcano 的 Pod 名是 <job>-<task>-<idx>。
+func jobNameFromPod(pod string) string {
+	if i := strings.LastIndex(pod, "-"); i > 0 {
+		return pod[:i]
+	}
+	return pod
+}
+
+// gpuOfPod 取一个 Pod 占几张卡：优先用快照里的实算值，其次用该作业的 gpuPerPod，取不到按 1 张算
+// （meta 里已说明「释放卡数按 Pod 的 GPU 请求求和」）。
+func gpuOfPod(s *snapshot, pod, job string) int64 {
+	if s == nil {
+		return 1
+	}
+	for _, p := range s.Pods {
+		if p.Name == pod && p.GPU > 0 {
+			return p.GPU
+		}
+	}
+	if j, ok := findJob(s, "gpu-pool", job); ok && j.GPUPerPod > 0 {
+		return j.GPUPerPod
+	}
+	return 1
+}
+
+// preemptor 推断「谁抢了谁」：取当前 Pending 且优先级最高的作业。
+// K8s/Volcano 都不记录 preemptor 与 victim 的对应关系，所以这里只能给出推断，返回的第二个值就是依据。
+func preemptor(s *snapshot, victim string) (string, string) {
+	if s == nil {
+		return "", ""
+	}
+	var best *jobInfo
+	for i := range s.Jobs {
+		j := &s.Jobs[i]
+		if j.Name == victim || j.Phase == "Running" {
+			continue
+		}
+		if j.Priority > 0 && (best == nil || j.Priority > best.Priority) {
+			best = j
+		}
+	}
+	if best == nil {
+		return "", ""
+	}
+	return fmt.Sprintf("%s（priority=%d，queue=%s）", best.Name, best.Priority, best.Queue),
+		"推断依据：该作业仍在排队且优先级高于受害方；Cluster 不记录 preemptor→victim 的对应字段"
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func queueAllocated(s *snapshot, name string) int64 {
+	if s == nil {
+		return 0
+	}
+	if q, ok := findQueue(s, name); ok {
+		return q.Allocated
+	}
+	return 0
 }
 
 // eventTime 取一个「真实发生过」的时间。

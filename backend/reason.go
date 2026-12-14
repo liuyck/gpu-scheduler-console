@@ -8,17 +8,19 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-// 四类排队原因。原型要求「不能只给一句资源不足」，因此这里是一个可解释的分类器：
+// 排队/终态原因。原型要求「不能只给一句资源不足」，因此这里是一个可解释的分类器：
 // 每个结论都带判定依据（evidence），依据全部来自 apiserver 里的真实对象。
 const (
-	ReasonQuota    = "quota"
-	ReasonAffinity = "affinity"
-	ReasonGang     = "gang"
-	ReasonFrozen   = "frozen"
-	ReasonWaiting  = "waiting"
-	ReasonRunning  = "running"
-	ReasonSuspend  = "suspend" // Kueue 侧未准入 / 作业 suspend，Pod 还没被创建
-	ReasonOrphan   = "orphan"  // 只有 PodGroup，找不到宿主 Job，字段无法反算
+	ReasonQuota     = "quota"
+	ReasonAffinity  = "affinity"
+	ReasonGang      = "gang"
+	ReasonFrozen    = "frozen"
+	ReasonWaiting   = "waiting"
+	ReasonRunning   = "running"
+	ReasonSuspend   = "suspend"   // Kueue 侧未准入 / 作业 suspend，Pod 还没被创建
+	ReasonOrphan    = "orphan"    // 只有 PodGroup，找不到宿主 Job，字段无法反算
+	ReasonFailed    = "failed"    // 终态：作业已失败，不该再按「资源等待」解释
+	ReasonSucceeded = "succeeded" // 终态：作业已完成
 )
 
 type reasonResult struct {
@@ -29,14 +31,16 @@ type reasonResult struct {
 }
 
 var reasonLabels = map[string]string{
-	ReasonQuota:    "配额不足",
-	ReasonAffinity: "亲和性不满足",
-	ReasonGang:     "Gang 无法满足",
-	ReasonFrozen:   "队列冻结",
-	ReasonWaiting:  "资源等待",
-	ReasonRunning:  "已调度",
-	ReasonSuspend:  "Kueue 准入等待",
-	ReasonOrphan:   "无宿主 PodGroup",
+	ReasonQuota:     "配额不足",
+	ReasonAffinity:  "亲和性不满足",
+	ReasonGang:      "Gang 无法满足",
+	ReasonFrozen:    "队列冻结",
+	ReasonWaiting:   "资源等待",
+	ReasonRunning:   "已调度",
+	ReasonSuspend:   "Kueue 准入等待",
+	ReasonOrphan:    "无宿主 PodGroup",
+	ReasonFailed:    "已失败",
+	ReasonSucceeded: "已完成",
 }
 
 // explain 对单个任务给出排队/调度原因。
@@ -78,8 +82,53 @@ func explainInner(job jobInfo, s *snapshot) reasonResult {
 		res.Evidence = append(res.Evidence,
 			fmt.Sprintf("batch Job %s/%s：phase=%s，已有 Pod 0 个", job.Namespace, job.Name, job.Phase),
 			"Kueue 的准入单位是 Workload，不是 Volcano 的 PodGroup；准入前 Volcano 侧没有可调度的 Pod",
-			"若一直不放开，先看 ClusterQueue 的配额与 LocalQueue 的映射（/api/workloads 可见 admitted / quotaReserved）",
 		)
+		// 第三轮 D6：Kueue 拒绝的真实原因（例：ExceedsMaxQuota 16 > 8）就在 Workload 的 condition 里，
+		// 之前只展示「Kueue 准入等待」，把最关键的数字丢了。这里把原文带上。
+		if w := workloadOf(s, job); w != nil {
+			res.Evidence = append(res.Evidence,
+				fmt.Sprintf("Workload %s/%s：clusterQueue=%s localQueue=%s 需要 %d 卡，admitted=%v quotaReserved=%v",
+					w.Namespace, w.Name, w.ClusterQ, w.Queue, w.GPU, w.Admitted, w.QuotaRes))
+			for _, c := range w.Conditions {
+				if c.Message != "" {
+					res.Evidence = append(res.Evidence,
+						fmt.Sprintf("Workload condition %s/%s：%s", c.Type, c.Reason, c.Message))
+				}
+			}
+			if len(w.Conditions) > 0 {
+				res.Detail = fmt.Sprintf("作业 %s 处于 suspend：Kueue 未准入（%s）", job.Name, firstQuotaMessage(w))
+			}
+		}
+		if u := s.queueByName("root"); u != nil {
+			res.Evidence = append(res.Evidence, fmt.Sprintf("集群已分配 %d 卡（Queue/root.allocated），可用额度见 /api/workloads", u.Allocated))
+		}
+		return res
+	}
+
+	// 0.2 终态优先于一切排队归因。
+	// 第三轮测试抓到的 D4：Failed 的作业一路掉到最后的「资源等待」，detail 为空、证据是「节点空闲 8/8」——
+	// 明明已经结束了，界面还在解释它为什么排不上队。终态必须在这里截断。
+	switch job.Phase {
+	case "Failed", "Aborted":
+		res.Code = ReasonFailed
+		res.Detail = fmt.Sprintf("作业已失败（phase=%s）：%d 个 Pod 处于 Failed，不再参与排队", job.Phase, failedPods(job))
+		if c := jobCondition(job, "Failed", "Aborted", "BackoffLimitExceeded"); c != nil {
+			res.Detail = fmt.Sprintf("作业已失败（phase=%s，reason=%s）：%s", job.Phase, c.Reason, c.Message)
+		}
+		res.Evidence = append(res.Evidence,
+			fmt.Sprintf("宿主 %s/%s phase=%s，Pod 统计：running=%d pending=%d succeeded=%d replicas=%d",
+				job.Kind, job.Name, job.Phase, job.Running, job.Pending, job.Succeeded, job.Replicas),
+			"终态作业不占用队列额度也不参与 gang，排查方向是 Pod 退出码与 Job 的 backoffLimit/restartPolicy",
+		)
+		if pg := jobCondition(job, "Unschedulable"); pg != nil {
+			res.Evidence = append(res.Evidence, "PodGroup 最后一条调度条件："+pg.Message)
+		}
+		return res
+	case "Completed", "Succeeded":
+		res.Code = ReasonSucceeded
+		res.Detail = fmt.Sprintf("作业已完成（phase=%s）：%d 个 Pod 成功退出", job.Phase, job.Succeeded)
+		res.Evidence = append(res.Evidence,
+			fmt.Sprintf("宿主 %s/%s phase=%s，succeeded=%d / replicas=%d", job.Kind, job.Name, job.Phase, job.Succeeded, job.Replicas))
 		return res
 	}
 
@@ -90,7 +139,13 @@ func explainInner(job jobInfo, s *snapshot) reasonResult {
 	if job.Phase == "Running" || job.Running >= job.MinMember && job.MinMember > 0 {
 		res.Code = ReasonRunning
 		res.Detail = "gang 已满足，Pod 已绑定到节点"
-		res.Evidence = append(res.Evidence, fmt.Sprintf("running=%d / minMember=%d", job.Running, job.MinMember))
+		// minMember 是「至少要同时起来几个」，不是「一共几个」。minMember 满足但副本没跑满时（例如
+		// VolcanoJob 的 minAvailable 只写了 1、parallelism 写了 2），剩下的 Pod 会按普通调度规则抢剩余资源，
+		// 可能长期 Pending —— 这种情况不能简单报「已调度」，否则用户看到 1/2 会以为界面在撒谎。
+		if job.Pending > 0 {
+			res.Detail = fmt.Sprintf("gang 已满足（minMember=%d），但仍有 %d 个 Pod 未放置：超出 minMember 的副本按普通调度规则争抢剩余资源", job.MinMember, job.Pending)
+		}
+		res.Evidence = append(res.Evidence, fmt.Sprintf("running=%d / pending=%d / minMember=%d", job.Running, job.Pending, job.MinMember))
 		if len(job.NodeNames) > 0 {
 			res.Evidence = append(res.Evidence, "绑定节点: "+strings.Join(job.NodeNames, ", "))
 		}
@@ -139,30 +194,39 @@ func explainInner(job jobInfo, s *snapshot) reasonResult {
 	capacity := podsPerNode * int64(len(candidateNodesLoose(job, s)))
 	if free < need || capacity < minMember {
 		res.Code = ReasonGang
-		res.Detail = fmt.Sprintf("整组需要 %d 张卡（minMember=%d × %d 卡/Pod），集群当前只有 %d 张空闲，且单节点最多能容纳 %d 个 Pod",
-			need, minMember, gpuPerPod, free, capacity)
+		// 口径更正（第三轮 D5）：capacity 是「全集群还能放下多少个这样的 Pod」，
+		// 不是单节点上限。原先把两个数混在一句话里，出现「单节点最多 3 个 / 单节点最大空闲 2 卡」的自相矛盾。
+		res.Detail = fmt.Sprintf("整组需要 %d 张卡（minMember=%d × %d 卡/Pod），集群当前空闲 %d 张，缺 %d 张；按节点分布全集群最多还能放 %d 个这样的 Pod",
+			need, minMember, gpuPerPod, free, need-free, capacity)
 		res.Evidence = append(res.Evidence,
-			fmt.Sprintf("集群空闲卡: %d，单节点最大空闲卡: %d", free, maxOnOneNode),
+			fmt.Sprintf("集群空闲卡: %d，单节点最大空闲卡: %d（每节点能放 %d 个 Pod）", free, maxOnOneNode, podsPerNode),
 			fmt.Sprintf("gang 要求 %d 个 Pod 同时可放置，当前可放置上限 %d", minMember, capacity),
 			freeNodesBrief(s),
 		)
 		return res
 	}
 
-	// 4. 队列配额（capability 硬上限）。
+	// 4. 队列配额（capability）。
 	// 注意按「整组需求」比，不是按单 Pod：一个 6 Pod × 1 卡的作业塞进 capability=4 的队列，
 	// 第一个 Pod 放得进去，整组永远放不进去 —— 这正是配额不足的典型形态。
+	// 口径更正（第三轮 D1）：capability 在 v1.12 的 proportion 里**不构成准入拦截**，
+	// 实测 dept-a 8/8 时提交 2 卡作业仍被调度。所以只能说「按份额放不下」，
+	// 不能说「Volcano 会拦」，更不能断言「used 大于 capability 不可能出现」。
 	if ok && q.Capability > 0 {
 		need := minMember * gpuPerPod
 		nextAlloc := q.Allocated + need
 		if q.Allocated >= q.Capability || nextAlloc > q.Capability {
 			res.Code = ReasonQuota
-			res.Detail = fmt.Sprintf("队列 %s 的 capability=%d 张，已分配 %d 张，这个作业整组需要 %d 张（%d Pod × %d 卡），放不下",
-				q.Name, q.Capability, q.Allocated, need, minMember, gpuPerPod)
+			over := ""
+			if q.Allocated > q.Capability {
+				over = fmt.Sprintf("（已超出上限 %d 张：Volcano 不拦超配，控制台会把它标出来）", q.Allocated-q.Capability)
+			}
+			res.Detail = fmt.Sprintf("队列 %s 的 capability=%d 张，已分配 %d 张%s，这个作业整组需要 %d 张（%d Pod × %d 卡），按份额放不下",
+				q.Name, q.Capability, q.Allocated, over, need, minMember, gpuPerPod)
 			res.Evidence = append(res.Evidence,
 				fmt.Sprintf("Queue/%s capability=%d allocated=%d deserved=%d", q.Name, q.Capability, q.Allocated, q.Deserved),
-				fmt.Sprintf("借用判定：allocated(%d) %s deserved(%d)，deserved 之内的部分才是本队列的保底份额", q.Allocated, cmp(q.Allocated, q.Deserved), q.Deserved),
-				"capability 是硬上限，所以「used 大于 capability」在真实集群里不可能出现（见 docs/02 诊断）",
+				"Volcano 的 capability 只决定份额与回收资格，不是准入闸门；控制台提交接口按它做前置校验，集群侧强拦要靠 Kueue 的 nominalQuota",
+				"所以「超配额作业能跑起来」在真实集群是可能发生的，控制台只能如实展示，不能假装不可能",
 			)
 			return res
 		}
@@ -183,6 +247,30 @@ func (j jobInfo) GPUPodNeed() int64 {
 	return 1
 }
 
+// failedPods 用「总数 - 其它已有状态」估算失败 Pod 数：
+// Job 的 status 只给 active/succeeded/failed 三类计数，而我们的快照按 Pod 归并，
+// 只有 running/pending/succeeded 三个计数，差值是失败或已删除的 Pod。
+func failedPods(job jobInfo) int64 {
+	n := job.Replicas - job.Running - job.Pending - job.Succeeded
+	if n < 0 {
+		n = 0
+	}
+	return n
+}
+
+// jobCondition 按 Type 或 Reason 找一个条件，用于把集群里的原文带进结论。
+func jobCondition(job jobInfo, keys ...string) *conditionInfo {
+	for i := range job.Conditions {
+		c := job.Conditions[i]
+		for _, k := range keys {
+			if strings.EqualFold(c.Type, k) || strings.EqualFold(c.Reason, k) {
+				return &job.Conditions[i]
+			}
+		}
+	}
+	return nil
+}
+
 func findQueue(s *snapshot, name string) (queueInfo, bool) {
 	for _, q := range s.Queues {
 		if q.Name == name {
@@ -190,6 +278,42 @@ func findQueue(s *snapshot, name string) (queueInfo, bool) {
 		}
 	}
 	return queueInfo{}, false
+}
+
+func (s *snapshot) queueByName(name string) *queueInfo {
+	for i := range s.Queues {
+		if s.Queues[i].Name == name {
+			return &s.Queues[i]
+		}
+	}
+	return nil
+}
+
+// workloadOf 找某个任务对应的 Kueue Workload（按 ownerReferences 的宿主作业名匹配）。
+func workloadOf(s *snapshot, job jobInfo) *workloadInfo {
+	for i := range s.Workloads {
+		w := &s.Workloads[i]
+		if w.Namespace != job.Namespace {
+			continue
+		}
+		if w.OwnerName == job.Name {
+			return w
+		}
+	}
+	return nil
+}
+
+// firstQuotaMessage 从 Workload 的 condition 里挑一条最能说明「为什么没准入」的原文。
+func firstQuotaMessage(w *workloadInfo) string {
+	for _, c := range w.Conditions {
+		if c.Message != "" {
+			if c.Reason != "" {
+				return c.Reason + ": " + c.Message
+			}
+			return c.Message
+		}
+	}
+	return "Workload 无 condition"
 }
 
 func (s *snapshot) freeGPU() int64 {
