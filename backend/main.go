@@ -36,7 +36,7 @@ func main() {
 		log.Fatalf("加载前端失败: %v", err)
 	}
 
-	log.Printf("算力池调度控制台已启动: http://localhost%s （kubeconfig=%q, 刷新周期=%s）", *addr, *kubeconfig, *interval)
+	log.Printf("算力池调度控制台已启动: http://%s （kubeconfig=%q, 刷新周期=%s）", *addr, *kubeconfig, *interval)
 	if err := http.ListenAndServe(*addr, mux); err != nil {
 		log.Fatal(err)
 	}
