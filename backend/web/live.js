@@ -1,8 +1,9 @@
 /* ============================================================
    原型页面的数据层（live.js）
    ------------------------------------------------------------
-   约束：index.html 一个字节都不改（SHA256 与 Scheduler/Scheduler/index.html 一致）。
-   所以这里不做任何「另画一套 UI」的事，只做三件原型本来就要求的事：
+   页面就是 Scheduler/Scheduler/index.html：结构、配色、注释原样，
+   只把 <title> 的「· 原型」去掉，并在原型脚本之后加了一行引入本文件。
+   本文件不做任何「另画一套 UI」的事，只做三件原型本来就要求的事：
 
      1. 把原型里的示意数组（var NODES / QUEUES / JOBS / EVENTS）换成 GET /api/web 的返回值；
      2. 调原型自己的 render* 函数重画（renderBars / renderQueues / renderJobs /
@@ -10,7 +11,7 @@
      3. 把原型里 alert('原型示意：…') 的占位按钮，在运行时接到真实接口上。
 
    原型用 var 声明这些数组 → 它们是 window 上的属性，可以整体赋值，
-   这是「不改 HTML 也能喂数据」的前提。
+   这是「不改渲染逻辑也能喂数据」的前提。依赖项由 assertPrototype() 在启动时自检。
    ============================================================ */
 (function () {
   'use strict';
@@ -395,6 +396,40 @@
       if (th.textContent.trim() === '借出') th.textContent = '可借出';
     });
   }
+
+  // 启动自检：本文件靠原型的四个 var 数组 + 五个 render* 函数 + 几个挂载点工作。
+  // 页面结构一旦被改坏（有人重排 HTML、换掉 id），这里立刻在页面上说清楚缺了什么，
+  // 而不是让 refresh 在半路抛个 undefined 让整页白屏。
+  function assertPrototype() {
+    var need = [
+      ['window.NODES', typeof window.NODES],
+      ['window.QUEUES', typeof window.QUEUES],
+      ['window.JOBS', typeof window.JOBS],
+      ['window.EVENTS', typeof window.EVENTS],
+      ['renderBars()', typeof window.renderBars],
+      ['renderQueues()', typeof window.renderQueues],
+      ['renderJobs()', typeof window.renderJobs],
+      ['renderNodes()', typeof window.renderNodes],
+      ['renderTimeline()', typeof window.renderTimeline],
+      ['#overviewBars', $('#overviewBars') ? 'ok' : ''],
+      ['#queueRows', $('#queueRows') ? 'ok' : ''],
+      ['#jobRows', $('#jobRows') ? 'ok' : ''],
+      ['#nodeGrid', $('#nodeGrid') ? 'ok' : '']
+    ];
+    var missing = need.filter(function (p) { return !p[1]; }).map(function (p) { return p[0]; });
+    if (!missing.length) return true;
+    document.documentElement.style.visibility = '';
+    var bar = document.createElement('div');
+    bar.style.cssText = 'position:fixed;inset:0 0 auto 0;z-index:9999;background:#7f1d1d;color:#fff;' +
+      'font:13px/1.7 ui-monospace,Menlo,Consolas,monospace;padding:14px 18px;white-space:pre-wrap';
+    bar.textContent = '页面结构与 live.js 不匹配，数据层已停用。缺少：\n  ' + missing.join('\n  ') +
+      '\n\nbackend/web/index.html 必需保持原型的 DOM 结构（五个页面容器、四组渲染挂载点、' +
+      'var NODES/QUEUES/JOBS/EVENTS 与 render* 函数）。';
+    document.body.appendChild(bar);
+    return false;
+  }
+
+  if (!assertPrototype()) return;
 
   patchStaticMarkup();
   refresh();

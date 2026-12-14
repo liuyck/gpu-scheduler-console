@@ -106,8 +106,8 @@ k8s API ──(每 2s)──► kube.go: snapshot()
                               ├─► api.go: 视图模型（queue/job/node/workload 四层）→ JSON
                               └─► webapi.go: 原型字段形状（kpi/queues/jobs/nodes/events/warnings）→ JSON
                                                              │
-                  原型 index.html（字节未改）◄─────────────────┘ 3s 轮询 /api/web
-                        └─ 服务端注入 <script src="/live.js"> → live.js 覆盖 NODES/QUEUES/JOBS/EVENTS
+                  原型 index.html（结构原样）◄─────────────────┘ 3s 轮询 /api/web
+                        └─ 自带 <script src="/live.js"> → live.js 覆盖 NODES/QUEUES/JOBS/EVENTS
                                                           → 调原型 render* 重画（见 §9）
 ```
 
@@ -394,23 +394,26 @@ Kueue Workload 从 admitted 变回 pending）。而 `console-action` 是唯一�
 ## 9. 前端约束
 
 作业要求"不得修改原型 index.html"。执行方式是**结构、布局、配色与注释全部保持原型原样**，
-只允许观感类文案调整——当前改动只有一处：`<title>` 从"算力池调度控制台 · 原型"去掉"· 原型"，
-因为线上这个页面就是控制台本身，标题里挂"原型"会让人误会数据是假的。
-`backend/web_test.go` 的断言也随之从"字节级 SHA256 相等"改成**元素级**：五个页面容器、四张 KPI 卡、
-四组渲染挂载点、原型自己的 `render*` 函数与 `var NODES/QUEUES/JOBS/EVENTS` 必须齐全，结构一被改坏立刻红。
+只做两处必要的观感/接入调整：
 
-**为什么放弃字节级断言**：字节相等只能证明"没动文件"，证明不了"页面还是原型那个页面"；
-而一旦需要去掉标题里的"原型"、或修一处原型里的错别字，字节断言就会把合理的观感修正也判成失败。
-元素级断言守的是真正重要的东西——页面靠原型的 DOM 结构和渲染函数工作，`live.js` 依赖的挂载点一个都不能少。
+1. `<title>` 从"算力池调度控制台 · 原型"去掉"· 原型"——线上这个页面就是控制台本身，标题里挂"原型"
+   会让人误会数据是假的；
+2. 在原型自己的 `<script>` 之后、`</body>` 之前加一行 `<script src="/live.js"></script>`——这是数据层的入口。
+
+**为什么脚本标签直接写在文件里，而不是服务端注入**：早一版曾用"响应时往 `</body>` 前注入一行 script"
+的办法，为的是保住"页面字节未改"这条证据。代价是后端里多了一段 HTML 改写逻辑、多一份"注入后的页面"
+与"磁盘上的页面"两个真相，还要靠一条 SHA256 断言去守它——为一个已经放宽的约束，换来一处最容易出隐 bug
+的地方（改写位置错了、重复注入、`</body>` 大小写、缓冲区切片）。现在标签就写在页面上，后端只做
+`go:embed` + `http.FileServer`，请求进来是什么、出去就是什么，没有中间态。代价是"一个字节没改"这句话
+不再成立，但那个约束本身已经被用户放宽为"页面元素一致即可"，留着它反而是自欺。
 
 数据怎么进去：原型用 `var` 声明了 `NODES / QUEUES / JOBS / EVENTS`，它们在 window 上，可以整体赋值。
-所以后端在**响应阶段**把 `<script src="/live.js"></script>` 注入到 `</body>` 之前（`static.go`），
 `live.js` 拿到 `/api/web` 的返回后替换这四个数组，再调原型自己的
 `renderBars / renderQueues / renderJobs / renderNodes / renderTimeline` 重画。
 渲染逻辑一行没复制、没重写——页面上每一个像素都由原型的函数画出来。
 
-**为什么注入放在服务端而不是写进 HTML**：答辩时最有说服力的证据是 `curl` 下来的 HTML 里只有一行注入，
-文件本身没有数据层痕迹。脚本标签一旦写进文件，"页面与数据完全分离"这个结论就要打折扣了。
+**页面结构的回归怎么守**：不靠测试，靠 `live.js` 自己——它依赖的四个数组和 `render*` 函数都在启动时检查，
+缺一个就在页面上打一行红色提示并停掉轮询（`assertPrototype()`），比一条只读文件字符串的断言更贴近真实故障。
 
 **为什么能让 `live.js` 接管动作按钮**：原型里的按钮写的是 `onclick="alert('原型示意：…')"`。
 占位是原型留给实现者的，`live.js` 在每次渲染后用 `querySelectorAll('[onclick*="原型示意"]')` 找到它们，
@@ -431,7 +434,7 @@ Kueue Workload 从 admitted 变回 pending）。而 `console-action` 是唯一�
 `NODES{name,model,zone,net,slots[]}`、`EVENTS{t,lv,msg,meta}`、`kpi`、`warnings`），
 页面不需要知道 K8s 对象长什么样，也不需要为字段改名去动渲染代码。
 
-**为什么用服务端注入 + `go:embed` 而不是把静态文件丢进镜像**：部署只有"一个二进制 + 一个 kubeconfig"，
+**为什么用 `go:embed` 而不是把静态文件丢进镜像**：部署只有"一个二进制 + 一个 kubeconfig"，
 升级就是替换文件、重启 systemd，没有第二个东西会不同步。
 
 **两套接口为什么并存**：`/api/overview|queues|jobs|nodes|workloads|events`（`api.go`）是自描述视图模型，

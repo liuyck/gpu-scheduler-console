@@ -43,7 +43,7 @@ backend/                    Go 后端（单二进制，内嵌前端）
   reason.go                 八类排队原因分类器（带证据链）
   events.go                 事件时间线（快照 diff + 原生 Event 归并）
   webapi.go                 GET /api/web：把快照翻译成原型页面的字段形状
-  static.go                 静态服务：响应时给原型页面注入一行 <script src="/live.js">
+  static.go                 静态服务：页面与 live.js 原样出去（已并入 main.go）
   web/index.html            原型页面（结构与注释原样，仅 <title> 去掉了「· 原型」）
   web/live.js               数据层：轮询 /api/web → 覆盖原型数组 → 调原型 render* 重画
 deploy/
@@ -97,9 +97,8 @@ Scheduler/                  原始作业包（index.html + README.md），只读
    `docs/04-kueue-and-tdm.md`。
 
 **页面与数据的分界**：`backend/web/index.html` 就是原型的 `index.html`——结构、布局、配色、注释全是原型原样，
-唯一改动是 `<title>` 去掉「· 原型」（线上这页就是控制台）。`backend/web_test.go` 用**元素级断言**守着它：
-五个页面容器、四张 KPI 卡、四组渲染挂载点、原型的 `render*` 函数与 `var NODES/QUEUES/JOBS/EVENTS` 必须齐全。
-数据由后端在响应时注入的一行 `<script src="/live.js">` 带进来：
+改动只有两处：`<title>` 去掉「· 原型」（线上这页就是控制台），以及在原型自己的脚本之后加一行
+`<script src="/live.js"></script>`。后端不改写任何 HTML，`go:embed` 打包进去原样发出。
 `live.js` 轮询 `GET /api/web`，整体替换原型用 `var` 声明的 `NODES/QUEUES/JOBS/EVENTS`，再调原型自己的
 `renderBars/renderQueues/renderJobs/renderNodes/renderTimeline` 重画，并把原型里 `alert('原型示意：…')`
 的占位按钮接到真实接口上。后端 `webapi.go` 负责把集群快照翻译成原型自己的字段形状，页面不需要知道

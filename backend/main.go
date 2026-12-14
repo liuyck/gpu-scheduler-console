@@ -83,6 +83,18 @@ func routes(app *App) (*http.ServeMux, error) {
 		http.Redirect(w, r, "/docs/", http.StatusFound)
 	})
 
-	mux.Handle("/", app.staticHandler(sub, indexHTML))
+	// 静态资源：页面与 live.js 都在 web/ 里，原样出去，后端不做任何改写。
+	// 全部 no-store，改完脚本刷新即生效，不用教用户清缓存。
+	files := http.FileServer(http.FS(sub))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		// 原型没有 favicon，浏览器默认会来要一次；回 204 而不是 404，
+		// 免得控制台里挂着一条「加载失败」，被误当成接口坏了。
+		if r.URL.Path == "/favicon.ico" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		files.ServeHTTP(w, r)
+	})
 	return mux, nil
 }
