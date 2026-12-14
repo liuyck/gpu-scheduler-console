@@ -12,6 +12,7 @@ import (
 
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 // 评审 D1/D2/D3：超额提交必须是「排队」而不是「拒绝」。
@@ -52,9 +53,23 @@ func TestSubmitOverQuotaQueuesInsteadOfReject(t *testing.T) {
 	if !strings.Contains(warn, "排队") {
 		t.Fatalf("提示里要说清楚会排队，实际: %s", warn)
 	}
-	// 作业必须真的创建出来，否则「排队」无从谈起
-	if _, err := cl.dyn.Resource(gvrVcJob).Namespace("gpu-pool").Get(context.Background(), "over-quota-probe", metav1.GetOptions{}); err != nil {
+	// 作业必须真的创建出来，否则「排队」无从谈起。
+	// 现在的排队是 Kueue 的排队：作业对象 = PodGroup + batch Job(suspend=true)，
+	// 所以两样都要在集群里，Job 还必须带着 LocalQueue 的 label（否则 Kueue 根本不管它）。
+	obj, err := cl.dyn.Resource(gvrBatchJob).Namespace("gpu-pool").Get(context.Background(), "over-quota-probe", metav1.GetOptions{})
+	if err != nil {
 		t.Fatalf("超额作业没有被创建: %v", err)
+	}
+	// 这里的 fake 集群把 dynamic 与 typed 两套 store 分开，所以直接读 dynamic 对象本身。
+	suspend, _, _ := unstructured.NestedBool(obj.Object, "spec", "suspend")
+	if !suspend {
+		t.Fatal("作业必须以 suspend=true 提交：准入前不能创建 Pod，否则就是「先造 Pod 再排队」")
+	}
+	if got := obj.GetLabels()["kueue.x-k8s.io/queue-name"]; got != "lq-dept-a" {
+		t.Fatalf("Job 上缺少 Kueue 队列 label，实际 %q", got)
+	}
+	if _, err := cl.dyn.Resource(gvrPodGroup).Namespace("gpu-pool").Get(context.Background(), "over-quota-probe", metav1.GetOptions{}); err != nil {
+		t.Fatalf("PodGroup 没建出来，Volcano 落地侧没有 gang 形状: %v", err)
 	}
 }
 

@@ -81,15 +81,15 @@
 ## 4. Kueue 与 Volcano 的角色划分
 
 ```
-业务提交 batch/Job（label: kueue.x-k8s.io/queue-name=lq-team-a, suspend: true）
+业务提交 batch/Job（label: kueue.x-k8s.io/queue-name=lq-dept-a, suspend: true）
         │
         ▼
- [准入层] Kueue controller：为 Job 创建 Workload，向 ClusterQueue 申请 nvidia.com/gpu=8
+ [准入层] Kueue controller：为 Job 创建 Workload，向 ClusterQueue cq-dept-a 申请 nvidia.com/gpu=8
         │   ├─ 配额够 → Workload.QuotaReserved=True、Admitted=True → 把 Job.suspend 改 false
-        │   └─ 配额不够 → 一直挂着，Pod 根本不会被创建
+        │   └─ 配额不够（且 cohort 里没有可借/可抢的额度）→ 一直挂着，Pod 根本不会被创建
         ▼
- [放置层] Pod 创建（schedulerName=volcano，annotation scheduling.volcano.sh/group-name/-min-member）
-        │
+ [放置层] Job controller 创建 Pod（schedulerName=volcano，Pod 注解 scheduling.k8s.io/group-name=<job>）
+        │        指向预先建好的 PodGroup（minMember / queue / priorityClassName）
         ▼
  Volcano：PodGroup 建好后做 gang 判定 + 节点打分（含 zoneaware）+ 队列比例（proportion）
         │   ├─ 能整组放下 → bind，Pod 变 Running
@@ -97,7 +97,10 @@
 ```
 
 一句话分工：**Kueue 决定"能不能进来"，Volcano 决定"进来以后坐哪儿"**。
-两者不共享状态：Kueue 看的是 `ClusterQueue.nominalQuota`，Volcano 看的是 `Queue.capability` 与节点空闲卡。
+两者不共享状态：Kueue 看的是 `ClusterQueue.nominalQuota`（与 cohort 的可借额度），
+Volcano 看的是 `Queue.capability` 与节点空闲卡。**注意 Pod 归组用的是 Kueue 约定的
+`scheduling.k8s.io/group-name` 注解**，不是旧的 `scheduling.volcano.sh/group-name`；后者在
+PodGroup 由 vc-controller 自动创建时才由 Volcano 侧维护。
 
 ## 5. 模块 J 的三个问题（实测口径）
 
@@ -156,12 +159,13 @@ kubectl -n gpu-pool get pods -l job-name=kueue-infer-4p                    # 4 �
 
 | 层 | 对象 | 命名 | 归属 |
 |---|---|---|---|
-| 准入 | `ClusterQueue` / `LocalQueue` | `cq-gpu-platform` / `lq-team-a` | Kueue |
+| 准入 | `ClusterQueue` / `LocalQueue` | `cq-dept-a` / `lq-dept-a`（`cq-<queue>` / `lq-<queue>`） | Kueue |
 | 放置 | `Queue`（`scheduling.volcano.sh/v1beta1`） | `dept-a/b/c/d`、`default` | Volcano |
 
-映射关系写在 `docs/01` 的表格里，评审时可以一眼对上：`lq-team-a`（Kueue 视角的"业务入口"）
-里提交的 Pod，最终由 `dept-a`（Volcano 视角的"配额桶"）来消费。**一个业务可以同时有 Kueue 的 LocalQueue
-和 Volcano 的 Queue**，但必须是显式配置的映射，不能靠同名撞上。
+映射关系是很直白的一一对应：作业上写 `kueue.x-k8s.io/queue-name=lq-dept-a` 进 Kueue，
+PodGroup 上写 `spec.queue=dept-a` 进 Volcano；两者由控制台在提交时一起写入，所以不存在"同名撞上"的猜测。
+**一个部门队列 = 一个 LocalQueue + 一个 ClusterQueue + 一个 Volcano Queue**，三者的名字都由
+`lq-<queue>` / `cq-<queue>` / `<queue>` 三条固定规则生成，集群侧 `kubectl get lq,cq,queue` 能一眼对账。
 
 **优先级**：这是真正会打架的地方。两套系统各有一套：
 
@@ -176,7 +180,10 @@ kubectl -n gpu-pool get pods -l job-name=kueue-infer-4p                    # 4 �
    时会自动继承 Pod 优先级，Volcano 读同一个字段 —— 两边天然一致，不需要维护两份数字。
 2. **队列权重只在一处配**：公平性交给 Kueue 的 cohort（或 Volcano 的 `weight`），**不要两边都配**，
    否则同一份"公平"被算两遍。
-3. **抢占只留一层**：本项目让 Kueue 不做抢占（单 ClusterQueue、无 cohort 抢占），抢占完全交给 Volcano 的
-   `preempt/reclaim`（因为只有 Volcano 知道节点上的真实碎片），Kueue 只负责准入与排队。
+3. **抢占只在一处裁决**：本项目给每个 ClusterQueue 开了 `preemption.withinClusterQueue=LowerPriority`
+   与 `borrowWithinCohort/reclaimWithinCohort=LowerPriority`——**准入侧的抢占由 Kueue 判**（确定该不该
+   把额度从低优先级 Workload 手里要回来）；Volcano 侧不再额外开 `preempt` 去抢同队列同优先级的 Pod
+   （v1.12 的 `preempt` 没有优先级资格门槛，实测会同优先级互抢，把 4 跑 4 卡的作业拖死）。
+   换言之：**"谁该让出配额"由 Kueue 决定，"让出后 Pod 落哪张卡"由 Volcano 决定**。
 4. **冲突可观测**：控制台把 `Workload.Priority` 与 `PodGroup.priority` 并列展示，两者不一致时直接标红——
    这类不一致是配置错误，不应该被"平均"掉。

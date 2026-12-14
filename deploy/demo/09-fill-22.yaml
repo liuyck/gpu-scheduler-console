@@ -1,27 +1,45 @@
 # 模块 E 的前置：把 24 卡里的 22 卡占掉，只留 2 张空闲卡。
 # 基线（01-baseline）占用 16 卡，这里再补 6 卡的平台填充负载 → 空闲 2 卡。
-apiVersion: batch.volcano.sh/v1alpha1
-kind: Job
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
 metadata:
+  labels:
+    volcano.sh/job-name: platform-fill-6
   name: platform-fill-6
   namespace: gpu-pool
 spec:
-  schedulerName: volcano
-  queue: default
-  minAvailable: 6
+  minMember: 6
   priorityClassName: gpu-low
-  tasks:
-    - name: worker
-      replicas: 6
-      template:
-        spec:
-          restartPolicy: OnFailure
-          containers:
-            - name: worker
-              image: busybox:1.36
-              command: ["sh", "-c", "sleep 86400"]
-              resources:
-                limits:
-                  cpu: 100m
-                  memory: 64Mi
-                  nvidia.com/gpu: 1
+  queue: default
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: lq-default
+  name: platform-fill-6
+  namespace: gpu-pool
+spec:
+  backoffLimit: 0
+  completions: 6
+  parallelism: 6
+  suspend: true
+  template:
+    metadata:
+      annotations:
+        scheduling.k8s.io/group-name: platform-fill-6
+    spec:
+      containers:
+      - command:
+        - sh
+        - -c
+        - sleep 86400
+        image: busybox:1.36
+        name: worker
+        resources:
+          limits:
+            cpu: 100m
+            memory: 64Mi
+            nvidia.com/gpu: 1
+      restartPolicy: OnFailure
+      schedulerName: volcano

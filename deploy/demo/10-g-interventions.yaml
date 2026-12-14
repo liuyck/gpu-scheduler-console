@@ -2,54 +2,90 @@
 #   g-low-1  —— 对照组
 #   g-low-2  —— 演示「置顶」：被控制台提升优先级后，先于 g-low-1 抢到空出来的卡
 # 第三个对象（冻结队列）放在 11-g-frozen.yaml，避免重复 apply 时把 g-low-2 的优先级改回去。
-apiVersion: batch.volcano.sh/v1alpha1
-kind: Job
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
 metadata:
+  labels:
+    volcano.sh/job-name: g-low-1
   name: g-low-1
   namespace: gpu-pool
 spec:
-  schedulerName: volcano
-  queue: dept-c
-  minAvailable: 1
+  minMember: 1
   priorityClassName: gpu-low
-  tasks:
-    - name: worker
-      replicas: 1
-      template:
-        spec:
-          restartPolicy: OnFailure
-          containers:
-            - name: worker
-              image: busybox:1.36
-              command: ["sh", "-c", "sleep 86400"]
-              resources:
-                limits:
-                  cpu: 50m
-                  memory: 32Mi
-                  nvidia.com/gpu: 1
+  queue: dept-c
 ---
-apiVersion: batch.volcano.sh/v1alpha1
+apiVersion: batch/v1
 kind: Job
 metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: lq-dept-c
+  name: g-low-1
+  namespace: gpu-pool
+spec:
+  backoffLimit: 0
+  completions: 1
+  parallelism: 1
+  suspend: true
+  template:
+    metadata:
+      annotations:
+        scheduling.k8s.io/group-name: g-low-1
+    spec:
+      containers:
+      - command:
+        - sh
+        - -c
+        - sleep 86400
+        image: busybox:1.36
+        name: worker
+        resources:
+          limits:
+            cpu: 50m
+            memory: 32Mi
+            nvidia.com/gpu: 1
+      restartPolicy: OnFailure
+      schedulerName: volcano
+---
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
+metadata:
+  labels:
+    volcano.sh/job-name: g-low-2
   name: g-low-2
   namespace: gpu-pool
 spec:
-  schedulerName: volcano
-  queue: dept-c
-  minAvailable: 1
+  minMember: 1
   priorityClassName: gpu-low
-  tasks:
-    - name: worker
-      replicas: 1
-      template:
-        spec:
-          restartPolicy: OnFailure
-          containers:
-            - name: worker
-              image: busybox:1.36
-              command: ["sh", "-c", "sleep 86400"]
-              resources:
-                limits:
-                  cpu: 50m
-                  memory: 32Mi
-                  nvidia.com/gpu: 1
+  queue: dept-c
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: lq-dept-c
+  name: g-low-2
+  namespace: gpu-pool
+spec:
+  backoffLimit: 0
+  completions: 1
+  parallelism: 1
+  suspend: true
+  template:
+    metadata:
+      annotations:
+        scheduling.k8s.io/group-name: g-low-2
+    spec:
+      containers:
+      - command:
+        - sh
+        - -c
+        - sleep 86400
+        image: busybox:1.36
+        name: worker
+        resources:
+          limits:
+            cpu: 50m
+            memory: 32Mi
+            nvidia.com/gpu: 1
+      restartPolicy: OnFailure
+      schedulerName: volcano

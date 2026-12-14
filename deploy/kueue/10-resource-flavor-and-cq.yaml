@@ -1,31 +1,57 @@
-# Kueue 的「可分配资源画像」。
+# Kueue 侧的准入配置。这是本项目的**配额真身**：队列配额 = ClusterQueue.nominalQuota。
 #
-# 作用：告诉 Kueue「集群里有这么一批同质资源」。配额（nominalQuota）挂在 ClusterQueue 上，
-# 而 Flavor 负责把这些配额映射到具体的节点子集；这里不写 nodeLabels，表示
-# 所有带 nvidia.com/gpu 的节点都算这个 flavor。
+# 分层要说清楚：
+#   Kueue  —— 准入。作业先变成 Workload，Kueue 看「这个 ClusterQueue 还剩多少配额」，
+#             够就 QuotaReserved / Admitted，Job 由它放开 suspend，Pod 才会被创建；
+#             不够就一直是 suspend 状态、**一个 Pod 都不会创建**（干净的排队，不是先造 Pod 再挤）。
+#   Volcano —— 落地。拿到配额的 Pod 怎么整组放下、走哪个 zone、节点余量够不够，全在这里。
 #
-# 真要做多代际 GPU（A100 池 / 4090 池）时，就再建一个带 nodeLabels 的 Flavor：
+# 所以「一个队列」在集群里对应三个对象：
+#   ClusterQueue cq-<queue>  名义配额（nominalQuota），决定能不能进来
+#   LocalQueue   lq-<queue>  命名空间入口，作业靠它挂到 ClusterQueue 上
+#   Volcano Queue <queue>    落地上限（capability），决定进来之后最多占多少卡
+# 控制台的「新增队列」会同时建这三类对象：只建一半的话，作业要么永远挂起（缺 LocalQueue），
+# 要么拿到配额却落不了地（缺 Volcano Queue）。
+#
+# 为什么还要覆盖 cpu / memory：Kueue 给 Pod 找 flavor 时要求「PodSet 请求的资源都有归属」，
+# 只写 nvidia.com/gpu 会直接报 `resource memory unavailable in ClusterQueue`，
+# 作业连门都进不来（实测踩过）。cpu / memory 不做精细治理，按每卡 4 核 / 16Gi 折算，够放行即可。
+#
+# 关于 cohort（共享池）：
+#   所有 reclaimable=true 的队列都进 cohort "gpu-cohort"，空闲配额可以被别的队列借走，
+#   出借方需要时按优先级 reclaim 回来（见下面的 preemption 配置）。
+#   reclaimable=false 的队列自成 cohort，借不进也借不出——这就是「独占」的实现方式。
+---
+# 资源画像：一批同质资源。不写 nodeLabels 表示所有带 nvidia.com/gpu 的节点都算。
+# 真要做多代际 GPU（A100 池 / 4090 池）时，再加一个带 nodeLabels 的 Flavor：
 #   spec:
 #     nodeLabels:
 #       node.kubernetes.io/instance-type: gpu-node-8x
 # 注意 API 版本：Kueue 0.10 之后只 served v1beta2（v1beta1 已被移除）。
-# 只 served v1beta1 的老集群要把下面两处 API 版本换回 v1beta1（字段结构一致）。
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ResourceFlavor
 metadata:
   name: gpu-flavor
 spec: {}
 ---
-# ClusterQueue：平台侧的总闸门，配额单位是「加速卡张数」。
-# 注意它和 Volcano Queue 的 capability 是两套账（模块 J 的重点）：
-#   - Kueue 只在准入时刻算账：把 Workload 的 requests 扣下来，不关心 Pod 最终落在哪台机器
-#   - Volcano 在放置时刻算账：PodGroup 的 gang 是否满足、节点是否有空闲卡
+# dept-a：8 卡（大模型应用部）
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ClusterQueue
 metadata:
-  name: cq-gpu-platform
+  name: cq-dept-a
+  labels:
+    console.department: dept-a
+  annotations:
+    console.department: 大模型应用部
 spec:
   namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: gpu-cohort
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: LowerPriority
   resourceGroups:
     - coveredResources: ["nvidia.com/gpu", "cpu", "memory"]
       flavors:
@@ -35,5 +61,95 @@ spec:
               nominalQuota: 8
             - name: "cpu"
               nominalQuota: 32
+            - name: "memory"
+              nominalQuota: 128Gi
+---
+# dept-b：4 卡（智能计算平台部）
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-dept-b
+  labels:
+    console.department: dept-b
+  annotations:
+    console.department: 智能计算平台部
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: gpu-cohort
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: LowerPriority
+  resourceGroups:
+    - coveredResources: ["nvidia.com/gpu", "cpu", "memory"]
+      flavors:
+        - name: gpu-flavor
+          resources:
+            - name: "nvidia.com/gpu"
+              nominalQuota: 4
+            - name: "cpu"
+              nominalQuota: 16
+            - name: "memory"
+              nominalQuota: 64Gi
+---
+# dept-c：6 卡（视觉检索部）
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-dept-c
+  labels:
+    console.department: dept-c
+  annotations:
+    console.department: 视觉检索部
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: gpu-cohort
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: LowerPriority
+  resourceGroups:
+    - coveredResources: ["nvidia.com/gpu", "cpu", "memory"]
+      flavors:
+        - name: gpu-flavor
+          resources:
+            - name: "nvidia.com/gpu"
+              nominalQuota: 6
+            - name: "cpu"
+              nominalQuota: 24
+            - name: "memory"
+              nominalQuota: 96Gi
+---
+# dept-d：4 卡（数据平台部）
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-dept-d
+  labels:
+    console.department: dept-d
+  annotations:
+    console.department: 数据平台部
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: gpu-cohort
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: LowerPriority
+  resourceGroups:
+    - coveredResources: ["nvidia.com/gpu", "cpu", "memory"]
+      flavors:
+        - name: gpu-flavor
+          resources:
+            - name: "nvidia.com/gpu"
+              nominalQuota: 4
+            - name: "cpu"
+              nominalQuota: 16
             - name: "memory"
               nominalQuota: 64Gi

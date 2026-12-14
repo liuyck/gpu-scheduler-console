@@ -1,15 +1,21 @@
-# 4 个部门队列：capability 就是配额（8/4/6/4），没有第二层「保底」。
+# 4 个部门队列的**落地侧**上限。配额的真身在 Kueue（deploy/kueue/*.yaml 的 ClusterQueue.nominalQuota），
+# 这里的 capability 不是配额，而是「这个队列最多可能落到多少张卡」。
+#
+# 为什么同一个数字写两处：准入（Kueue）只看「作业要多少卡、队列还剩多少配额」，
+# 不看节点、不看 gang、不看 zone；落地（Volcano）要看 PodGroup 能否整组放下、zone 偏好、节点余量。
+# 两层各需要一个上界，所以 nominalQuota 与 capability 同值：控制台改配额时两处一起写，
+# 出现不一致会在页面告警（页面上的配额读数一律以 Kueue 为准）。
 # 24 张卡（3 节点 × 8 卡）的集群里，capability 之和 22 卡，留 2 卡给平台自用队列（default）。
 # 「空闲份额可被借用、出借方提交任务时按 reclaimable 回收」在 scripts/demo.sh 的 D 段演示。
 #
 # 语义速查：
-#   capability  —— 这个队列的配额（硬上限，含借来的卡）；超过就只排队，不越界
-#   reclaimable —— 本队列超出应得份额的部分是否允许被别的队列回收；true 才能把卡收回来
+#   capability  —— 落地上限；超过就只排队，不越界（配额本身看 Kueue nominalQuota）
+#   reclaimable —— 本队列占着空闲卡时，是否允许别的队列把卡要回去；true 才进共享 cohort
 #   deserved    —— proportion 插件算出的当前应得份额，写在 spec.deserved（不是 status！）
 #   weight      —— 集群空闲时按权重分账
 #
-# 为什么不设 guarantee：配额只要一个数字就够用。capability 负责隔离（谁也不能超），
-# Σcapability ≤ 集群总卡数负责平台侧永远有卡可用，reclaimable 负责把已发出的卡收得回来；
+# 为什么不设 guarantee：配额只要一个数字就够用。准入配额负责隔离（谁也不能超），
+# ΣnominalQuota ≤ 集群总卡数负责平台侧永远有卡可用，reclaimable 负责把已发出的卡收得回来；
 # 再叠一层 guarantee 会变成「保底 + 借用」两套账，页面和运维都得同时理解两套规则。
 #
 # 真实集群上踩过的坑（v1.12 CRD 实测）：

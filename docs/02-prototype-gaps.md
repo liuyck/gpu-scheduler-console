@@ -8,7 +8,7 @@
 
 | # | 原型断言 | 真实系统 | 后果 |
 |---|---|---|---|
-| 1 | `dept-a cap=8, used=10, borrow=2` | Volcano 的 `allocated` 永远 `≤ capability`：proportion 在 `allocated + request > capability` 时直接不分配，借用同样受 capability 约束 | 10 > 8 的状态**不可能存在**；控制台若照抄就会出现"队列条超过 100%"的鬼数据 |
+| 1 | `dept-a cap=8, used=10, borrow=2` | 借用这件事真实存在，但归属换了层：超额**准入**由 Kueue 的 cohort 判（`borrowWithinCohort`），Volcano 的 `capability` 只是本队列的落地上限。集群里能构造出 `used > cap`（从 cohort 借来的卡记在本队列名下） | 状态本身合理，口径必须写清：`borrow = max(used - cap, 0)`，多出来的那一段画斜纹；不能说"不可能存在" |
 | 2 | `dept-d used=2, lend=2`，同时 dept-a `borrow=2` | Volcano **没有 lend/borrow 字段**，只有 `allocated` 和 `deserved`。"借出"是 deserved 层面的概念：deserved 大于 allocated 的部分代表"我本该有但没用"，不是某个具体对象被谁拿走了 | "借出 2 张"没法直接读出来，只能按 `deserved - allocated` 推导，且必须标注为推导值 |
 | 3 | 三台节点 used 合计 18 张，KPI 18/24=75% | 节点槽位与 KPI 自洽（5+5+8=18） | 但 `dept-a used=10` 与 `dept-b 4 + dept-c 2 + dept-d 2` 相加也是 18 —— 与"dept-d 借出 2 张"重复计数：借出的卡既算在借方 used，又被算进自己 used。真实账本里一张卡**只能算一次** |
 | 4 | `nightly-train` 被 `train-multimodal` 抢占，而后者状态是 Pending（配额不足） | 抢占的先决条件是抢占者**已经被 enqueue 且能拿到资源**；一个卡在队列 capability 上的作业连 session 都进不去，不可能驱逐任何 Pod | "Pending 作业抢占别人"这个事件是假的 |
@@ -68,8 +68,9 @@
    空闲"），不单独立类、也不混进"配额不足"。不单独立类的理由：这个状态的处置动作和 gang 完全一样
    （等卡，不是等配额），单列只会让状态机多一个语义重叠的分支；要让用户看出差别，靠 `evidence`
    里的「集群空闲 N 张 / 整组需要 M 张」这行字，而不是再加一个 code。
-4. 本项目不设第二层保底（`spec.guarantee`）：配额就是 capability 一个数字，
-   `Σcapability = 22 ≤ 24` 已经保证平台始终有 2 卡可用，回收侧由 `reclaimable: true` 兜住。
+4. 本项目不设第二层保底（`spec.guarantee`）：配额就是 Kueue `nominalQuota` 一个数字（Volcano 的
+   capability 与之同值，只作落地上限），`Σnominal = 22 ≤ 24` 已经保证平台始终有 2 卡可用，
+   回收侧由 `reclaimable: true` + cohort 的 `reclaimWithinCohort=LowerPriority` 兜住。
    硬要再叠一层保底，只会多出"配额 4 保底 2 到底能跑几个"这类问题。
 
 ## 6. 原型元素 × 实现对照（页面级，评审可逐行打勾）

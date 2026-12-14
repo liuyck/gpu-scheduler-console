@@ -1,11 +1,37 @@
-# LocalQueue：业务侧（namespace 级）的入口。业务只要在作业上打
-#   labels: kueue.x-k8s.io/queue-name: lq-team-a
+# LocalQueue：业务侧（namespace 级）的入口。业务只要在 Job 上打
+#   labels: kueue.x-k8s.io/queue-name: lq-dept-a
 # Kueue 就会接管这个作业：生成 Workload → 等 ClusterQueue 准入 → 准入通过才把
 # Job 从 suspend 状态放开，Pod 才会被创建。
+#
+# 命名约定 lq-<队列名>，与控制台里的 cq-<队列名> 一一对应；改队列名就意味着两个对象一起换。
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: LocalQueue
 metadata:
-  name: lq-team-a
+  name: lq-dept-a
   namespace: gpu-pool
 spec:
-  clusterQueue: cq-gpu-platform
+  clusterQueue: cq-dept-a
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: lq-dept-b
+  namespace: gpu-pool
+spec:
+  clusterQueue: cq-dept-b
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: lq-dept-c
+  namespace: gpu-pool
+spec:
+  clusterQueue: cq-dept-c
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: lq-dept-d
+  namespace: gpu-pool
+spec:
+  clusterQueue: cq-dept-d

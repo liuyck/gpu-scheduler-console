@@ -37,8 +37,16 @@ banner() {
   printf '%s%s%s\n' "$C_INFO" "════════════════════════════════════════════════════════════" "$C_RESET"
 }
 
-pods_running() { kube -n "$NS" get pods -l "volcano.sh/job-name=$1" --no-headers 2>/dev/null | grep -c ' Running' || true; }
-pods_total()   { kube -n "$NS" get pods -l "volcano.sh/job-name=$1" --no-headers 2>/dev/null | wc -l | tr -d ' '; }
+# 两种作业形态都要认：老 demo 是 vcjob（Pod 带 volcano.sh/job-name），改成 Kueue 准入后
+# 演示作业是 batch Job + 预先建好的 PodGroup，Pod 只带 k8s 原生的 job-name。
+pods_running() { _pods_of "$1" | grep -c ' Running' || true; }
+pods_total()   { _pods_of "$1" | wc -l | tr -d ' '; }
+_pods_of() {
+  local out
+  out=$(kube -n "$NS" get pods -l "volcano.sh/job-name=$1" --no-headers 2>/dev/null)
+  [ -z "$out" ] && out=$(kube -n "$NS" get pods -l "job-name=$1" --no-headers 2>/dev/null)
+  printf '%s' "$out"
+}
 
 wait_running() { # wait_running <job> <期望 Pod 数> [超时]
   local job="$1" want="$2" tmo="${3:-180}" i=0
@@ -121,8 +129,8 @@ seg_c() {
   show_cmd "kubectl -n gpu-pool get podgroup train-multimodal -o yaml | grep -A3 conditions"
   kube -n "$NS" get podgroup train-multimodal -o yaml 2>/dev/null | grep -A6 'conditions:' || true
   log "dept-a 已用 8/8 卡，新作业排队；此时 dept-b/c/d 的任务状态不变："
-  show_cmd "kubectl -n gpu-pool get vcjob"
-  kube -n "$NS" get vcjob
+  show_cmd "kubectl -n gpu-pool get job,podgroup"
+  kube -n "$NS" get job,podgroup
   pause
 }
 
@@ -144,8 +152,8 @@ seg_d() {
   sleep 5
   show_cmd "kubectl get queue"
   kube get queue
-  show_cmd "kubectl -n gpu-pool get vcjob"
-  kube -n "$NS" get vcjob
+  show_cmd "kubectl -n gpu-pool get job,podgroup"
+  kube -n "$NS" get job,podgroup
   log "控制台事件时间线里会同时出现：dept-c 被驱逐的 Pod、dept-d 拿到卡、以及 Volcano 的 reclaim 记录。"
   pause
 }
@@ -161,13 +169,13 @@ seg_e() {
   log "空闲卡：$(free_cards) 张"
   kube apply -f "$ROOT/deploy/demo/03-gang-pending.yaml" >/dev/null
   sleep 10
-  show_cmd "kubectl -n gpu-pool get pods -l volcano.sh/job-name=ocr-batch-01"
-  kube -n "$NS" get pods -l volcano.sh/job-name=ocr-batch-01 || true
+  show_cmd "kubectl -n gpu-pool get pods -l job-name=ocr-batch-01"
+  _pods_of ocr-batch-01 || true
   log "0/4 Running —— 没有出现「先起两个」的半成品，这就是 gang"
   show_cmd "kubectl -n gpu-pool get podgroup ocr-batch-01 -o jsonpath='{.status.conditions}'"
   kube -n "$NS" get podgroup ocr-batch-01 -o jsonpath='{.status.conditions}'; echo
-  log "对照实验：把 minAvailable 改成 2，立刻能起 2 个 Pod"
-  show_cmd "kubectl -n gpu-pool patch vcjob ocr-batch-01 --type=merge -p '{\"spec\":{\"minAvailable\":2}}'"
+  log "对照实验：把 PodGroup 的 minMember 改成 2，立刻能起 2 个 Pod"
+  show_cmd "kubectl -n gpu-pool patch podgroup ocr-batch-01 --type=merge -p '{\"spec\":{\"minMember\":2}}'"
   pause
 }
 
@@ -188,10 +196,10 @@ seg_f() {
   show_cmd "kubectl -n gpu-pool get podgroup"
   kube -n "$NS" get podgroup
   log "四类原因在控制台「排队原因」弹窗里分别给出证据链："
-  echo "    配额不足      → queue.dept-a.status.allocated = 8 = capability"
+  echo "    配额不足      → clusterqueue cq-dept-a 的 flavorsReservation = nominalQuota = 8，作业停在 WaitingForQuota"
   echo "    gang 无法满足 → podgroup.minMember 4 > 集群空闲 2"
   echo "    亲和性不满足  → nodeSelector topology.zone=az3 在集群里没有匹配节点"
-  echo "    队列冻结      → queue.dept-d.spec.state = Closed（已跑的任务不受影响）"
+  echo "    队列冻结      → queue.dept-d.spec.state = Closed + cq-dept-d.stopPolicy = Hold（已跑的任务不受影响）"
   api_get "/api/jobs" | tr '{' '\n' | grep -E '"(train-multimodal|ocr-batch-01|affinity-miss|eval-suite)"' | sed 's/^/    /' || true
   kube patch queue dept-d --type=merge -p '{"spec":{"state":"Open"}}' >/dev/null
   pause
@@ -300,7 +308,7 @@ seg_j() {
 status() {
   banner "当前状态"
   kube get queue
-  kube -n "$NS" get vcjob 2>/dev/null || true
+  kube -n "$NS" get job,podgroup 2>/dev/null || true
   kube -n "$NS" get podgroup 2>/dev/null || true
   log "空闲卡：$(free_cards) 张"
 }

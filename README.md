@@ -38,9 +38,9 @@ bash scripts/up.sh && bash scripts/demo.sh all && bash scripts/down.sh
 
 ```
 backend/                    Go 后端（单二进制，内嵌前端）
-  kube.go                   客户端 + 快照采集（nodes/pods/queues/vcjobs/podgroups/workloads）
-  api.go                    视图模型 + HTTP handler（置顶/驱逐/冻结 + 新建队列/改配额/提交作业）
-  reason.go                 八类排队原因分类器（带证据链）
+  kube.go                   客户端 + 快照采集（nodes/pods/queues/vcjobs/podgroups/batch jobs/workloads/clusterqueues）
+  api.go                    视图模型 + HTTP handler（置顶/驱逐/冻结 + 新建队列/改配额/提交作业；提交=PodGroup+batch Job）
+  reason.go                 九类排队原因分类器（带证据链，含 Kueue 准入/落地区分）
   events.go                 事件时间线（快照 diff + 原生 Event 归并）
   webapi.go                 GET /api/web：把快照翻译成原型页面的字段形状
   static.go                 静态服务：页面与 live.js 原样出去（已并入 main.go）
@@ -50,8 +50,8 @@ deploy/
   kind/cluster.yaml         1 control-plane + 3 worker，打 topology.zone / network.class 标签
   fake-gpu/                 假加速卡 device plugin（DaemonSet，每节点 8 个 nvidia.com/gpu）
   volcano/                  scheduler 配置（含 zoneaware + tdm）+ PriorityClass
-  kueue/                    ResourceFlavor / ClusterQueue / LocalQueue / 两个演示作业
-  queues.yaml               4 个部门队列（capability 8/4/6/4）
+  kueue/                    ResourceFlavor / 4 个 ClusterQueue（配额真身）/ 4 个 LocalQueue / 演示作业
+  queues.yaml               4 个 Volcano 部门队列（capability 与 Kueue nominalQuota 同值，只作落地上限）
   demo/                     A~J 各段用的作业清单
   tdm/                      可撤销（preemptable）训练作业
 scheduler-plugin/zoneaware/ 自定义 Volcano 插件（nodeOrderFn 打分）+ 构建脚本 + Dockerfile
@@ -68,7 +68,7 @@ Scheduler/                  原始作业包（index.html + README.md），只读
 |---|---|---|---|
 | A | ≥2 工作节点、加速卡、任务真跑、数量不漂移 | kind 3 worker + `deploy/fake-gpu`（device plugin 注册 8 卡/节点） | `demo.sh a` |
 | B | 业务负载由 Volcano 而非默认调度器调度 | 所有作业 `schedulerName: volcano`，Pod 由 PodGroup 承载 gang | `demo.sh b` |
-| C | 4 队列 8/4/6/4，超额只排队 | `deploy/queues.yaml` + proportion 插件 | `demo.sh c` |
+| C | 4 队列 8/4/6/4，超额由 Kueue 准入拦（`nominalQuota`） | `deploy/kueue/10-resource-flavor-and-cq.yaml` + `deploy/queues.yaml` | `demo.sh c` |
 | D | 借用与回收完整往返 | `demo/06-d-borrow-base.yaml`（借满 24 卡）→ `demo/07-reclaim.yaml`（触发 reclaim） | `demo.sh d` |
 | E | minMember=4 仅 2 卡空闲时全 Pending | `demo/09-fill-22.yaml` + `demo/03-gang-pending.yaml` | `demo.sh e` |
 | F | 4 类排队原因区分 | `backend/reason.go` + 控制台任务「任务详情」弹窗（附证据） | `demo.sh f` |
@@ -112,7 +112,10 @@ K8s 对象长什么样。细节见 `docs/01-architecture.md` §9。
   1.12.0、投送 24 张假 `nvidia.com/gpu`，把 A/B/C/D/E/F/G/J 逐段跑通，并抓到 4 个只在真 apiserver 面前
   才会暴露的 bug（label 中文取值、`deserved` 在 `spec` 且叶子队列不回写、队列关闭从 `spec.state`
   搬到 `status.state`、`spec.guarantee` 的嵌套写法）。完整记录见 **`docs/06-live-cluster-verification.md`**。
-  注：`spec.guarantee` 最终没有进设计——配额只保留 `capability`，见 `docs/01` §4。
+  注：`spec.guarantee` 最终没有进设计——配额只保留一个数字，改造后它是 Kueue 的 `nominalQuota`，
+  Volcano 的 `capability` 与之同值、只作落地上限，见 `docs/01` §4。
+  本轮按「Kueue 管准入、Volcano 管落地」重构后，提交链路已在真集群复测：控制台提交 → Workload
+  `RESERVED IN cq-dept-b` → Job resumed → PodGroup `Running` → Pod Running；超额作业走 cohort 借用。
 - **两个模块只在设计层面成立、没有实机证据**：H（`zoneaware` 需要自建 scheduler 镜像，验证环境没有
   Docker/镜像仓库）和 I（TDM，启用时的时间窗会与演示时刻冲突，会把 az1 两台直接关掉）。
   这两块有代码、有构建脚本、有本地逻辑自测，但汇报时不应说成"已验证"。
@@ -121,8 +124,8 @@ K8s 对象长什么样。细节见 `docs/01-architecture.md` §9。
   无 Docker 时用 ConfigMap 分片投送 device plugin 二进制的做法）。
 - **本机自测（不需要集群、不需要 Docker）**：`make check` 会跑 `backend/localtest_test.go`——用 client-go
   的 fake apiserver 把 `deploy/` 里的真实清单灌进去，再跑真实后端（真实 YAML 解析 → 真实快照聚合 →
-  真实 HTTP 路由 → 真实原因分类器），断言「4 台节点 / 24 卡 / 已用 22 卡 / 4 队列 capability 8·4·6·4 /
-  八类原因中可触达的各类各自命中 / 全部接口 200」，并把一份真实响应落到 `_build/local-test/overview.json`。
+  真实 HTTP 路由 → 真实原因分类器），断言「4 台节点 / 24 卡 / 已用 22 卡 / 4 队列配额 8·4·6·4 /
+  九类原因中可触达的各类各自命中 / 全部接口 200」，并把一份真实响应落到 `_build/local-test/overview.json`。
   这条自测抓出过两个真 bug：Queue 的 `capability/allocated/deserved` 之前用 `unstructured.NestedInt64`
   直读（apiserver 存的是 Quantity 字符串，真集群里静默读成 0）；`explain()` 把"冻结"判定放在"已调度"
   之前，导致冻结队列里已运行的任务被标成"队列冻结"，与"冻结不影响已运行任务"自相矛盾。

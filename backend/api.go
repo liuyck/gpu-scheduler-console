@@ -192,16 +192,17 @@ func (a *App) queueViews(s *snapshot) []apiQueue {
 				v.Dept = "平台自用（Volcano 默认队列）"
 			}
 		}
-		// borrowed/lendable 不是 Volcano 直接暴露的字段，这里按**配额上限**推导，
-		// 口径与原型保持一致：只有「已用 > capability」才算借用（原型里 dept-a cap=8 used=10 → 借用 2）。
-		//
-		// 为什么不能拿 deserved 当基准：真实集群（v1.12 实测）proportion 只把 deserved 回写到 root 队列，
-		// 叶子队列的 deserved 常年是空的；一旦拿「份额」兜底，配额内的正常占用就会被算成借用，
-		// 于是 dept-a 明明没超额也显示「借用 4 张」——这正是要纠正的口径错误。
-		// deserved 现在只作为集群回写的参考值原样透出，不参与任何推导。
 		// 系统默认队列没有「份额」概念：它本来就不是部门配额的一部分，
 		// 把它的 allocated 算成「跨队列借用」会让 KPI 变成一句假话。
 		if !system {
+			// borrowed/lendable 以 Kueue 的 reservation 为准，而不是拿 allocated 硬减。
+			// 准入在 Kueue：reservation 是「已经占住配额」的那一刻，borrowed 是其中来自 cohort 空闲的部分。
+			// 只有超过 nominalQuota 才算借用——配额内的正常占用永远是「本队在用」。
+			// Kueue 没装或 Workload 还没建时 reservation 为 0，退回用实际占用估算，页面不至于整列空白。
+			// borrowed 的口径必须和页面上的「已用」用同一个基数，否则会出现
+			// 「已用 2、上限 4、借用 6」这种自相矛盾的一行（Kueue 的 borrowed 是预留口径，
+			// 已准入但 Pod 还卡在 gang 的作业也在里面；页面画的是真实占卡）。
+			// 所以这里只看「实际占卡 - 配额」，超额部分才是斜纹借用，和原型页面的语义一致。
 			if q.Capability > 0 && q.Allocated > q.Capability {
 				v.Borrowed = q.Allocated - q.Capability
 			}
@@ -819,6 +820,17 @@ func (a *App) handleEvict(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// batch Job 必须先「挂起来」再删 Pod：它的 restartPolicy 由 Job 控制器管，
+	// 直接删 Pod 会被立刻重建，等于什么都没发生（释放不了配额，页面上反而是 Pod 名在换）。
+	// suspend=true 会让控制器停手，Kueue 也随之把 Workload 从准入里退出来，配额才算真的还回去。
+	if job.Kind == "Job" {
+		if _, err := a.cluster.dyn.Resource(gvrBatchJob).Namespace(ns).Patch(ctx, name, types.MergePatchType,
+			[]byte(`{"spec":{"suspend":true}}`), metav1.PatchOptions{}); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "挂起 Job 失败: " + err.Error()})
+			return
+		}
+	}
+
 	deleted := 0
 	for _, p := range pods {
 		if err := a.cluster.cs.CoreV1().Pods(ns).Delete(ctx, p.Name, metav1.DeleteOptions{}); err == nil {
@@ -834,7 +846,7 @@ func (a *App) handleEvict(w http.ResponseWriter, r *http.Request) {
 	}
 	a.events.add(Event{Time: time.Now(), Level: "err", Kind: "action", Subject: name,
 		Message: fmt.Sprintf("<b>%s</b>（%s）被手动驱逐，删除 %d 个 Pod", name, job.Kind, deleted),
-		Meta:    "操作来源：控制台；Pod 由控制器重建后重新进入 gang 判定", Source: "console-action"})
+		Meta:    "操作来源：控制台；batch Job 已置 suspend，配额随 Workload 退出准入一并释放，恢复要重新放行", Source: "console-action"})
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "deleted": deleted})
 }
 
@@ -893,11 +905,24 @@ func (a *App) handleQueueState(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	// 真正拦得住的是准入层：Kueue 的 ClusterQueue.spec.stopPolicy=Hold 会停止给新作业发配额。
+	// 只冻结 Volcano 的 status.state 是不够的——batch Job 上没有 Volcano 队列字段，
+	// Volcano 的 admission webhook 根本看不到它，作业照样会被准入、Pod 照样会创建。
+	stopPolicy := "None"
+	if state != "Open" {
+		stopPolicy = "Hold"
+	}
+	if _, err := a.cluster.dyn.Resource(gvrClusterQueue).Patch(ctx, cqName(name), types.MergePatchType,
+		[]byte(fmt.Sprintf(`{"spec":{"stopPolicy":%q}}`, stopPolicy)), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "同步 Kueue stopPolicy 失败: " + err.Error()})
+		return
+	}
 	lv := "warn"
-	msg := fmt.Sprintf("队列 <b>%s</b> 状态 Open → %s（冻结：新提交的作业会被 admission webhook 拒绝，已运行的 Pod 不受影响）", name, state)
+	msg := fmt.Sprintf("队列 <b>%s</b> 状态 Open → %s（冻结：Kueue %s 停止发放配额，新作业挂在准入前、不会创建 Pod；已运行的 Pod 不受影响）",
+		name, state, cqName(name))
 	if state == "Open" {
 		lv = "ok"
-		msg = fmt.Sprintf("队列 <b>%s</b> 解冻，恢复接收新作业", name)
+		msg = fmt.Sprintf("队列 <b>%s</b> 解冻（Kueue stopPolicy 恢复 None），恢复接收新作业", name)
 	}
 	a.events.add(Event{Time: time.Now(), Level: lv, Kind: "action", Subject: name,
 		Message: msg,
@@ -905,12 +930,16 @@ func (a *App) handleQueueState(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "state": state})
 }
 
-// 新建队列：原型里的入口，演示「配额从哪来」比只读展示更有说服力。
+// 新建队列要同时写两个控制器：Kueue 决定「能不能进来」，Volcano 决定「进来后落在哪」。
 //
-// 配额只有一个数字：capability。不再设置 spec.guarantee——保底是第二层预算，
-// 一旦和 capability 并存就有「保底 + 借用」两套账，页面和运维都要同时理解两套规则。
-// 平台侧要保证有卡可用，靠的是 Σcapability ≤ 集群总卡数（配额之和不超过物理卡）+
-// 每个队列默认 reclaimable=true，需要时能把它占的卡收回来。
+//	Kueue:   ClusterQueue cq-<name>（nominalQuota = 配额，准入闸门）+ LocalQueue lq-<name>（命名空间入口）
+//	Volcano: Queue <name>（capability = 落地上限）
+//
+// 只建 Volcano Queue 而不建 ClusterQueue，作业会因为找不到 LocalQueue 永远挂起；
+// 只建 ClusterQueue 而没有 Volcano Queue，Pod 拿到配额后落不了地。两边是配套关系，不能只做一半。
+//
+// 没有 spec.guarantee：配额只有一个数字（nominalQuota）。平台侧要有卡可用，靠的是
+// ΣnominalQuota ≤ 集群总卡数 + reclaimable 允许回收（reclaimable 的队列才进共享 cohort）。
 func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 	body := struct {
 		Name        string `json:"name"`
@@ -918,6 +947,7 @@ func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 		Capability  int64  `json:"capability"`
 		Weight      int64  `json:"weight"`
 		Reclaimable *bool  `json:"reclaimable"`
+		Namespace   string `json:"namespace"`
 	}{}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体必须是 JSON"})
@@ -933,6 +963,9 @@ func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Weight <= 0 {
 		body.Weight = 1
+	}
+	if body.Namespace == "" {
+		body.Namespace = "gpu-pool"
 	}
 	reclaimable := true
 	if body.Reclaimable != nil {
@@ -958,10 +991,9 @@ func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	obj["metadata"] = meta
 
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	_, err := a.cluster.dyn.Resource(gvrQueue).Create(ctx, &unstructured.Unstructured{Object: obj}, metav1.CreateOptions{})
-	if err != nil {
+	if _, err := a.cluster.dyn.Resource(gvrQueue).Create(ctx, &unstructured.Unstructured{Object: obj}, metav1.CreateOptions{}); err != nil {
 		if apierrors.IsAlreadyExists(err) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("queue %q 已存在", body.Name)})
 			return
@@ -969,13 +1001,106 @@ func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	if err := a.ensureClusterQueue(ctx, body.Name, body.Dept, body.Capability, reclaimable); err != nil {
+		// Volcano 侧已经建好了，回滚掉，避免出现「半条队列」——这种残留最难排查。
+		_ = a.cluster.dyn.Resource(gvrQueue).Delete(ctx, body.Name, metav1.DeleteOptions{})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "创建 ClusterQueue 失败: " + err.Error()})
+		return
+	}
+	if err := a.ensureLocalQueue(ctx, body.Namespace, body.Name); err != nil {
+		_ = a.cluster.dyn.Resource(gvrQueue).Delete(ctx, body.Name, metav1.DeleteOptions{})
+		_ = a.cluster.dyn.Resource(gvrClusterQueue).Delete(ctx, cqName(body.Name), metav1.DeleteOptions{})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "创建 LocalQueue 失败: " + err.Error()})
+		return
+	}
 	a.events.add(Event{Time: time.Now(), Level: "info", Kind: "action", Subject: body.Name,
-		Message: fmt.Sprintf("新建队列 <b>%s</b>：capability=%d 张，reclaimable=%v", body.Name, body.Capability, reclaimable),
-		Meta:    "操作来源：控制台；Queue 创建后由 Volcano 控制器补 status", Source: "console-action"})
-	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "name": body.Name})
+		Message: fmt.Sprintf("新建队列 <b>%s</b>：配额 %d 张（Kueue %s.nominalQuota），落地上限 %d 张（Volcano capability），reclaimable=%v",
+			body.Name, body.Capability, cqName(body.Name), body.Capability, reclaimable),
+		Meta:   fmt.Sprintf("操作来源：控制台；准入对象 %s + %s/%s，落地对象 Volcano Queue", cqName(body.Name), body.Namespace, lqName(body.Name)),
+		Source: "console-action"})
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "name": body.Name,
+		"clusterQueue": cqName(body.Name), "localQueue": lqName(body.Name)})
 }
 
-// 改配额：capability 是硬上限，改它等价于重新划隔离边界。
+// ensureClusterQueue 建/改 Kueue 侧的配额对象。nominalQuota 就是「配额」本身。
+// reclaimable 决定它是否进共享 cohort：进了 cohort 才可能被别的队列借用、也才可能被收回来。
+//
+// 必须同时覆盖 cpu / memory：Kueue 给 Pod 找 flavor 时要求「PodSet 请求的资源全部有归属」，
+// 只写 nvidia.com/gpu 会得到 `resource memory unavailable in ClusterQueue`，作业永远进不来。
+// cpu/memory 的额度不做精确治理，按每卡 4 核 / 16Gi 折算，够放行即可。
+func (a *App) ensureClusterQueue(ctx context.Context, queue, dept string, quota int64, reclaimable bool) error {
+	labels := map[string]interface{}{"console.department": queue}
+	obj := map[string]interface{}{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "ClusterQueue",
+		"metadata": map[string]interface{}{
+			"name":   cqName(queue),
+			"labels": labels,
+			"annotations": map[string]interface{}{
+				"console.department": dept,
+				"console.queue":      queue,
+			},
+		},
+		"spec": map[string]interface{}{
+			// 空 namespaceSelector 匹配所有命名空间；真正的入口隔离在 LocalQueue 上。
+			"namespaceSelector": map[string]interface{}{},
+			"queueingStrategy":  "BestEffortFIFO",
+			"resourceGroups": []interface{}{map[string]interface{}{
+				"coveredResources": []interface{}{gpuResource, "cpu", "memory"},
+				"flavors": []interface{}{map[string]interface{}{
+					"name": "gpu-flavor",
+					"resources": []interface{}{
+						map[string]interface{}{"name": gpuResource, "nominalQuota": fmt.Sprintf("%d", quota)},
+						map[string]interface{}{"name": "cpu", "nominalQuota": fmt.Sprintf("%d", quota*4)},
+						map[string]interface{}{"name": "memory", "nominalQuota": fmt.Sprintf("%dGi", quota*16)},
+					},
+				}},
+			}},
+		},
+	}
+	if reclaimable {
+		// 共享 cohort：空闲配额可被借走，需要时按优先级收回来。
+		obj["spec"].(map[string]interface{})["cohortName"] = "gpu-cohort"
+		obj["spec"].(map[string]interface{})["preemption"] = map[string]interface{}{
+			"withinClusterQueue":  "LowerPriority",
+			"reclaimWithinCohort": "LowerPriority",
+			"borrowWithinCohort":  map[string]interface{}{"policy": "LowerPriority"},
+		}
+	} else {
+		// 不可回收 = 独占队列：不参与 cohort，既借不到别人的，也不会被借走。
+		obj["spec"].(map[string]interface{})["cohortName"] = cqName(queue)
+	}
+	_, err := a.cluster.dyn.Resource(gvrClusterQueue).Create(ctx, &unstructured.Unstructured{Object: obj}, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		// 已存在就改成新配额：改配额与建队列走同一条路径，行为一致。
+		patch := map[string]interface{}{"spec": map[string]interface{}{
+			"resourceGroups": obj["spec"].(map[string]interface{})["resourceGroups"],
+			"cohortName":     obj["spec"].(map[string]interface{})["cohortName"],
+			"preemption":     obj["spec"].(map[string]interface{})["preemption"],
+		}}
+		b, _ := json.Marshal(patch)
+		_, err = a.cluster.dyn.Resource(gvrClusterQueue).Patch(ctx, cqName(queue), types.MergePatchType, b, metav1.PatchOptions{})
+	}
+	return err
+}
+
+// ensureLocalQueue 建命名空间入口。作业靠 label kueue.x-k8s.io/queue-name 指到它。
+func (a *App) ensureLocalQueue(ctx context.Context, namespace, queue string) error {
+	obj := map[string]interface{}{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "LocalQueue",
+		"metadata":   map[string]interface{}{"name": lqName(queue), "namespace": namespace},
+		"spec":       map[string]interface{}{"clusterQueue": cqName(queue)},
+	}
+	_, err := a.cluster.dyn.Resource(gvrLocalQueue).Namespace(namespace).Create(ctx, &unstructured.Unstructured{Object: obj}, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return err
+}
+
+// 改配额：配额住在 Kueue 的 nominalQuota 里，改它等价于重新划准入边界；
+// Volcano 的 capability 同步改，保证落地侧不会先把 Pod 放进来又被准入层否认。
 // 只认 capability 一个字段——没有第二层「保底」，改配额就是改配额。
 func (a *App) handleQueueCapability(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
@@ -990,7 +1115,7 @@ func (a *App) handleQueueCapability(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "capability 必须是 1..1024 的整数"})
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	cur, err := a.liveQueue(ctx, name)
 	if err != nil {
@@ -999,6 +1124,11 @@ func (a *App) handleQueueCapability(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	// 先改准入层：配额收紧时，Kueue 会阻止新作业进来；已经在跑的不会被它赶走，这是预期行为。
+	if err := a.ensureClusterQueue(ctx, name, cur.Dept, *body.Capability, cur.Reclaimable); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "更新 ClusterQueue 失败: " + err.Error()})
 		return
 	}
 	// 同时把历史队列上可能残留的 spec.guarantee 抹掉：旧版本创建队列时写过这个字段，
@@ -1016,9 +1146,10 @@ func (a *App) handleQueueCapability(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	msg := fmt.Sprintf("队列 <b>%s</b> 配额已修改：capability %d → %d 张", name, cur.Capability, *body.Capability)
+	msg := fmt.Sprintf("队列 <b>%s</b> 配额已修改：%d → %d 张（Kueue %s.nominalQuota 与 Volcano capability 已同步）",
+		name, cur.Capability, *body.Capability, cqName(name))
 	a.events.add(Event{Time: time.Now(), Level: "warn", Kind: "action", Subject: name,
-		Message: msg, Meta: "操作来源：控制台；capability 是硬上限，调小不会驱逐已在跑的 Pod", Source: "console-action"})
+		Message: msg, Meta: "操作来源：控制台；准入边界立即生效（新作业进不来），已在跑的 Pod 不会被驱逐", Source: "console-action"})
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
 }
 
@@ -1111,20 +1242,32 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 队列额度**不做拦截**。
-	//
-	// 需求 C 写的是「超额只排队、不影响其它队列」，Volcano 的 capacity 插件本来就是这么做的：
-	// 队列 allocated 到 capability 之后，新作业的 PodGroup 会停在 Inqueue，Pod 不被创建/不被绑定。
-	// 之前这里加过一次 409 拦截（起因是上一份报告说「capability 是硬上限但集群不拦」），那是误读：
-	// 拦截把「排队」变成了「提交失败」，作业根本没进集群，队列的 queued 也不会增加，还顺手堵死了
-	// 模块 D 的借用演示路径（used 永远 ≤ capability，borrow 恒为 0）。
-	// 现在的做法是只提示、不阻断：超额的作业照常创建，让它去排队，控制台把缺口写进返回值和事件里。
+	// 准入闸门在 Kueue，所以先确认「这个队列在 Kueue 侧存在」。
+	// LocalQueue 缺失时 Kueue 不会给作业建 Workload，Job 会永远 suspend 且页面上没有任何原因——
+	// 那是最难排查的一种「卡住」，宁可在这里直接拒绝并说清缺什么。
+	if _, err := a.cluster.dyn.Resource(gvrLocalQueue).Namespace(body.Namespace).
+		Get(ctx, lqName(body.Queue), metav1.GetOptions{}); err != nil {
+		if apierrors.IsNotFound(err) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": fmt.Sprintf("队列 %s 在 Kueue 侧没有对应的 LocalQueue %s，作业拿不到准入；先用「新增队列」补齐，或检查队列名", body.Queue, lqName(body.Queue)),
+			})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	// 超额不拦截：交给 Kueue 排。差别在于「排队」现在是干净排队——
+	// 没拿到配额的作业保持 suspend、一个 Pod 都不会创建，而不是先造出一批 Pending Pod 再去抢。
 	var quotaNote string
 	if q.Capability > 0 {
 		need := body.MinAvailable * body.GPUPerPod
-		if q.Allocated+need > q.Capability {
-			quotaNote = fmt.Sprintf("队列 %s 已分配 %d/%d 张，本次需要 %d 张：超出部分不会失败，作业会停在 Inqueue 排队，等配额释放或别的队列被回收",
-				q.Name, q.Allocated, q.Capability, need)
+		reserved := q.QuotaReserved
+		if q.Admitted == 0 && reserved == 0 {
+			reserved = q.Allocated
+		}
+		if reserved+need > q.Capability {
+			quotaNote = fmt.Sprintf("队列 %s 已准入 %d/%d 张，本次需要 %d 张：超出部分不会失败，作业会停在 Kueue 的 WaitingForQuota 排队（Pod 不创建），等配额释放或别的队列被回收",
+				q.Name, reserved, q.Capability, need)
 		}
 	}
 	if _, exists := findJob(s, body.Namespace, body.Name); exists {
@@ -1132,8 +1275,12 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	podAnn := map[string]interface{}{"volcano.sh/queue-name": body.Queue}
-	podMeta := map[string]interface{}{"annotations": podAnn}
+	// 作业由两个对象拼成：PodGroup 定 gang 形状（Volcano 落地用），batch Job 定业务（Kueue 准入用）。
+	// PodGroup 必须比 Job 先建：Job 一旦被 Kueue 放行，Pod 会立刻出现，
+	// 那时若 PodGroup 还不存在，Volcano 会自己补一个 podgroup-<uid>，gang 语义就对不上了。
+	podAnn := map[string]interface{}{
+		"scheduling.k8s.io/group-name": body.Name,
+	}
 	if body.Zone != "" {
 		podAnn["scheduler.zoneaware.volcano.sh/preferred-zone"] = body.Zone
 	}
@@ -1141,48 +1288,87 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	if body.Zone != "" {
 		nodeSelector = map[string]interface{}{"topology.zone": body.Zone}
 	}
-	obj := map[string]interface{}{
-		"apiVersion": "batch.volcano.sh/v1alpha1",
-		"kind":       "Job",
+
+	pg := map[string]interface{}{
+		"apiVersion": "scheduling.volcano.sh/v1beta1",
+		"kind":       "PodGroup",
 		"metadata": map[string]interface{}{
 			"name":      body.Name,
 			"namespace": body.Namespace,
+			"labels": map[string]interface{}{
+				"volcano.sh/job-name": body.Name,
+			},
 			"annotations": map[string]interface{}{
 				"console.created-by": "gpu-scheduler-console",
 			},
 		},
 		"spec": map[string]interface{}{
-			"schedulerName":     "volcano",
+			"minMember":         body.MinAvailable,
 			"queue":             body.Queue,
-			"minAvailable":      body.MinAvailable,
 			"priorityClassName": body.PriorityCls,
-			"tasks": []interface{}{map[string]interface{}{
-				"name":     "worker",
-				"replicas": body.Replicas,
-				"template": map[string]interface{}{
-					"metadata": podMeta,
-					"spec": map[string]interface{}{
-						"restartPolicy": "OnFailure",
-						"nodeSelector":  nodeSelector,
-						"containers": []interface{}{map[string]interface{}{
-							"name":    "worker",
-							"image":   body.Image,
-							"command": []interface{}{"sh", "-c", "echo " + body.Name + " running; sleep 86400"},
-							"resources": map[string]interface{}{
-								"limits": map[string]interface{}{
-									"cpu":       body.CPU,
-									"memory":    body.Memory,
-									gpuResource: fmt.Sprintf("%d", body.GPUPerPod),
-								},
-							},
-						}},
-					},
-				},
-			}},
 		},
 	}
-	_, err = a.cluster.dyn.Resource(gvrVcJob).Namespace(body.Namespace).Create(ctx, &unstructured.Unstructured{Object: obj}, metav1.CreateOptions{})
+	_, err = a.cluster.dyn.Resource(gvrPodGroup).Namespace(body.Namespace).
+		Create(ctx, &unstructured.Unstructured{Object: pg}, metav1.CreateOptions{})
 	if err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "同名 PodGroup 已存在"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "创建 PodGroup 失败: " + err.Error()})
+		return
+	}
+
+	job := map[string]interface{}{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata": map[string]interface{}{
+			"name":      body.Name,
+			"namespace": body.Namespace,
+			"labels": map[string]interface{}{
+				// Kueue 就是靠这个 label 把作业接到 LocalQueue 上的。
+				"kueue.x-k8s.io/queue-name": lqName(body.Queue),
+			},
+			"annotations": map[string]interface{}{
+				"console.created-by":    "gpu-scheduler-console",
+				"console.queue":         body.Queue,
+				"console.min-available": fmt.Sprintf("%d", body.MinAvailable),
+			},
+		},
+		"spec": map[string]interface{}{
+			// suspend=true 是准入闸门的开关：Kueue 准入前 Job 控制器不创建任何 Pod。
+			"suspend":      true,
+			"parallelism":  body.Replicas,
+			"completions":  body.Replicas,
+			"backoffLimit": int64(0),
+			"template": map[string]interface{}{
+				"metadata": map[string]interface{}{"annotations": podAnn},
+				"spec": map[string]interface{}{
+					// 落地侧：Pod 交给 Volcano 调度，并按 group-name 与 PodGroup 会合。
+					"schedulerName": "volcano",
+					"restartPolicy": "OnFailure",
+					"nodeSelector":  nodeSelector,
+					"containers": []interface{}{map[string]interface{}{
+						"name":    "worker",
+						"image":   body.Image,
+						"command": []interface{}{"sh", "-c", "echo " + body.Name + " running; sleep 86400"},
+						"resources": map[string]interface{}{
+							"limits": map[string]interface{}{
+								"cpu":       body.CPU,
+								"memory":    body.Memory,
+								gpuResource: fmt.Sprintf("%d", body.GPUPerPod),
+							},
+						},
+					}},
+				},
+			},
+		},
+	}
+	jobObj, err := a.cluster.dyn.Resource(gvrBatchJob).Namespace(body.Namespace).
+		Create(ctx, &unstructured.Unstructured{Object: job}, metav1.CreateOptions{})
+	if err != nil {
+		// Job 没建成，PodGroup 就是孤儿（会占着 gang 名额），回滚掉再报错。
+		_ = a.cluster.dyn.Resource(gvrPodGroup).Namespace(body.Namespace).Delete(ctx, body.Name, metav1.DeleteOptions{})
 		if apierrors.IsAlreadyExists(err) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "作业已存在"})
 			return
@@ -1190,14 +1376,24 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	// 补 ownerReference，让删 Job 时 PodGroup 跟着走，不留孤儿。
+	// uid 必须是 **Job 的 uid**：写错了（比如写成 PodGroup 自己的）垃圾回收器会认为宿主已消失，
+	// 一秒内就把刚建好的 PodGroup 删掉，现场表现是「作业跑起来了但没有 gang」。
+	if uid := jobObj.GetUID(); uid != "" {
+		patch := fmt.Sprintf(`{"metadata":{"ownerReferences":[{"apiVersion":"batch/v1","kind":"Job","name":%q,"uid":%q}]}}`,
+			body.Name, uid)
+		_, _ = a.cluster.dyn.Resource(gvrPodGroup).Namespace(body.Namespace).
+			Patch(ctx, body.Name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
+	}
+
 	a.events.add(Event{Time: time.Now(), Level: "info", Kind: "action", Subject: body.Name,
-		Message: fmt.Sprintf("提交作业 <b>%s</b>：队列 %s，%d Pod × %d 卡（minAvailable=%d，%s）",
-			body.Name, body.Queue, body.Replicas, body.GPUPerPod, body.MinAvailable, body.PriorityCls),
-		Meta: "操作来源：控制台；作业由 Volcano 下一轮 session 调度", Source: "console-action"})
+		Message: fmt.Sprintf("提交作业 <b>%s</b>：队列 %s，%d Pod × %d 卡（minAvailable=%d，%s）；作业以 suspend 状态交给 Kueue %s 排队准入",
+			body.Name, body.Queue, body.Replicas, body.GPUPerPod, body.MinAvailable, body.PriorityCls, lqName(body.Queue)),
+		Meta: "操作来源：控制台；准入由 Kueue 决定，拿到配额后 Pod 交给 Volcano 做 gang 与 zone 决策", Source: "console-action"})
 	if quotaNote != "" {
 		a.events.add(Event{Time: time.Now(), Level: "warn", Kind: "action", Subject: body.Name,
 			Message: fmt.Sprintf("<b>%s</b> 提交时已超出队列配额：%s", body.Name, quotaNote),
-			Meta:    fmt.Sprintf("queue=%s · capability=%d · allocated=%d", q.Name, q.Capability, q.Allocated),
+			Meta:    fmt.Sprintf("queue=%s · capability=%d · quotaReserved=%d", q.Name, q.Capability, q.QuotaReserved),
 			Source:  "console-action"})
 	}
 	out := map[string]interface{}{"ok": true, "name": body.Name, "namespace": body.Namespace}

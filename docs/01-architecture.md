@@ -64,7 +64,7 @@
 | 准入层 | Kueue `v0.21.1` | CRD **只 served `v1beta2`**，写 `v1beta1` 会 List 失败 |
 | 加速卡 | 24 张假卡 | 无 Docker 构建镜像 → 二进制切 11 片塞 ConfigMap，initContainer 拼接后拉起 |
 | 优先级类 | `gpu-urgent/high/normal/low` | 100000 / 1000 / 500 / 100，PodGroup 与 Pod 都吃 |
-| 队列 | `default` + `dept-a/b/c/d` + `root` | capability 8/4/6/4（配额就是这一个数字），Σ = 22 ≤ 24，全部 reclaimable |
+| 队列 | `default` + `dept-a/b/c/d` + `root` | **准入配额**在 Kueue `ClusterQueue.nominalQuota`（gpu 8/4/6/4，Σ=22 ≤ 24）；Volcano `Queue.capability` 同步成同一个数，只作**落地上限**与回收资格，不再承担准入 |
 
 控制台对版本差异的处理是从代码里做**能力探测**，而不是写死：Workload 按 `v1beta2 → v1beta1` 依次
 尝试，`/api/meta` 会把实际命中的 `workloadApiVersion` 回给前端；队列状态读 `status.state`
@@ -78,8 +78,8 @@
 | --- | --- | --- | --- |
 | A | 环境与卡数（3 节点 × 8 = 24 张假卡） | ✅ 实机 | `docs/06` §2；`evidence/live-overview.json` |
 | B | 调度器为 Volcano、任务真跑 | ✅ 实机 | `docs/06` §2、`evidence/live-after-fix.json`（`scheduler.version`） |
-| C | 4 队列配额 8/4/6/4、超额只排队 | ✅ 实机 | `docs/06` §3（`train-multimodal` 8 卡 → `quota`） |
-| D | 借出 → 回收往返 | ✅ 实机 | `docs/06` §3（dept-c 6→3） |
+| C | 4 队列配额 8/4/6/4，准入由 Kueue `nominalQuota` 把关 | ✅ 实机 | `docs/06` §3；`kubectl get clusterqueue cq-dept-b -o yaml` |
+| D | 借出 → 回收往返（cohort + `reclaimWithinCohort=LowerPriority`） | ✅ 实机（借用）/ 🟡 回收 | `docs/06` §3 |
 | E | gang 调度 | ✅ 实机 | `docs/06` §3（22/24 后提 4 Pod → `gang`） |
 | F | 亲和性 / 冻结 | ✅ 实机（仅 `nodeSelector` 路径） | `docs/06` §3 |
 | G | 置顶 / 驱逐 / 冻结三项手动干预 | ✅ 实机（含一次真实抢占） | `docs/06` §3、§4 |
@@ -133,20 +133,45 @@ PodGroup 是施工许可证，Pod 是已经盖起来的楼，报数当然要数�
 却没有任何提示的情况——而这个控制台的全部价值就是"数是对的"。集群规模上千时需要改成 informer +
 增量聚合，这是明确的演进点，不是现在的负债。
 
-## 4. 资源账本：Volcano 队列字段到底什么关系
+## 4. 资源账本：两层配额，一张表说清
 
-这是本作业里最容易讲错的一块，先把语义钉死（字段名与 Volcano `v1beta1.Queue.Status` 对齐）：
+**先钉死一个结论：队列管的是准入，准入由 Kueue 做，Volcano 只负责把 Pod 落到卡上。** 早期版本拿
+Volcano `Queue.capability` 当配额闸门，实测证伪：dept-a 8/8 占满后提交 2 卡作业仍然被调度——
+capability 在 proportion 插件里只影响份额与回收资格，**不构成准入拦截**，所谓"排队"其实是 Pod 先创建、
+再靠 gang 卡住，属于伪排队。改成 Kueue 之后，"能不能进"与"落到哪"才是两件事：
+
+| 层 | 组件 | 对象 | 决定什么 | 现场怎么验证 |
+|---|---|---|---|---|
+| 准入 | Kueue | `ClusterQueue.nominalQuota` + `LocalQueue` + Workload | 这个作业**能不能进**：拿不到 `QuotaReserved` 时 `Job.spec.suspend=true`，**一张 Pod 都不会创建** | `kubectl -n gpu-pool get workloads`（`RESERVED IN` / `WaitingForQuota`） |
+| 落地 | Volcano | `PodGroup`（`minMember`、queue、优先级）+ `Queue.capability` | 这批 Pod **能不能同时放下**、放哪几张卡、谁该被回收 | `kubectl -n gpu-pool get podgroup`（`Inqueue` / `Running` / `Unschedulable`） |
+
+于是"配额"只有一个数（`nominalQuota`），`capability` 被同步成同一个值，仅表示"这个队列在地上最多占多少"，
+用于回收与页面上的超额展示。两处不一致时控制台会显式告警，不会默默挑一个用。
+
+作业对象也随之换了：Kueue in-tree 集成里**没有 vcjob**（支持 Batch Job / JobSet / MPIJob / RayJob /
+Pod & PodGroup / LWS），所以队列化的作业是 `batch/v1 Job(spec.suspend=true)` + 一个 `PodGroup`，
+Job 上打 `kueue.x-k8s.io/queue-name=lq-<queue>`，Pod 模板带注解 `scheduling.k8s.io/group-name=<job>`。
+
+**一个必须踩过才知道的细节**：ClusterQueue 的 `coveredResources` **只写 `nvidia.com/gpu` 不够**，
+Workload 会报 `couldn't assign flavors to pod set main: resource memory unavailable in ClusterQueue`，
+作业永远进不来。所以 `cq-dept-*` 同时覆盖 gpu / cpu / memory（cpu=配额×4，memory=配额×16Gi）。
+
+**PodGroup 的 `ownerReferences` 必须指向 Job 的 uid**：写错成 PodGroup 自己的 uid，垃圾回收器会认为
+宿主已消失，一秒内把刚建好的 PodGroup 删掉——现场表现是"作业准入成功、Pod 也创建了，但集群里查不到
+PodGroup，Pod 全部 Pending 且 `Events: <none>`"。这条是本轮改造里最后一个被定位的坑。
+
+Volcano 侧字段的语义（字段名与 `v1beta1.Queue.Status` 对齐）：
 
 | 字段 | 来源 | 含义 | 常见误解 |
 |---|---|---|---|
-| `capability` | Queue.spec | **这个队列的配额**：能拿到多少上限（含借来的），硬约束 | 以为是"保底"；本项目不再设保底，见下 |
+| `capability` | Queue.spec | **落地上限**：这个队列在地上最多同时占多少卡（含借来的），与 Kueue 的 `nominalQuota` 保持同值 | 以为它是配额闸门——它不拦准入，准入看 Kueue |
 | `deserved` | **Queue.spec**（proportion 插件回写） | 当前应得份额：按 weight 与空闲情况算出的参考值，且不超过 capability | 以为在 `status` 里；或以为是自己填的 |
 | `allocated` | Queue.status | 当前实际占用（所有已绑定 Pod 的 GPU 之和） | 以为等于 Running 的 Pod 数×卡数（含 Pending 已预留的情况） |
 | `reclaimable` | Queue.spec | 超出 deserved 的部分是否允许被 `reclaim` **这个 action** 拿回去 | 以为它能阻止 `preempt`（抢占是另一套 action，不看它） |
 | `weight` | Queue.spec | 集群有空闲时按权重分配剩余份额 | 以为它能压制 capability |
 
-**本项目只用一个数字表达配额：`capability`。** Volcano 允许再设一层 `spec.guarantee`（保底份额，reclaim 不会
-把队列压到它以下），但我们不用。理由是保底会和借用叠成两套账：页面要同时解释"配额内 / 保底 / 借来的"三层，
+**本项目只用一个数字表达"配额"：Kueue 的 `nominalQuota`（页面上的 capability 就是它）。** Volcano 允许再设一层
+`spec.guarantee`（保底份额，reclaim 不会把队列压到它以下），但我们不用。理由是保底会和借用叠成两套账：页面要同时解释"配额内 / 保底 / 借来的"三层，
 运维改一个数字还要判断另一个数字的约束，而它带来的收益（队列被回收时的下限）可以用更简单的办法拿到——
 `Σcapability ≤ 集群总卡数` 保证平台侧永远有卡，`reclaimable: true` 保证已发出去的卡收得回来。少一层预算，
 少一类"配额 4 保底 2 到底能跑几个"的追问。
@@ -215,13 +240,18 @@ lendable = max(capability - allocated, 0)  # 配额内还空着 → 可被别人
 | # | Code | 结论 | 判定 |
 |---|---|---|---|
 | 0 | `orphan` | 无宿主 PodGroup | `ownerReferences` 里找不到 `kind=Job`，副本/卡数无从反算 |
-| 0.1 | `suspend` | Kueue 准入等待 | `kind=Job` 且 `phase=Pending` 且 Pod 数为 0：准入前根本没 Pod 可调度 |
+| 0.1 | `suspend` | Kueue 准入等待 | `kind=Job` 且 Pod 数为 0 且 `spec.suspend=true`（或 phase=Pending）：准入前根本没 Pod 可调度 |
 | 1 | `running` | 已调度 | `phase=Running` 或 `running >= minMember` |
 | 2 | `frozen` | 队列冻结 | `status.state ∈ {Closed, Closing}`（`Unknown` 不算，新建队列还没补状态） |
 | 3 | `affinity` | 亲和性不满足 | 逐节点匹配后候选数为 0 |
+| 3.5 | `admitted` | 已准入待落地 | Workload 已 Admitted、Pod 已创建但 `running < minMember`：卡在 Volcano 的 gang，不是配额问题 |
 | 4 | `gang` | Gang 无法满足 | 整组 `minMember × 卡数` 超过集群空闲，或单节点放不下这么多 Pod |
 | 5 | `quota` | 配额不足 | `allocated + 整组需求 > capability` |
 | 6 | `waiting` | 资源等待 | 其余情况，通常是碎片导致的短暂等待 |
+
+`admitted` 是这轮新加的一类，起因是实机现场：dept-b 的 8 卡作业被 Kueue **准入成功**（走 cohort 借用），
+但 Volcano 凑不齐 gang，8 个 Pod 全 Pending——旧分类器只看 `capability=4 < 8` 就报"配额不足"，
+把"准入"和"落地"混成一件事。现在准入过了就明说准入过了，剩下的用落地口径解释。
 
 几个顺序是有讲究的：
 
@@ -311,9 +341,13 @@ conditions 只是被解析进结构体、在详情弹窗里展示给用户自己
 | `Job（无宿主）` | 宿主找不到的 PodGroup 打 `Orphan=true` | 状态照实给，但原因码固定 `orphan`，不参与排队归因 |
 
 batch Job 的折算规则写死在 `batchJobPhase()`：`Failed=True → Failed`、`Complete=True → Completed`、
-`Suspended=True → Pending`、`active>0 → Running`、其余 `Pending`。**`Suspended → Pending` 这条是必须的**：
-`status.active=0` 既可能是"刚创建还没调度"，也可能是"Kueue 卡着不让建"，两者都表现为"没有 Pod"，
-只有读 `spec.suspend` 才能区分，否则界面上会把一个根本没被准入的作业画成"已调度"。
+`Suspended=True → Pending`、`status.ready>0 → Running`、其余 `Pending`。两处都踩过坑：
+
+- **`Suspended → Pending` 是必须的**：`status.active=0` 既可能是"刚创建还没调度"，也可能是"Kueue 卡着
+  不让建"，只有读 `spec.suspend` 才能区分，否则界面上会把一个根本没被准入的作业画成"已调度"。
+- **判 `Running` 必须用 `status.ready` 而不是 `status.active`**：`active` 只表示 Pod 对象已创建，被 Volcano
+  接住、还卡在 gang 里的 Pending Pod 同样计入 `active`。用 `active` 判会把"8 个 Pod 全 Pending"显示成
+  "已调度"，正好把上面 `admitted` / `gang` 的归因整段绕过去（本轮实测抓到的就是这个）。
 
 ### 6.4 状态与原因是两个正交维度
 
@@ -376,7 +410,7 @@ Kueue Workload 从 admitted 变回 pending）。而 `console-action` 是唯一�
 | 冻结 / 解冻 | patch `Queue.status.state`（v1.12 起 `spec.state` 已移除） | 原生语义：拦新任务，不动已在跑的 |
 | 新建队列 | `POST /api/queues` | 部门名进 annotation（label 值必须 ASCII，真 apiserver 会拒绝中文） |
 | 改配额 | `POST /api/queues/{name}/capability` | 用实时 Get 校验存在性，避免刚建的队列还没进快照就 404 |
-| 提交作业 | `POST /api/jobs`（VolcanoJob） | 校验队列存在且非冻结、`1 ≤ replicas ≤ 256`、`1 ≤ gpuPerPod ≤ 8`、`minAvailable ≤ replicas` |
+| 提交作业 | `POST /api/jobs`：先建 `PodGroup`（minMember/queue/priorityClassName），再建 `batch/v1 Job(spec.suspend=true)`（label `kueue.x-k8s.io/queue-name=lq-<queue>`、Pod 注解 `scheduling.k8s.io/group-name`、`schedulerName=volcano`），最后把 PodGroup 的 `ownerReferences` 指回 Job | 准入交给 Kueue：Job 一落地就是 suspend，拿不到配额就不会有 Pod |
 
 错误语义统一：参数非法 400、对象不存在 404、状态冲突（队列冻结 / 无 Pod 可删）409、
 真实故障 500。评审抓到过 `{"state":"Bogus"}` 被原样写进集群（200），现在有白名单。
@@ -487,6 +521,8 @@ Kueue Workload 从 admitted 变回 pending）。而 `console-action` 是唯一�
 | 13 | 卡位图画逻辑槽位并标注 | 只显示"剩余 N 张" | 卡位是原型主视觉，也是判断"还能塞几个"的最快入口 | 槽位号不是物理 index，必须标注 |
 | 14 | 前端复制一份到 `backend/web`，`go:embed` 打包 | 改原型 / 另起新 UI | 改原型违约；另画一套丢掉"同一个产品"的说服力；embed 让部署只剩一个文件 | 前端两份存在，需自律只改副本 |
 | 15 | 状态原值透传，不自己造词（`Preempted` 是唯一例外且标注推断） | 把三层状态合并成一个简化枚举 | 集群里的 `Inqueue`/`Restarting`/`Aborting` 有诊断价值，压成"排队中"等于丢掉证据；`Preempted` 集群没有，所以只作为"推断"叠加，不覆盖原态 | 前端要处理的状态值变多，样式表要覆盖全（见 §6.3） |
+
+| 16 | 队列准入交给 Kueue（`nominalQuota` + LocalQueue + Workload），Volcano 只管 gang 与落地 | 用 Volcano `Queue.capability` 当配额闸门 | 准入控制器的职责是"决定要不要创建 Pod"，这正是 Kueue 的位置；Volcano 的 capability 只影响份额与回收，不拦准入，拿它当闸门必然退化成"先建 Pod 再干等" | 作业对象要从 vcjob 换成 `batch Job(suspend)+PodGroup`（Kueue 没有 vcjob 集成）；CQ 必须同时覆盖 cpu/memory；两层配额要同步维护 |
 
 两条贯穿全局的原则，写在最后：
 

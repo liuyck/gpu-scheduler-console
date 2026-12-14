@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	dynfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"sigs.k8s.io/yaml"
@@ -129,48 +130,44 @@ type jobSpec struct {
 	zone      string
 	net       string
 	selector  map[string]string
-	raw       *unstructured.Unstructured
+	pg        *unstructured.Unstructured // 同名 PodGroup：gang 形状（minMember/queue/优先级）
+	job       batchv1.Job                // Kueue 接管的 batch/v1 Job
+	placed    bool                       // 本场景里是否已被放上节点
+	annot     map[string]string          // Job 元数据注解，测试里会改 queue 之外的东西
 }
 
-func parseJob(obj map[string]interface{}) jobSpec {
-	js := jobSpec{name: obj["metadata"].(map[string]interface{})["name"].(string)}
-	spec := obj["spec"].(map[string]interface{})
-	js.queue, _ = spec["queue"].(string)
-	if v, ok := spec["minAvailable"].(float64); ok {
-		js.minMember = int64(v)
+// parseJob 读「PodGroup + batch/v1 Job」这一对：gang 形状在 PodGroup 上，
+// 副本数与单 Pod 卡数在 Job 上。两个对象同名，正是控制台和 deploy/demo 的约定。
+func parseJob(jobObj, pgObj map[string]interface{}) jobSpec {
+	jmeta := jobObj["metadata"].(map[string]interface{})
+	js := jobSpec{name: jmeta["name"].(string)}
+	spec := jobObj["spec"].(map[string]interface{})
+	if v, ok := spec["parallelism"].(float64); ok {
+		js.replicas = int64(v)
 	}
-	tasks, _ := spec["tasks"].([]interface{})
-	for _, tk := range tasks {
-		tm := tk.(map[string]interface{})
-		r := int64(1)
-		if v, ok := tm["replicas"].(float64); ok {
-			r = int64(v)
+	tpl, _ := spec["template"].(map[string]interface{})
+	if meta, ok := tpl["metadata"].(map[string]interface{}); ok {
+		ann, _ := meta["annotations"].(map[string]interface{})
+		js.zone, _ = ann["scheduler.zoneaware.volcano.sh/preferred-zone"].(string)
+		js.net, _ = ann["scheduler.zoneaware.volcano.sh/preferred-network"].(string)
+	}
+	pspec, _ := tpl["spec"].(map[string]interface{})
+	if ns, ok := pspec["nodeSelector"].(map[string]interface{}); ok {
+		js.selector = map[string]string{}
+		for k, v := range ns {
+			js.selector[k] = fmt.Sprint(v)
 		}
-		js.replicas += r
-		tpl, _ := tm["template"].(map[string]interface{})
-		if meta, ok := tpl["metadata"].(map[string]interface{}); ok {
-			ann, _ := meta["annotations"].(map[string]interface{})
-			js.zone, _ = ann["scheduler.zoneaware.volcano.sh/preferred-zone"].(string)
-			js.net, _ = ann["scheduler.zoneaware.volcano.sh/preferred-network"].(string)
-		}
-		pspec, _ := tpl["spec"].(map[string]interface{})
-		if ns, ok := pspec["nodeSelector"].(map[string]interface{}); ok {
-			js.selector = map[string]string{}
-			for k, v := range ns {
-				js.selector[k] = fmt.Sprint(v)
-			}
-		}
-		ctrs, _ := pspec["containers"].([]interface{})
-		for _, c := range ctrs {
-			cm := c.(map[string]interface{})
-			res, _ := cm["resources"].(map[string]interface{})
-			for _, f := range []string{"limits", "requests"} {
-				rl, _ := res[f].(map[string]interface{})
-				if v, ok := rl[gpuResource]; ok {
-					n, _ := strconv.ParseInt(fmt.Sprint(v), 10, 64)
-					if n > js.gpuPerPod {
-						js.gpuPerPod = n
-					}
+	}
+	ctrs, _ := pspec["containers"].([]interface{})
+	for _, c := range ctrs {
+		cm := c.(map[string]interface{})
+		res, _ := cm["resources"].(map[string]interface{})
+		for _, f := range []string{"limits", "requests"} {
+			rl, _ := res[f].(map[string]interface{})
+			if v, ok := rl[gpuResource]; ok {
+				n, _ := strconv.ParseInt(fmt.Sprint(v), 10, 64)
+				if n > js.gpuPerPod {
+					js.gpuPerPod = n
 				}
 			}
 		}
@@ -178,22 +175,68 @@ func parseJob(obj map[string]interface{}) jobSpec {
 	if js.gpuPerPod == 0 {
 		js.gpuPerPod = 1
 	}
+	js.pg = &unstructured.Unstructured{Object: pgObj}
+	pgspec, _ := pgObj["spec"].(map[string]interface{})
+	js.queue, _ = pgspec["queue"].(string)
+	if v, ok := pgspec["minMember"].(float64); ok {
+		js.minMember = int64(v)
+	}
 	if js.minMember == 0 {
 		js.minMember = js.replicas
 	}
-	js.raw = &unstructured.Unstructured{Object: obj}
+	queueName := ""
+	if labels, ok := jmeta["labels"].(map[string]interface{}); ok {
+		queueName, _ = labels["kueue.x-k8s.io/queue-name"].(string)
+	}
+	labels := map[string]string{"kueue.x-k8s.io/queue-name": queueName}
+	// 假集群里 Kueue 不算账：夹具默认这些作业「已准入」（suspend 已被放开），
+	// 于是 Pending 的任务都是「拿到了配额但落不下去」——正是配额/gang/亲和性三类归因的现场。
+	// 真正要验证「等准入」的用例走 addSuspendedJob / addKueueJob，它们显式保留 suspend=true。
+	suspend := false
+	js.job = batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: js.name, Namespace: "gpu-pool", Labels: labels,
+			UID: types.UID("uid-" + js.name),
+		},
+		Spec: batchv1.JobSpec{
+			Parallelism: boolToInt32Ptr(int32(js.replicas)),
+			Completions: boolToInt32Ptr(int32(js.replicas)),
+			Suspend:     &suspend,
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+					"scheduling.k8s.io/group-name": js.name,
+				}},
+				Spec: corev1.PodSpec{
+					SchedulerName: "volcano",
+					NodeSelector:  js.selector,
+					Containers: []corev1.Container{{
+						Name: "worker", Image: "busybox:1.36",
+						Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+							corev1.ResourceName(gpuResource): *resource.NewQuantity(js.gpuPerPod, resource.DecimalSI),
+						}},
+					}},
+				},
+			},
+		},
+	}
+	// PodGroup 用 ownerReferences 指回 Job：真实集群里 PodGroup 由 podgroup controller 建，
+	// 归属只能看 ownerReferences，控制台也正是这么解析的。
+	_ = unstructured.SetNestedSlice(js.pg.Object, []interface{}{map[string]interface{}{
+		"apiVersion": "batch/v1", "kind": "Job", "name": js.name,
+		"uid": "uid-" + js.name, "controller": true,
+	}}, "metadata", "ownerReferences")
 	return js
 }
 
 type world struct {
 	nodes     []*simNode
 	pods      []corev1.Pod
-	vcjobs    []*unstructured.Unstructured
 	queues    []*unstructured.Unstructured
 	pg        []*unstructured.Unstructured
 	batchJobs []batchv1.Job
 	workloads []*unstructured.Unstructured
 	jobs      []jobSpec
+	cqs       []*unstructured.Unstructured
 }
 
 func newWorld(t *testing.T) *world {
@@ -210,13 +253,28 @@ func newWorld(t *testing.T) *world {
 
 func (w *world) addJobs(t *testing.T, files ...string) {
 	for _, f := range files {
-		for _, obj := range loadDocs(t, filepath.Join(deployDir, "demo", f)) {
+		docs := loadDocs(t, filepath.Join(deployDir, "demo", f))
+		// 先收 PodGroup：它是 gang 形状（minMember / queue），batch Job 自己并不知道这些。
+		pgByName := map[string]map[string]interface{}{}
+		for _, obj := range docs {
+			if obj["kind"] == "PodGroup" {
+				name := obj["metadata"].(map[string]interface{})["name"].(string)
+				pgByName[name] = obj
+			}
+		}
+		for _, obj := range docs {
 			if obj["kind"] != "Job" {
 				continue
 			}
-			js := parseJob(obj)
+			name := obj["metadata"].(map[string]interface{})["name"].(string)
+			pg, ok := pgByName[name]
+			if !ok {
+				t.Fatalf("%s: 作业 %s 没有配对 PodGroup（gang 形状无处可取）", f, name)
+			}
+			js := parseJob(obj, pg)
 			w.jobs = append(w.jobs, js)
-			w.vcjobs = append(w.vcjobs, js.raw)
+			w.batchJobs = append(w.batchJobs, js.job)
+			w.pg = append(w.pg, js.pg)
 		}
 	}
 }
@@ -410,7 +468,13 @@ func (w *world) schedule(t *testing.T, placeNames ...string) {
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      fmt.Sprintf("%s-worker-%d", js.name, r),
 					Namespace: "gpu-pool",
-					Labels:    map[string]string{"volcano.sh/job-name": js.name, "volcano.sh/task-spec": "worker"},
+					// batch Job 的 Pod 由 job controller 打 job-name 标签；
+					// 归属靠 ownerReferences 更可靠，这里两样都给上，和真集群一致。
+					Labels: map[string]string{"job-name": js.name},
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: "batch/v1", Kind: "Job", Name: js.name,
+						UID: types.UID("uid-" + js.name), Controller: boolPtr(true),
+					}},
 				},
 				Spec: corev1.PodSpec{
 					NodeName: node.name,
@@ -427,9 +491,9 @@ func (w *world) schedule(t *testing.T, placeNames ...string) {
 			}
 			w.pods = append(w.pods, pod)
 		}
-		_ = unstructured.SetNestedField(js.raw.Object, "Running", "status", "state", "phase")
-		_ = unstructured.SetNestedField(js.raw.Object, js.replicas, "status", "running")
-		_ = unstructured.SetNestedField(js.raw.Object, int64(0), "status", "pending")
+		// batch Job 的「已调度」由 status.active 表达，和真集群一致。
+		js.job.Status.Active = int32(js.replicas)
+		js.placed = true
 	}
 }
 
@@ -468,7 +532,10 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 		queueOf[js.name] = js.queue
 	}
 	for _, p := range w.pods {
-		job := p.Labels["volcano.sh/job-name"]
+		job := p.Labels["job-name"]
+		if job == "" {
+			job = p.Labels["volcano.sh/job-name"]
+		}
 		alloc[queueOf[job]] += gpuOf[job]
 	}
 	for _, q := range w.queues {
@@ -479,6 +546,38 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 			state = "Closed"
 		}
 		_ = unstructured.SetNestedField(q.Object, state, "spec", "state")
+	}
+	// Kueue 侧：配额真身。夹具按 Volcano 的 capability 生成 cq-<queue>，
+	// 顺带把 reservation 记成该队列已占的卡，这样页面的「已预留 / 借用」才有数可读。
+	for _, q := range w.queues {
+		name := q.GetName()
+		cq := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "kueue.x-k8s.io/v1beta2",
+			"kind":       "ClusterQueue",
+			"metadata":   map[string]interface{}{"name": cqName(name)},
+			"spec": map[string]interface{}{
+				"cohortName": "gpu-cohort",
+				"resourceGroups": []interface{}{map[string]interface{}{
+					"coveredResources": []interface{}{gpuResource},
+					"flavors": []interface{}{map[string]interface{}{
+						"name": "gpu-flavor",
+						"resources": []interface{}{map[string]interface{}{
+							"name":         gpuResource,
+							"nominalQuota": fmt.Sprintf("%d", nestedInt64(q.Object, "spec", "capability", gpuResource)),
+						}},
+					}},
+				}},
+			},
+			"status": map[string]interface{}{
+				"flavorsReservation": []interface{}{map[string]interface{}{
+					"name": "gpu-flavor",
+					"resources": []interface{}{map[string]interface{}{
+						"name": gpuResource, "total": fmt.Sprintf("%d", alloc[name]), "borrowed": "0",
+					}},
+				}},
+			},
+		}}
+		w.cqs = append(w.cqs, cq)
 	}
 
 	var k8sObjs []runtime.Object
@@ -513,13 +612,13 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 	}
 	// 未调度的 Pod 也要存在：排队的任务在真实集群里就是 Pending + 无 nodeName
 	for _, js := range w.jobs {
-		if js.raw.Object["status"] == nil {
+		if !js.placed {
 			for r := int64(0); r < js.replicas; r++ {
 				k8sObjs = append(k8sObjs, &corev1.Pod{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      fmt.Sprintf("%s-worker-%d", js.name, r),
 						Namespace: "gpu-pool",
-						Labels:    map[string]string{"volcano.sh/job-name": js.name},
+						Labels:    map[string]string{"job-name": js.name},
 					},
 					Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "worker"}}},
 					Status: corev1.PodStatus{Phase: corev1.PodPending},
@@ -551,8 +650,19 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 	for _, q := range w.queues {
 		dynObjs = append(dynObjs, q)
 	}
-	for _, j := range w.vcjobs {
-		dynObjs = append(dynObjs, j)
+	for _, cq := range w.cqs {
+		dynObjs = append(dynObjs, cq)
+		// 每个 ClusterQueue 配一个同名 LocalQueue：作业靠 label 指过来，
+		// 缺了它 Kueue 不会建 Workload，控制台提交时也会直接拒绝。
+		dynObjs = append(dynObjs, &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "kueue.x-k8s.io/v1beta2",
+			"kind":       "LocalQueue",
+			"metadata": map[string]interface{}{
+				"name":      "lq-" + strings.TrimPrefix(cq.GetName(), "cq-"),
+				"namespace": "gpu-pool",
+			},
+			"spec": map[string]interface{}{"clusterQueue": cq.GetName()},
+		}})
 	}
 	for i := range w.batchJobs {
 		k8sObjs = append(k8sObjs, &w.batchJobs[i])
@@ -575,6 +685,10 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 	}}
 	dynObjs = append(dynObjs, pg)
 	for _, p := range w.pg {
+		// demo 里可能已经有同名 PodGroup（现在每个作业都自带一个），不能重复塞。
+		if p.GetName() == pg.GetName() && p.GetNamespace() == pg.GetNamespace() {
+			continue
+		}
 		dynObjs = append(dynObjs, p)
 	}
 	for _, wl := range w.workloads {
@@ -588,6 +702,8 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 		gvrQueue:                 "QueueList",
 		gvrVcJob:                 "JobList",
 		gvrPodGroup:              "PodGroupList",
+		gvrClusterQueue:          "ClusterQueueList",
+		gvrLocalQueue:            "LocalQueueList",
 		gvrWorkloadCandidates[0]: "WorkloadList",
 	}, dynObjs...)
 	return &cluster{cs: cs, dyn: dyn}
@@ -683,7 +799,10 @@ func TestLocalBaselineScenario(t *testing.T) {
 	for i := range frozenWorld.jobs {
 		if frozenWorld.jobs[i].name == "affinity-miss" {
 			frozenWorld.jobs[i].queue = "dept-d"
-			_ = unstructured.SetNestedField(frozenWorld.jobs[i].raw.Object, "dept-d", "spec", "queue")
+			_ = unstructured.SetNestedField(frozenWorld.jobs[i].pg.Object, "dept-d", "spec", "queue")
+			// 作业的队列归属读的是 Kueue 的 label（lq-<queue>），只改 PodGroup 不够——
+			// 真实环境下把作业挪到别的队列，就是换这个 label。
+			frozenWorld.batchJobs[i].Labels["kueue.x-k8s.io/queue-name"] = "lq-dept-d"
 		}
 	}
 	frozenApp := newApp(frozenWorld.build(t, "dept-d"))

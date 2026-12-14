@@ -61,9 +61,13 @@ Windows 也行，是新环境「先确认代码没问题」的第一道关口。
 - **加卡/减卡**：改 `deploy/fake-gpu/daemonset.yaml` 的 `--count=`，同一节点重启该 Pod 即生效
   （kubelet 会更新 allocatable，不会漂移）。
 - **加节点**：改 `deploy/kind/cluster.yaml` 的 nodes 列表，注意同步 `topology.zone` / `network.class`
-  和集群总卡数；`Σcapability ≤ 总卡数` 这条约束要重新核一遍。
-- **改队列配额**：`deploy/queues.yaml` 里只改 `capability`（这就是配额）；改完 `kubectl apply`，
-  Volcano 下一轮 session 生效（约 1s），已在跑的作业不会被立刻驱逐。
+  和集群总卡数；`ΣnominalQuota ≤ 总卡数` 这条约束要重新核一遍。
+- **改队列配额**：配额的真身在 `deploy/kueue/10-resource-flavor-and-cq.yaml` 的 `nominalQuota`
+  （gpu/cpu/memory 三样一起改，cpu=配额×4、memory=配额×16Gi），`deploy/queues.yaml` 的 `capability`
+  要同步成同一个数（只作落地上限）。改完 `kubectl apply` 两个文件，Kueue 立即按新额度判准入，
+  已在跑的作业不会被立刻驱逐；两层数字不一致时控制台会出告警。
+- **临时冻结队列**：控制台按钮会把 Volcano `Queue` 置 Closed，同时把对应 ClusterQueue 的
+  `spec.stopPolicy` 置 `Hold`（解除冻结回 `None`）——只动一层等于只关了一半的门。
 - **改插件权重**：`deploy/volcano/scheduler-configmap.yaml` 的 `zoneaware.zoneWeight/networkWeight`，
   改完 `kubectl -n volcano-system rollout restart deploy/volcano-scheduler`。
 - **改 TDM 时间窗**：同上的 tdm 段（`HH:MM-HH:MM`），改完需重启 scheduler；`scripts/tdm.sh` 里的
@@ -72,8 +76,9 @@ Windows 也行，是新环境「先确认代码没问题」的第一道关口。
 ## 5. 安全与权限
 
 - 控制台以**本地进程 + kubeconfig** 方式运行，权限等于该 kubeconfig 的用户（kind 默认 cluster-admin）。
-  要上生产，最小权限清单为：`get/list/watch` nodes/pods/events/queues/podgroups/vcjobs/workloads，
-  外加 `patch` podgroups/vcjobs/queues 与 `delete` pods（仅这三个写操作对应 G 段功能）。
+  要上生产，最小权限清单为：`get/list/watch` nodes/pods/events/queues/podgroups/vcjobs/jobs/workloads/
+  clusterqueues/localqueues，外加 `create` podgroups/jobs（提交作业）、`patch` podgroups/jobs/queues/
+  clusterqueues（置顶、冻结、改配额）与 `delete` pods（驱逐）。
 - 控制台没有登录与会话（作业明确不要求）；暴露到公网前必须加反向代理鉴权。
 - 演示用的 `busybox` 镜像与 `sleep 86400` 是为"任务真跑起来"服务的，不带任何业务逻辑。
 

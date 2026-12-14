@@ -1,31 +1,47 @@
 # 场景 C：配额硬上限。dept-a 的 capability=8，基线里已经用满 8 卡（train-llm-01 6 + infer-rag-02 2）。
 # 再提交一个 8 卡任务，只会排队，且不影响 dept-b / dept-c / dept-d 的运行。
-apiVersion: batch.volcano.sh/v1alpha1
-kind: Job
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
 metadata:
+  labels:
+    volcano.sh/job-name: train-multimodal
   name: train-multimodal
   namespace: gpu-pool
 spec:
-  schedulerName: volcano
-  queue: dept-a
-  minAvailable: 2
+  minMember: 2
   priorityClassName: gpu-normal
-  tasks:
-    - name: worker
-      replicas: 2
-      template:
-        metadata:
-          annotations:
-            scheduler.zoneaware.volcano.sh/preferred-zone: az1
-            scheduler.zoneaware.volcano.sh/preferred-network: rdma
-        spec:
-          restartPolicy: OnFailure
-          containers:
-            - name: worker
-              image: busybox:1.36
-              command: ["sh", "-c", "echo train-multimodal running; sleep 86400"]
-              resources:
-                limits:
-                  cpu: 200m
-                  memory: 128Mi
-                  nvidia.com/gpu: 4
+  queue: dept-a
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: lq-dept-a
+  name: train-multimodal
+  namespace: gpu-pool
+spec:
+  backoffLimit: 0
+  completions: 2
+  parallelism: 2
+  suspend: true
+  template:
+    metadata:
+      annotations:
+        scheduler.zoneaware.volcano.sh/preferred-network: rdma
+        scheduler.zoneaware.volcano.sh/preferred-zone: az1
+        scheduling.k8s.io/group-name: train-multimodal
+    spec:
+      containers:
+      - command:
+        - sh
+        - -c
+        - echo train-multimodal running; sleep 86400
+        image: busybox:1.36
+        name: worker
+        resources:
+          limits:
+            cpu: 200m
+            memory: 128Mi
+            nvidia.com/gpu: 4
+      restartPolicy: OnFailure
+      schedulerName: volcano

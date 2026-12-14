@@ -85,24 +85,30 @@ kubectl --kubeconfig "$KC" -n volcano-system logs deploy/volcano-scheduler --tai
 
 ## C · 4 个队列、配额 8/4/6/4、超额只排队 【✅ 实机】
 
-**实现**：`deploy/queues.yaml`（`capability` 就是配额 + `reclaimable: true` + `weight: 1`，没有第二层保底）。
-基线负载让 dept-a 正好用满 8 卡，然后提交一个 8 卡新作业。
+**实现**：配额的真身在 Kueue（`deploy/kueue/10-resource-flavor-and-cq.yaml` 的 `nominalQuota` 8/4/6/4，
+带 cohort `gpu-cohort`），Volcano `deploy/queues.yaml` 的 `capability` 同步成同值、只作落地上限
+（`reclaimable: true` + `weight: 1`，没有第二层保底）。基线负载让 dept-a 用满 8 卡，再提交一个 8 卡新作业。
 
 **验证**
 ```bash
 bash scripts/demo.sh c
-kubectl --kubeconfig "$KC" get queue dept-a          # allocated 8 / capability 8
-kubectl --kubeconfig "$KC" -n gpu-pool get vcjob     # train-multimodal Pending，其余 Running 不变
-kubectl --kubeconfig "$KC" -n gpu-pool get podgroup train-multimodal -o yaml | grep -A6 conditions
-# 期望：Unschedulable，message 指向队列资源不足
+kubectl --kubeconfig "$KC" get clusterqueue cq-dept-a          # nominalQuota 8，flavorsReservation 8
+kubectl --kubeconfig "$KC" -n gpu-pool get workloads            # 新作业停在 WaitingForQuota / PENDING
+kubectl --kubeconfig "$KC" -n gpu-pool get job train-multimodal -o jsonpath='{.spec.suspend}'   # true：Pod 没被创建
 ```
 
-**边界**：`capability` 不是"预留"，别的队列空闲时本队列可以借到 capability 上沿（D 段）；
-真正拦住它的是"集群还有没有空闲卡"或"capability 到顶"，两者在控制台里是不同原因。
+**边界**：`nominalQuota` 不是"预留"，cohort 里别人空着时本队列可以**借**到配额以上（D 段，
+`borrowWithinCohort=LowerPriority`）；真正拦住新作业的是"Kueue 拿不到配额"或"Volcano 凑不齐 gang"，
+两者在控制台里是不同原因（`quota` vs `gang` / `admitted`）。
 
 ---
 
-## D · 借用与回收的完整往返 【✅ 实机】
+## D · 借用与回收的完整往返 【🟡 借用已实机 / 回收待复测】
+
+> 本节记录的是**改造前**（配额住在 Volcano `capability` 上）的实机往返，事实仍成立。
+> 改为「Kueue 管准入」之后，借用的**裁决权**移到了 cohort（`borrowWithinCohort=LowerPriority`），
+> 回收走 `reclaimWithinCohort=LowerPriority`；`deploy/demo/06/07` 已转成 `PodGroup + batch Job`，
+> 但要按 cohort 口径重跑一遍才算新的实机证据。在那之前，本节按"借用已复现、回收待复测"记账。
 
 **实现**（`deploy/demo/06-d-borrow-base.yaml` → `07-reclaim.yaml`）
 1. 铺满 24 卡：`d-a-train` 8（dept-a 满）+ `d-b-gang` 4（dept-b 满）+ `d-c-base` 2 + `d-c-borrow` 4（dept-c = 6，

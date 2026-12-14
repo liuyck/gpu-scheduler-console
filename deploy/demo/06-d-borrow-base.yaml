@@ -10,134 +10,224 @@
 #
 # 注：dept-c 这 6 卡是「填满自己配额 + 借用别人的空位」两段：本段不区分谁借给谁——
 # Volcano 也不记录来源，控制台按「超出自己 capability 的部分才算借用」展示。
-apiVersion: batch.volcano.sh/v1alpha1
-kind: Job
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
 metadata:
+  labels:
+    volcano.sh/job-name: d-a-train
   name: d-a-train
   namespace: gpu-pool
 spec:
-  schedulerName: volcano
-  queue: dept-a
-  minAvailable: 1
+  minMember: 1
   priorityClassName: gpu-normal
-  tasks:
-    - name: worker
-      replicas: 1
-      template:
-        spec:
-          restartPolicy: OnFailure
-          containers:
-            - name: worker
-              image: busybox:1.36
-              command: ["sh", "-c", "sleep 86400"]
-              resources:
-                limits:
-                  cpu: 200m
-                  memory: 256Mi
-                  nvidia.com/gpu: 8
+  queue: dept-a
 ---
-apiVersion: batch.volcano.sh/v1alpha1
+apiVersion: batch/v1
 kind: Job
 metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: lq-dept-a
+  name: d-a-train
+  namespace: gpu-pool
+spec:
+  backoffLimit: 0
+  completions: 1
+  parallelism: 1
+  suspend: true
+  template:
+    metadata:
+      annotations:
+        scheduling.k8s.io/group-name: d-a-train
+    spec:
+      containers:
+      - command:
+        - sh
+        - -c
+        - sleep 86400
+        image: busybox:1.36
+        name: worker
+        resources:
+          limits:
+            cpu: 200m
+            memory: 256Mi
+            nvidia.com/gpu: 8
+      restartPolicy: OnFailure
+      schedulerName: volcano
+---
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
+metadata:
+  labels:
+    volcano.sh/job-name: d-b-gang
   name: d-b-gang
   namespace: gpu-pool
 spec:
-  schedulerName: volcano
-  queue: dept-b
-  minAvailable: 4
+  minMember: 4
   priorityClassName: gpu-normal
-  tasks:
-    - name: worker
-      replicas: 4
-      template:
-        spec:
-          restartPolicy: OnFailure
-          containers:
-            - name: worker
-              image: busybox:1.36
-              command: ["sh", "-c", "sleep 86400"]
-              resources:
-                limits:
-                  cpu: 100m
-                  memory: 64Mi
-                  nvidia.com/gpu: 1
+  queue: dept-b
 ---
-apiVersion: batch.volcano.sh/v1alpha1
+apiVersion: batch/v1
 kind: Job
 metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: lq-dept-b
+  name: d-b-gang
+  namespace: gpu-pool
+spec:
+  backoffLimit: 0
+  completions: 4
+  parallelism: 4
+  suspend: true
+  template:
+    metadata:
+      annotations:
+        scheduling.k8s.io/group-name: d-b-gang
+    spec:
+      containers:
+      - command:
+        - sh
+        - -c
+        - sleep 86400
+        image: busybox:1.36
+        name: worker
+        resources:
+          limits:
+            cpu: 100m
+            memory: 64Mi
+            nvidia.com/gpu: 1
+      restartPolicy: OnFailure
+      schedulerName: volcano
+---
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
+metadata:
+  labels:
+    volcano.sh/job-name: d-c-base
   name: d-c-base
   namespace: gpu-pool
 spec:
-  schedulerName: volcano
-  queue: dept-c
-  minAvailable: 1
+  minMember: 1
   priorityClassName: gpu-normal
-  tasks:
-    - name: worker
-      replicas: 1
-      template:
-        spec:
-          restartPolicy: OnFailure
-          containers:
-            - name: worker
-              image: busybox:1.36
-              command: ["sh", "-c", "sleep 86400"]
-              resources:
-                limits:
-                  cpu: 100m
-                  memory: 128Mi
-                  nvidia.com/gpu: 2
+  queue: dept-c
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: lq-dept-c
+  name: d-c-base
+  namespace: gpu-pool
+spec:
+  backoffLimit: 0
+  completions: 1
+  parallelism: 1
+  suspend: true
+  template:
+    metadata:
+      annotations:
+        scheduling.k8s.io/group-name: d-c-base
+    spec:
+      containers:
+      - command:
+        - sh
+        - -c
+        - sleep 86400
+        image: busybox:1.36
+        name: worker
+        resources:
+          limits:
+            cpu: 100m
+            memory: 128Mi
+            nvidia.com/gpu: 2
+      restartPolicy: OnFailure
+      schedulerName: volcano
 ---
 # dept-c 已有 2 卡，自己的 capability 是 6，再要 4 卡正好占到配额上限；
 # 集群这 4 卡的物理位置来自别的队列此刻没用满的部分，这就是"借"。
-apiVersion: batch.volcano.sh/v1alpha1
-kind: Job
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
 metadata:
+  labels:
+    volcano.sh/job-name: d-c-borrow
   name: d-c-borrow
   namespace: gpu-pool
 spec:
-  schedulerName: volcano
-  queue: dept-c
-  minAvailable: 4
+  minMember: 4
   priorityClassName: gpu-low
-  tasks:
-    - name: worker
-      replicas: 4
-      template:
-        spec:
-          restartPolicy: OnFailure
-          containers:
-            - name: worker
-              image: busybox:1.36
-              command: ["sh", "-c", "sleep 86400"]
-              resources:
-                limits:
-                  cpu: 100m
-                  memory: 64Mi
-                  nvidia.com/gpu: 1
+  queue: dept-c
 ---
-apiVersion: batch.volcano.sh/v1alpha1
+apiVersion: batch/v1
 kind: Job
 metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: lq-dept-c
+  name: d-c-borrow
+  namespace: gpu-pool
+spec:
+  backoffLimit: 0
+  completions: 4
+  parallelism: 4
+  suspend: true
+  template:
+    metadata:
+      annotations:
+        scheduling.k8s.io/group-name: d-c-borrow
+    spec:
+      containers:
+      - command:
+        - sh
+        - -c
+        - sleep 86400
+        image: busybox:1.36
+        name: worker
+        resources:
+          limits:
+            cpu: 100m
+            memory: 64Mi
+            nvidia.com/gpu: 1
+      restartPolicy: OnFailure
+      schedulerName: volcano
+---
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
+metadata:
+  labels:
+    volcano.sh/job-name: d-platform
   name: d-platform
   namespace: gpu-pool
 spec:
-  schedulerName: volcano
-  queue: default
-  minAvailable: 6
+  minMember: 6
   priorityClassName: gpu-low
-  tasks:
-    - name: worker
-      replicas: 6
-      template:
-        spec:
-          restartPolicy: OnFailure
-          containers:
-            - name: worker
-              image: busybox:1.36
-              command: ["sh", "-c", "sleep 86400"]
-              resources:
-                limits:
-                  cpu: 100m
-                  memory: 64Mi
-                  nvidia.com/gpu: 1
+  queue: default
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: lq-default
+  name: d-platform
+  namespace: gpu-pool
+spec:
+  backoffLimit: 0
+  completions: 6
+  parallelism: 6
+  suspend: true
+  template:
+    metadata:
+      annotations:
+        scheduling.k8s.io/group-name: d-platform
+    spec:
+      containers:
+      - command:
+        - sh
+        - -c
+        - sleep 86400
+        image: busybox:1.36
+        name: worker
+        resources:
+          limits:
+            cpu: 100m
+            memory: 64Mi
+            nvidia.com/gpu: 1
+      restartPolicy: OnFailure
+      schedulerName: volcano

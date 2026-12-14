@@ -6,28 +6,46 @@
 # 对照实验（现场可以顺手做）：
 #   kubectl -n gpu-pool patch vcjob ocr-batch-01 --type=merge -p '{"spec":{"minAvailable":2}}'
 #   → 立刻能起 2 个 Pod。这就证明 gang 判定是 minAvailable 驱动的真实行为，不是前端画的。
-apiVersion: batch.volcano.sh/v1alpha1
-kind: Job
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
 metadata:
+  labels:
+    volcano.sh/job-name: ocr-batch-01
   name: ocr-batch-01
   namespace: gpu-pool
 spec:
-  schedulerName: volcano
-  queue: dept-c
-  minAvailable: 4
+  minMember: 4
   priorityClassName: gpu-low
-  tasks:
-    - name: worker
-      replicas: 4
-      template:
-        spec:
-          restartPolicy: OnFailure
-          containers:
-            - name: worker
-              image: busybox:1.36
-              command: ["sh", "-c", "echo ocr-batch-01 running; sleep 86400"]
-              resources:
-                limits:
-                  cpu: 100m
-                  memory: 64Mi
-                  nvidia.com/gpu: 1
+  queue: dept-c
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: lq-dept-c
+  name: ocr-batch-01
+  namespace: gpu-pool
+spec:
+  backoffLimit: 0
+  completions: 4
+  parallelism: 4
+  suspend: true
+  template:
+    metadata:
+      annotations:
+        scheduling.k8s.io/group-name: ocr-batch-01
+    spec:
+      containers:
+      - command:
+        - sh
+        - -c
+        - echo ocr-batch-01 running; sleep 86400
+        image: busybox:1.36
+        name: worker
+        resources:
+          limits:
+            cpu: 100m
+            memory: 64Mi
+            nvidia.com/gpu: 1
+      restartPolicy: OnFailure
+      schedulerName: volcano

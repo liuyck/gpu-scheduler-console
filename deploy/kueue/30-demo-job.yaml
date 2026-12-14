@@ -1,16 +1,31 @@
 # 模块 J 演示：Kueue 管准入 + Volcano 管放置，两个调度器各管一段。
 #
 # 责任链：
-#   Job(suspend=true) ──► Kueue 生成 Workload ──► ClusterQueue 扣 8 卡配额
+#   Job(suspend=true) ──► Kueue 生成 Workload ──► ClusterQueue 扣配额（4 Pod × 2 卡 = 8 卡）
 #                              │ admitted 后把 Job 的 suspend 改回 false
 #                              ▼
-#                        Pod 被创建（schedulerName=volcano，带 group-name 注解）
+#                        Pod 被创建（schedulerName=volcano，带 scheduling.k8s.io/group-name 注解）
 #                              ▼
-#                        VolcanoPodGroup 控制器建 PodGroup(minMember=4)
+#                        与同名 PodGroup（minMember=4）会合成一个 gang
 #                              ▼
 #                        Volcano gang 判定：4 个 Pod 能同时放下才一起放
 #
 # 观测命令见 docs/04-kueue-and-tdm.md。
+#
+# 注意 PodGroup 必须写在 Job 前面：Job 一旦被准入，Pod 会立刻出现，
+# 那时若 PodGroup 还不存在，Volcano 会自己补一个 podgroup-<uid>，gang 语义就对不上了。
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
+metadata:
+  name: kueue-infer-4p
+  namespace: gpu-pool
+  labels:
+    volcano.sh/job-name: kueue-infer-4p
+spec:
+  minMember: 4
+  queue: dept-a
+  priorityClassName: gpu-normal
+---
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -18,7 +33,7 @@ metadata:
   namespace: gpu-pool
   labels:
     # 这一行是「交给 Kueue 管」的开关，去掉它 Job 就绕过准入直接进 Volcano
-    kueue.x-k8s.io/queue-name: lq-team-a
+    kueue.x-k8s.io/queue-name: lq-dept-a
 spec:
   suspend: true
   parallelism: 4
@@ -27,9 +42,8 @@ spec:
   template:
     metadata:
       annotations:
-        # 让 Volcano 把 4 个 Pod 当成一个 gang 来放
-        scheduling.volcano.sh/group-name: kueue-infer-4p
-        scheduling.volcano.sh/group-min-member: "4"
+        # 让 Volcano 把这 4 个 Pod 与上面的 PodGroup 会合成一个 gang
+        scheduling.k8s.io/group-name: kueue-infer-4p
         scheduler.zoneaware.volcano.sh/preferred-zone: az1
         scheduler.zoneaware.volcano.sh/preferred-network: rdma
     spec:

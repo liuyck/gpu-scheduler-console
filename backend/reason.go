@@ -18,6 +18,7 @@ const (
 	ReasonWaiting   = "waiting"
 	ReasonRunning   = "running"
 	ReasonSuspend   = "suspend"   // Kueue 侧未准入 / 作业 suspend，Pod 还没被创建
+	ReasonAdmitted  = "admitted"  // Kueue 已准入、Pod 已创建，卡在 Volcano 落地（gang 凑不齐）
 	ReasonOrphan    = "orphan"    // 只有 PodGroup，找不到宿主 Job，字段无法反算
 	ReasonFailed    = "failed"    // 终态：作业已失败，不该再按「资源等待」解释
 	ReasonSucceeded = "succeeded" // 终态：作业已完成
@@ -38,6 +39,7 @@ var reasonLabels = map[string]string{
 	ReasonWaiting:   "资源等待",
 	ReasonRunning:   "已调度",
 	ReasonSuspend:   "Kueue 准入等待",
+	ReasonAdmitted:  "已准入待落地",
 	ReasonOrphan:    "无宿主 PodGroup",
 	ReasonFailed:    "已失败",
 	ReasonSucceeded: "已完成",
@@ -76,12 +78,22 @@ func explainInner(job jobInfo, s *snapshot) reasonResult {
 
 	// 0.1 Kueue 管控的 batch Job 处于 suspend：Pod 根本还没被创建，
 	// 这时去归因到 gang / 配额都是在解释一个不存在的调度过程。
-	if job.Kind == "Job" && job.Phase == "Pending" && len(job.Pods) == 0 {
+	// 判据用 spec.suspend 而不是「Pod 数为 0」：准入刚放行、Pod 还没被 Job 控制器创建的几百毫秒里，
+	// suspend 已经为 false，两种状态得分开说，否则页面会谎称「还在等准入」。
+	if job.Kind == "Job" && len(job.Pods) == 0 && (job.Suspended || job.Phase == "Pending") {
 		res.Code = ReasonSuspend
-		res.Detail = fmt.Sprintf("作业 %s 处于 suspend，Pod 尚未创建：等 Kueue 把 Workload 准入（QuotaReserved）后才会放开", job.Name)
+		if job.Admitted {
+			res.Detail = fmt.Sprintf("作业 %s 已通过 Kueue 准入，Pod 正在创建", job.Name)
+		} else {
+			res.Detail = fmt.Sprintf("作业 %s 处于 suspend，Pod 尚未创建：等 Kueue 把 Workload 准入（QuotaReserved）后才会放开", job.Name)
+		}
+		if ok && q.Capability > 0 {
+			res.Evidence = append(res.Evidence, fmt.Sprintf("队列 %s 的准入配额 %d 张（Kueue %s.nominalQuota），已预留 %d 张",
+				q.Name, q.Capability, cqName(q.Name), q.QuotaReserved))
+		}
 		res.Evidence = append(res.Evidence,
-			fmt.Sprintf("batch Job %s/%s：phase=%s，已有 Pod 0 个", job.Namespace, job.Name, job.Phase),
-			"Kueue 的准入单位是 Workload，不是 Volcano 的 PodGroup；准入前 Volcano 侧没有可调度的 Pod",
+			fmt.Sprintf("batch Job %s/%s：suspend=%v phase=%s，已有 Pod 0 个", job.Namespace, job.Name, job.Suspended, job.Phase),
+			"Kueue 的准入单位是 Workload；准入前 Job 保持 suspend，Volcano 侧没有可调度的 Pod",
 		)
 		// 第三轮 D6：Kueue 拒绝的真实原因（例：ExceedsMaxQuota 16 > 8）就在 Workload 的 condition 里，
 		// 之前只展示「Kueue 准入等待」，把最关键的数字丢了。这里把原文带上。
@@ -203,6 +215,20 @@ func explainInner(job jobInfo, s *snapshot) reasonResult {
 			fmt.Sprintf("gang 要求 %d 个 Pod 同时可放置，当前可放置上限 %d", minMember, capacity),
 			freeNodesBrief(s),
 		)
+		return res
+	}
+
+	// 3.5 已经通过 Kueue 准入、Pod 也建出来了，只是 Volcano 没凑齐 gang。
+	// 这时候配额早就批下来了，再报「配额不足」是把准入和落地两件事混成一件：
+	// 现场（第四次实测）出现过 Workload Admitted、8 个 Pod 全 Pending，页面却说「capability=4 放不下 8 张」。
+	if job.Admitted && job.Running < job.MinMember {
+		res.Code = ReasonAdmitted
+		res.Detail = fmt.Sprintf("已通过 Kueue 准入（配额已预留），Pod 已创建 %d 个但还没凑齐 gang（minMember=%d）：卡在 Volcano 落地，等节点腾出满足约束的整组卡",
+			job.Running+job.Pending, job.MinMember)
+		res.Evidence = append(res.Evidence,
+			fmt.Sprintf("Workload 已 Admitted，batch Job suspend=%v", job.Suspended),
+			fmt.Sprintf("running=%d / pending=%d / minMember=%d", job.Running, job.Pending, job.MinMember),
+			"准入与落地是两层：Kueue 决定「能不能进」，Volcano 决定「落到哪张卡上」")
 		return res
 	}
 

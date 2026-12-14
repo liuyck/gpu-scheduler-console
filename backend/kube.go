@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -26,7 +27,19 @@ var (
 	gvrVcJob    = schema.GroupVersionResource{Group: "batch.volcano.sh", Version: "v1alpha1", Resource: "jobs"}
 	gvrPodGroup = schema.GroupVersionResource{Group: "scheduling.volcano.sh", Version: "v1beta1", Resource: "podgroups"}
 	gvrQueue    = schema.GroupVersionResource{Group: "scheduling.volcano.sh", Version: "v1beta1", Resource: "queues"}
+	// 作业对象是普通 batch/v1 Job（suspend=true），Kueue 的 in-tree 集成不认 vcjob。
+	gvrBatchJob = schema.GroupVersionResource{Group: "batch", Version: "v1", Resource: "jobs"}
+	// 配额的真身在 Kueue：ClusterQueue.nominalQuota 才是准入闸门。
+	// Volcano Queue 的 capability 只是落地侧的上限，两处同名同值，由控制台同步写。
+	gvrClusterQueue = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "clusterqueues"}
+	gvrLocalQueue   = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "localqueues"}
 )
+
+// cqName / lqName 是「一个部门队列」在 Kueue 侧的两个对象名。
+// 约定成 <前缀>-<队列名>，控制台就不必再维护一张映射表；
+// 队列表的 cap 一律以 cq-<queue> 的 nominalQuota 为准，Volcano 侧只作落地上限。
+func cqName(queue string) string { return "cq-" + queue }
+func lqName(queue string) string { return "lq-" + queue }
 
 // Kueue 的 Workload 在 v0.6+/v0.9+ 只 served v1beta2（v1beta1 已从 CRD 里删掉）。
 // 早期版本把版本号写死成 v1beta1，结果在真实集群上 List 直接报错被静默吞掉，
@@ -99,11 +112,16 @@ func (n nodeInfo) freeGPU() int64 {
 }
 
 type jobInfo struct {
-	Name          string
-	Namespace     string
-	Queue         string
-	Phase         string
-	Kind          string // VolcanoJob / Job / PodGroup
+	Name      string
+	Namespace string
+	Queue     string
+	Phase     string
+	Kind      string // VolcanoJob / Job / PodGroup
+	// Suspended 来自 batch Job 的 spec.suspend。Kueue 未准入时它为 true，Pod 根本不存在：
+	// 这是「排队」和「调度不上」的分界线，必须在模型里显式带上，不能靠「Pod 数为 0」猜。
+	Suspended     bool
+	Admitted      bool   // Kueue Workload 已准入（QuotaReserved/Admitted 条件为 True）
+	AdmissionNote string // 未准入时 Workload condition 的原文，页面直接展示
 	Orphan        bool   // Kind=PodGroup 且没有宿主 Job：字段无法反算，界面上必须显式标注
 	PodGroup      string // 归属的 PodGroup 名（真实集群里是 "<job>-<uid>" 或 "podgroup-<uid>"）
 	Priority      int64
@@ -129,8 +147,8 @@ type jobInfo struct {
 type queueInfo struct {
 	Name string
 	Dept string
-	// Capability 是这个队列的配额度（硬上限，含借来的卡）。本项目不用 spec.guarantee：
-	// 配额只有一个数字，平台侧的卡靠 Σcapability ≤ 集群总卡数 + reclaimable 来控制。
+	// Capability 是这个队列的配额（张卡）。真身是 Kueue ClusterQueue 的 nominalQuota——
+	// 准入由它把关；Volcano Queue 上同名同值的 capability 只是落地侧上限。
 	Capability  int64
 	Allocated   int64
 	Deserved    int64
@@ -140,6 +158,23 @@ type queueInfo struct {
 	Pending     int64
 	Running     int64
 	Inqueue     int64
+	// 以下三个来自 Kueue ClusterQueue.status，用于区分「准入排队」与「落地排队」。
+	QuotaReserved int64 // flavorsReservation.total：已准入并预留的卡
+	QuotaBorrowed int64 // flavorsReservation.borrowed：其中借来的部分
+	Admitted      int64 // admittedWorkloads
+	AdmitPending  int64 // pendingWorkloads：还在等准入的作业数
+}
+
+// clusterQueueInfo 是 Kueue ClusterQueue 的读数。配额以它为准，
+// 页面上的「配额 / 已用 / 借入」都可以直接落到这几个数字上。
+type clusterQueueInfo struct {
+	Name     string
+	Nominal  int64
+	Reserved int64
+	Borrowed int64
+	Admitted int64
+	Pending  int64
+	Cohort   string
 }
 
 type podSnapshot struct {
@@ -174,6 +209,7 @@ type snapshot struct {
 	Queues         []queueInfo
 	Pods           []podSnapshot
 	Workloads      []workloadInfo
+	ClusterQueues  []clusterQueueInfo
 	WorkloadAPIVer string
 	SchedulerVer   string
 	SchedulerPods  []string
@@ -267,6 +303,8 @@ func (c *cluster) snapshot(ctx context.Context) (*snapshot, error) {
 		})
 	}
 
+	// 顺序有依赖：ClusterQueue 先读，队列视图才能用 nominalQuota 覆盖 Volcano 的 capability。
+	c.loadClusterQueues(ctx, s)
 	c.loadQueues(ctx, s)
 	// batch/v1 Job 必须在 PodGroup 之前加载：Kueue 管控的作业是普通 batch Job，
 	// 它的 PodGroup 由 volcano podgroup controller 生成（名 podgroup-<uid>）。
@@ -321,9 +359,26 @@ func (c *cluster) loadBatchJobs(ctx context.Context, s *snapshot) {
 			CreatedAt:   it.CreationTimestamp.Time,
 			Annotations: it.Annotations,
 		}
-		// Kueue 的 LocalQueue 不是 Volcano 的 Queue，但 Volcano 侧真正生效的是
-		// Pod 上的 volcano.sh/queue-name 注解；作业层这里两处都读，便于对账。
+		if it.Spec.Suspend != nil {
+			j.Suspended = *it.Spec.Suspend
+		}
+		// 亲和/节点约束必须从 Pod 模板读：batch Job 没有 vcjob 那种 tasks.template 层级，
+		// 漏了这三行，「亲和性不满足」会被误报成「资源等待」——原因分类器读不到约束就无从判断。
+		ps := it.Spec.Template.Spec
+		if len(ps.NodeSelector) > 0 {
+			j.Selector = &metav1.LabelSelector{MatchLabels: ps.NodeSelector}
+		}
+		j.Affinity = ps.Affinity
+		// tolerations 与 jobInfo.Taints 不是同一种东西（前者表达「我能容忍」，后者是节点上的污点），
+		// 这里不做字段映射：容量判断只需要亲和/选择器，容忍度缺失最多让候选节点偏保守（少算不算多算）。
+		// Kueue 的 LocalQueue 不是 Volcano 的 Queue：作业上是 label kueue.x-k8s.io/queue-name=lq-dept-a，
+		// 页面要显示的是业务队列名 dept-a，所以去掉 lq- 前缀。注解里若直接写了 Volcano 队列名优先用它。
 		j.Queue = it.Annotations["volcano.sh/queue-name"]
+		if j.Queue == "" {
+			if lq := it.Labels["kueue.x-k8s.io/queue-name"]; lq != "" {
+				j.Queue = strings.TrimPrefix(lq, "lq-")
+			}
+		}
 		if j.Queue == "" {
 			j.Queue = it.Annotations["kueue.x-k8s.io/queue-name"]
 		}
@@ -345,10 +400,90 @@ func batchJobPhase(st batchv1.JobStatus) string {
 			return "Pending"
 		}
 	}
-	if st.Active > 0 {
+	// 注意用 ready 而不是 active：Kubernetes 的 status.active 只表示「Pod 对象已创建」，
+	// 刚被 Volcano 接手、还卡在 gang 里等的 Pod 也算 active。用 active 判 Running，页面会把
+	// 8 个 Pending 的 Pod 显示成「已调度」，正好把 gang 归因整段绕过去。
+	if st.Ready != nil && *st.Ready > 0 {
 		return "Running"
 	}
 	return "Pending"
+}
+
+func (c *cluster) loadClusterQueues(ctx context.Context, s *snapshot) {
+	list, err := c.dyn.Resource(gvrClusterQueue).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		// 没装 Kueue 不是错误，但要显式说出来：这时队列表只能退回 Volcano 的 capability，
+		// 「准入在 Kueue」这句话在集群侧就不成立了，页面不能假装一切正常。
+		s.Problems = append(s.Problems, "读取 Kueue ClusterQueue 失败（准入层不可见）: "+err.Error())
+		return
+	}
+	for _, item := range list.Items {
+		cq := clusterQueueInfo{Name: item.GetName()}
+		cq.Cohort, _, _ = unstructured.NestedString(item.Object, "spec", "cohortName")
+		// nominalQuota 埋在 resourceGroups[].flavors[].resources[] 里，取 nvidia.com/gpu 那一项。
+		if groups, ok, _ := unstructured.NestedSlice(item.Object, "spec", "resourceGroups"); ok {
+			for _, raw := range groups {
+				gm, ok := raw.(map[string]interface{})
+				if !ok {
+					continue
+				}
+				flavors, _, _ := unstructured.NestedSlice(gm, "flavors")
+				for _, fr := range flavors {
+					fm, ok := fr.(map[string]interface{})
+					if !ok {
+						continue
+					}
+					res, _, _ := unstructured.NestedSlice(fm, "resources")
+					for _, rr := range res {
+						rm, ok := rr.(map[string]interface{})
+						if !ok {
+							continue
+						}
+						if name, _, _ := unstructured.NestedString(rm, "name"); name != gpuResource {
+							continue
+						}
+						cq.Nominal += nestedInt64(rm, "nominalQuota")
+					}
+				}
+			}
+		}
+		// status 里两套读数：flavorsReservation 是「已准入并预留」，flavorsUsage 是「实际占用」。
+		// 准入层的账看 reservation —— 这正是 Kueue 扣配额的那一刻。
+		if rs, ok, _ := unstructured.NestedSlice(item.Object, "status", "flavorsReservation"); ok {
+			for _, raw := range rs {
+				m, ok := raw.(map[string]interface{})
+				if !ok {
+					continue
+				}
+				res, _, _ := unstructured.NestedSlice(m, "resources")
+				for _, rr := range res {
+					rm, ok := rr.(map[string]interface{})
+					if !ok {
+						continue
+					}
+					if name, _, _ := unstructured.NestedString(rm, "name"); name != gpuResource {
+						continue
+					}
+					cq.Reserved += nestedInt64(rm, "total")
+					cq.Borrowed += nestedInt64(rm, "borrowed")
+				}
+			}
+		}
+		cq.Admitted = nestedInt64(item.Object, "status", "admittedWorkloads")
+		cq.Pending = nestedInt64(item.Object, "status", "pendingWorkloads")
+		s.ClusterQueues = append(s.ClusterQueues, cq)
+	}
+	sort.Slice(s.ClusterQueues, func(i, j int) bool { return s.ClusterQueues[i].Name < s.ClusterQueues[j].Name })
+}
+
+// clusterQueueByName 供队列视图做「配额以 Kueue 为准」的覆盖。
+func (s *snapshot) clusterQueueByName(name string) *clusterQueueInfo {
+	for i := range s.ClusterQueues {
+		if s.ClusterQueues[i].Name == name {
+			return &s.ClusterQueues[i]
+		}
+	}
+	return nil
 }
 
 func (c *cluster) loadQueues(ctx context.Context, s *snapshot) {
@@ -358,7 +493,22 @@ func (c *cluster) loadQueues(ctx context.Context, s *snapshot) {
 		return
 	}
 	for _, item := range list.Items {
-		s.Queues = append(s.Queues, parseQueue(&item))
+		q := parseQueue(&item)
+		// 配额真身在 Kueue：只要 cq-<queue> 存在，就以它的 nominalQuota 为准，
+		// Volcano 的 capability 只是落地侧上限（两者由控制台同步写入，出现不一致时页面报出来）。
+		if cq := s.clusterQueueByName(cqName(q.Name)); cq != nil {
+			if cq.Nominal != q.Capability {
+				s.Problems = append(s.Problems, fmt.Sprintf(
+					"队列 %s 的配额在两层不一致：Kueue nominalQuota=%d，Volcano capability=%d（以 Kueue 为准）",
+					q.Name, cq.Nominal, q.Capability))
+			}
+			q.Capability = cq.Nominal
+			q.QuotaReserved = cq.Reserved
+			q.QuotaBorrowed = cq.Borrowed
+			q.Admitted = cq.Admitted
+			q.AdmitPending = cq.Pending
+		}
+		s.Queues = append(s.Queues, q)
 	}
 	sort.Slice(s.Queues, func(i, j int) bool { return s.Queues[i].Name < s.Queues[j].Name })
 }
@@ -648,6 +798,24 @@ func (c *cluster) loadWorkloads(ctx context.Context, s *snapshot) {
 		s.Workloads = append(s.Workloads, w)
 	}
 	s.WorkloadAPIVer = usedGVR.Version
+
+	// Workload 是 Kueue 的账本，作业列表是给人看的视图：把准入结论贴回每个作业，
+	// 页面才能区分「还没拿到配额（suspend、0 个 Pod）」和「拿到配额但没处落（Pending）」。
+	// 这两件事的处置方式完全不同，混在一起看就会得出「调度器坏了」的错误结论。
+	for i := range s.Jobs {
+		j := &s.Jobs[i]
+		if j.Kind != "Job" {
+			continue
+		}
+		w := workloadOf(s, *j)
+		if w == nil {
+			continue
+		}
+		j.Admitted = w.Admitted
+		if !w.Admitted {
+			j.AdmissionNote = firstQuotaMessage(w)
+		}
+	}
 }
 
 func (c *cluster) loadSchedulerInfo(ctx context.Context, s *snapshot) {

@@ -15,29 +15,46 @@
 # 具体收谁取决于当轮 victim 选择，方向性结论是「dept-d 往上走、有人往下走」。
 #
 # 这是「借出去 → 收回来」的完整往返，两端都能在控制台的队列条和事件时间线里看到。
-apiVersion: batch.volcano.sh/v1alpha1
-kind: Job
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
 metadata:
+  labels:
+    volcano.sh/job-name: d-reclaim
   name: d-reclaim
   namespace: gpu-pool
 spec:
-  schedulerName: volcano
-  queue: dept-d
-  minAvailable: 3
+  minMember: 3
   priorityClassName: gpu-urgent
-  maxRetry: 3
-  tasks:
-    - name: worker
-      replicas: 3
-      template:
-        spec:
-          restartPolicy: OnFailure
-          containers:
-            - name: worker
-              image: busybox:1.36
-              command: ["sh", "-c", "echo reclaim-target running; sleep 86400"]
-              resources:
-                limits:
-                  cpu: 100m
-                  memory: 64Mi
-                  nvidia.com/gpu: 1
+  queue: dept-d
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: lq-dept-d
+  name: d-reclaim
+  namespace: gpu-pool
+spec:
+  backoffLimit: 0
+  completions: 3
+  parallelism: 3
+  suspend: true
+  template:
+    metadata:
+      annotations:
+        scheduling.k8s.io/group-name: d-reclaim
+    spec:
+      containers:
+      - command:
+        - sh
+        - -c
+        - echo reclaim-target running; sleep 86400
+        image: busybox:1.36
+        name: worker
+        resources:
+          limits:
+            cpu: 100m
+            memory: 64Mi
+            nvidia.com/gpu: 1
+      restartPolicy: OnFailure
+      schedulerName: volcano

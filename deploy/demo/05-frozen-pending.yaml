@@ -1,28 +1,46 @@
 # 场景 F-队列冻结：执行 `kubectl patch queue dept-d --type=merge -p '{"spec":{"state":"Closed"}}'`
 # 之后再提交这个任务，PodGroup 不会被 enqueue，控制台归类为「队列冻结」。
 # 注意：冻结只拦新任务；dept-d 已经在跑的 feature-store 不受影响，这正是要演示的点。
-apiVersion: batch.volcano.sh/v1alpha1
-kind: Job
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
 metadata:
+  labels:
+    volcano.sh/job-name: eval-suite
   name: eval-suite
   namespace: gpu-pool
 spec:
-  schedulerName: volcano
-  queue: dept-d
-  minAvailable: 1
+  minMember: 1
   priorityClassName: gpu-normal
-  tasks:
-    - name: worker
-      replicas: 1
-      template:
-        spec:
-          restartPolicy: OnFailure
-          containers:
-            - name: worker
-              image: busybox:1.36
-              command: ["sh", "-c", "echo eval-suite running; sleep 86400"]
-              resources:
-                limits:
-                  cpu: 100m
-                  memory: 64Mi
-                  nvidia.com/gpu: 2
+  queue: dept-d
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: lq-dept-d
+  name: eval-suite
+  namespace: gpu-pool
+spec:
+  backoffLimit: 0
+  completions: 1
+  parallelism: 1
+  suspend: true
+  template:
+    metadata:
+      annotations:
+        scheduling.k8s.io/group-name: eval-suite
+    spec:
+      containers:
+      - command:
+        - sh
+        - -c
+        - echo eval-suite running; sleep 86400
+        image: busybox:1.36
+        name: worker
+        resources:
+          limits:
+            cpu: 100m
+            memory: 64Mi
+            nvidia.com/gpu: 2
+      restartPolicy: OnFailure
+      schedulerName: volcano

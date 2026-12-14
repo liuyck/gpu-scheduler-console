@@ -5,30 +5,48 @@
 # 注意队列的选择：这里必须用 dept-c 而不是 dept-d。F 段后面会用 dept-d 演示「队列冻结」，
 # 而分类顺序是「冻结 > 亲和性 > gang > 配额」，若这个任务放在 dept-d，冻结之后它会被
 # 归类成 frozen，现场就没法再看到亲和性那条结论了。
-apiVersion: batch.volcano.sh/v1alpha1
-kind: Job
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
 metadata:
+  labels:
+    volcano.sh/job-name: affinity-miss
   name: affinity-miss
   namespace: gpu-pool
 spec:
-  schedulerName: volcano
-  queue: dept-c
-  minAvailable: 1
+  minMember: 1
   priorityClassName: gpu-low
-  tasks:
-    - name: worker
-      replicas: 1
-      template:
-        spec:
-          restartPolicy: OnFailure
-          nodeSelector:
-            topology.zone: az3
-          containers:
-            - name: worker
-              image: busybox:1.36
-              command: ["sh", "-c", "echo should never run; sleep 86400"]
-              resources:
-                limits:
-                  cpu: 100m
-                  memory: 64Mi
-                  nvidia.com/gpu: 1
+  queue: dept-c
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: lq-dept-c
+  name: affinity-miss
+  namespace: gpu-pool
+spec:
+  backoffLimit: 0
+  completions: 1
+  parallelism: 1
+  suspend: true
+  template:
+    metadata:
+      annotations:
+        scheduling.k8s.io/group-name: affinity-miss
+    spec:
+      containers:
+      - command:
+        - sh
+        - -c
+        - echo should never run; sleep 86400
+        image: busybox:1.36
+        name: worker
+        resources:
+          limits:
+            cpu: 100m
+            memory: 64Mi
+            nvidia.com/gpu: 1
+      nodeSelector:
+        topology.zone: az3
+      restartPolicy: OnFailure
+      schedulerName: volcano
