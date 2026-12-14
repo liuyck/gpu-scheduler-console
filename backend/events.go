@@ -444,6 +444,13 @@ func zhScheduleWhy(message string) string {
 		{"node(s) were unschedulable", "节点被标记为不可调度"},
 		{"node(s) didn't match pod anti-affinity rules", "不满足反亲和规则"},
 		{"nodes are available", "可用节点情况"},
+		{"once resource is released and minAvailable is satisfied", "等资源释放且 gang 满足即可"},
+		{"can possibly be assigned to", "有希望放到"},
+		{"pod group is not ready", "PodGroup 未就绪"},
+		{"in gang unschedulable", "个任务整组放不下"},
+		{"Pipelined", "流水线等待"},
+		{"Unschedulable", "放不下"},
+		{"Pending", "待放置"},
 	}
 	for _, r := range repl {
 		out = strings.ReplaceAll(out, r[0], r[1])
