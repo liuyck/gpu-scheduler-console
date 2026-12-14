@@ -494,13 +494,15 @@ func (c *cluster) loadQueues(ctx context.Context, s *snapshot) {
 	}
 	for _, item := range list.Items {
 		q := parseQueue(&item)
-		// 配额真身在 Kueue：只要 cq-<queue> 存在，就以它的 nominalQuota 为准，
-		// Volcano 的 capability 只是落地侧上限（两者由控制台同步写入，出现不一致时页面报出来）。
+		// 配额真身在 Kueue：只要 cq-<queue> 存在，就以它的 nominalQuota 为准。
+		// Volcano 侧**不再设 capability**（见 deploy/queues.yaml 的注释）：它的队列额度检查是第二道闸门，
+		// 会把 Kueue 已经放行、靠 cohort 借来的作业重新挡回去（实测 dept-a cap=8 时，
+		// Kueue 准入过的 4 卡作业在 Volcano 侧永远 Inqueue）。既然准入只认 Kueue，这里就不该再拦。
 		if cq := s.clusterQueueByName(cqName(q.Name)); cq != nil {
-			if cq.Nominal != q.Capability {
+			if q.Capability > 0 && q.Capability < cq.Nominal {
 				s.Problems = append(s.Problems, fmt.Sprintf(
-					"队列 %s 的配额在两层不一致：Kueue nominalQuota=%d，Volcano capability=%d（以 Kueue 为准）",
-					q.Name, cq.Nominal, q.Capability))
+					"队列 %s 的 Volcano capability=%d 小于 Kueue nominalQuota=%d：落地层会比准入层更早挡住作业，建议移除 capability",
+					q.Name, q.Capability, cq.Nominal))
 			}
 			q.Capability = cq.Nominal
 			q.QuotaReserved = cq.Reserved
@@ -561,36 +563,12 @@ func parseQueue(item *unstructured.Unstructured) queueInfo {
 }
 
 func (c *cluster) loadJobs(ctx context.Context, s *snapshot, allPods []corev1.Pod) {
-	// Volcano Job
-	list, err := c.dyn.Resource(gvrVcJob).List(ctx, metav1.ListOptions{})
-	if err == nil {
-		for _, item := range list.Items {
-			j := jobInfo{
-				Name: item.GetName(), Namespace: item.GetNamespace(), Kind: "VolcanoJob",
-				CreatedAt: item.GetCreationTimestamp().Time, Annotations: item.GetAnnotations(),
-			}
-			j.Queue, _, _ = unstructured.NestedString(item.Object, "spec", "queue")
-			j.PriorityCls, _, _ = unstructured.NestedString(item.Object, "spec", "priorityClassName")
-			j.MinMember = nestedInt64(item.Object, "spec", "minAvailable")
-			j.Priority = nestedInt64(item.Object, "spec", "priority")
-			j.Phase, _, _ = unstructured.NestedString(item.Object, "status", "state", "phase")
-			j.Running = nestedInt64(item.Object, "status", "running")
-			j.Pending = nestedInt64(item.Object, "status", "pending")
-			j.Succeeded = nestedInt64(item.Object, "status", "succeeded")
-			j.Conditions = parseConditions(item.Object, "status", "conditions")
-			j.Replicas, j.GPUPerPod, j.Selector, j.Affinity, j.Taints = parseVcTasks(item.Object)
-			j.GPUTotal = j.Replicas * j.GPUPerPod
-			s.Jobs = append(s.Jobs, j)
-		}
-	} else {
-		s.Problems = append(s.Problems, "读取 VolcanoJob 失败: "+err.Error())
-	}
+	// 作业对象只有一种：batch/v1 Job（Kueue 准入、Volcano 落地）。
+	// 早期还读 VolcanoJob，改造后提交链路只产 batch Job，两条路并存只会让「任务数」出现两套口径，
+	// 所以 vcjob 的采集整段删掉：集群里即便残留 vcjob，也不进任务列表。
 
 	// PodGroup：只作为「gang 状态 + 优先级」的补充信息归并到宿主 Job 上。
-	// 真实集群里 PodGroup 名既不是 job 名，也不是稳定可解析的：
-	//   - vcjob 由 job controller 建："<job>-<uid>"
-	//   - Kueue 准入的 batch Job 由 podgroup controller 按 Pod 注解建："podgroup-<uid>"
-	// 所以归属只能看 ownerReferences（kind=Job, name=<job>），找不到再退回同名匹配，
+	// 归属看 ownerReferences（kind=Job, name=<job>），找不到再退回同名匹配，
 	// 两者都没有才当作「无宿主 PodGroup」，并在界面上显式标注，绝不伪装成正常任务。
 	pgList, err := c.dyn.Resource(gvrPodGroup).List(ctx, metav1.ListOptions{})
 	if err == nil {

@@ -961,7 +961,8 @@ func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 		"spec": map[string]interface{}{
 			"weight":      body.Weight,
 			"reclaimable": reclaimable,
-			"capability":  map[string]interface{}{gpuResource: fmt.Sprintf("%d", body.Capability)},
+			// 故意不写 capability：Volcano 的队列额度是第二道闸门，会把 Kueue 放行（含 cohort 借用）
+			// 的作业重新挡回去。配额只在 Kueue 的 nominalQuota 里表达，落地层不再设上限。
 		},
 	}
 	meta := map[string]interface{}{"name": body.Name}
@@ -994,8 +995,8 @@ func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.events.add(Event{Time: time.Now(), Level: "info", Kind: "action", Subject: body.Name,
-		Message: fmt.Sprintf("新建队列 <b>%s</b>：配额 %d 张（Kueue %s.nominalQuota），落地上限 %d 张（Volcano capability），reclaimable=%v",
-			body.Name, body.Capability, cqName(body.Name), body.Capability, reclaimable),
+		Message: fmt.Sprintf("新建队列 <b>%s</b>：配额 %d 张（Kueue %s.nominalQuota），Volcano Queue 只做落地、不设上限，reclaimable=%v",
+			body.Name, body.Capability, cqName(body.Name), reclaimable),
 		Meta:   fmt.Sprintf("操作来源：控制台；准入对象 %s + %s/%s，落地对象 Volcano Queue", cqName(body.Name), body.Namespace, lqName(body.Name)),
 		Source: "console-action"})
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "name": body.Name,
@@ -1079,9 +1080,10 @@ func (a *App) ensureLocalQueue(ctx context.Context, namespace, queue string) err
 	return err
 }
 
-// 改配额：配额住在 Kueue 的 nominalQuota 里，改它等价于重新划准入边界；
-// Volcano 的 capability 同步改，保证落地侧不会先把 Pod 放进来又被准入层否认。
-// 只认 capability 一个字段——没有第二层「保底」，改配额就是改配额。
+// 改配额：配额住在 Kueue 的 nominalQuota 里，改它等价于重新划准入边界。
+// Volcano 侧**不再同步 capability**——那一层如果也卡额度，Kueue 放行（特别是 cohort 借用）的作业
+// 会被重新挡回去；这里顺手把历史遗留的 capability / guarantee 一起抹掉，避免旧清单继续当第二道闸门。
+// 只认一个数字：改配额就是改配额。
 func (a *App) handleQueueCapability(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	body := struct {
@@ -1111,10 +1113,10 @@ func (a *App) handleQueueCapability(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "更新 ClusterQueue 失败: " + err.Error()})
 		return
 	}
-	// 同时把历史队列上可能残留的 spec.guarantee 抹掉：旧版本创建队列时写过这个字段，
-	// 只改代码不管集群，会让「配额只有一个数字」这句话在集群侧站不住。
+	// 同时清掉 Volcano 队列上残留的 capability / guarantee：旧版本把 capability 当配额写过，
+	// 不清掉它就还是一道比 Kueue 更严的闸门（实测会让已准入的作业永远 Inqueue）。
 	patch := map[string]interface{}{"spec": map[string]interface{}{
-		"capability": map[string]interface{}{gpuResource: fmt.Sprintf("%d", *body.Capability)},
+		"capability": nil,
 		"guarantee":  nil,
 	}}
 	b, _ := json.Marshal(patch)
@@ -1126,7 +1128,7 @@ func (a *App) handleQueueCapability(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	msg := fmt.Sprintf("队列 <b>%s</b> 配额已修改：%d → %d 张（Kueue %s.nominalQuota 与 Volcano capability 已同步）",
+	msg := fmt.Sprintf("队列 <b>%s</b> 配额已修改：%d → %d 张（只改 Kueue %s.nominalQuota，Volcano 侧不设上限）",
 		name, cur.Capability, *body.Capability, cqName(name))
 	a.events.add(Event{Time: time.Now(), Level: "warn", Kind: "action", Subject: name,
 		Message: msg, Meta: "操作来源：控制台；准入边界立即生效（新作业进不来），已在跑的 Pod 不会被驱逐", Source: "console-action"})
@@ -1214,6 +1216,14 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
+	}
+	// liveQueue 只负责「这个队列存在吗、冻没冻结」；配额读数一律取快照里那一行
+	// （快照已把 Kueue 的 nominalQuota / flavorsReservation 合并进来）。Volcano Queue 不再写
+	// capability，直接读 live 对象的 Capability 会永远是 0，超额提示就再也不会出现了。
+	if sq := s.queueByName(q.Name); sq != nil {
+		q.Capability = sq.Capability
+		q.QuotaReserved = sq.QuotaReserved
+		q.Admitted = sq.Admitted
 	}
 	if queueFrozen(q.State) {
 		writeJSON(w, http.StatusConflict, map[string]string{

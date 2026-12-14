@@ -239,6 +239,9 @@ type world struct {
 	cqs       []*unstructured.Unstructured
 }
 
+// fixtureQuota 与真集群 ClusterQueue 的四档配额一致（deploy/kueue/10-resource-flavor-and-cq.yaml）。
+var fixtureQuota = map[string]int64{"dept-a": 8, "dept-b": 4, "dept-c": 6, "dept-d": 4}
+
 func newWorld(t *testing.T) *world {
 	w := &world{nodes: []*simNode{
 		{name: "gpu-node-01", zone: "az1", net: "rdma", cap: 8},
@@ -547,10 +550,16 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 		}
 		_ = unstructured.SetNestedField(q.Object, state, "spec", "state")
 	}
-	// Kueue 侧：配额真身。夹具按 Volcano 的 capability 生成 cq-<queue>，
-	// 顺带把 reservation 记成该队列已占的卡，这样页面的「已预留 / 借用」才有数可读。
+	// Kueue 侧：配额真身。配额只住在 ClusterQueue.nominalQuota 里（Volcano Queue 不再写 capability），
+	// 夹具按真集群的四档配额生成 cq-<queue>，顺带把 reservation 记成该队列已占的卡，
+	// 这样页面的「已预留 / 借用」才有数可读。
+	// 默认 4：夹具里新建的队列（dept-e 之类）在真实链路里也会由 ensureClusterQueue 建出同名 CQ。
 	for _, q := range w.queues {
 		name := q.GetName()
+		quota := int64(4)
+		if v, ok := fixtureQuota[name]; ok {
+			quota = v
+		}
 		cq := &unstructured.Unstructured{Object: map[string]interface{}{
 			"apiVersion": "kueue.x-k8s.io/v1beta2",
 			"kind":       "ClusterQueue",
@@ -563,7 +572,7 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 						"name": "gpu-flavor",
 						"resources": []interface{}{map[string]interface{}{
 							"name":         gpuResource,
-							"nominalQuota": fmt.Sprintf("%d", nestedInt64(q.Object, "spec", "capability", gpuResource)),
+							"nominalQuota": fmt.Sprintf("%d", quota),
 						}},
 					}},
 				}},
@@ -1174,10 +1183,12 @@ func TestLocalHTTPEndpoints(t *testing.T) {
 	}
 	for _, q := range overview.Queues {
 		if q.Name == "dept-a" {
-			// 借用口径：只有 allocated > capability 才算借用。dept-a cap=8 / alloc=8 正好用满，
-			// 借入与可借出都必须是 0；旧口径（按 deserved=4 推导）会在这里误报借用 4 张。
-			if q.Capability != 8 || q.Borrowed != 0 || q.Lendable != 0 {
-				t.Fatalf("dept-a 视图错：cap=%d borrowed=%d lendable=%d（应 8/0/0）", q.Capability, q.Borrowed, q.Lendable)
+			// 借用口径：只有 allocated > 配额 才算借用。这份夹具里 dept-a 有 8 卡基线作业
+			// + 09-fill-22 补的 6 卡（该作业原先挂在 default 队列，去掉 default 后归到 dept-a），
+			// 合计 14 卡 > 配额 8 → 借用 6 张、可借出 0。旧口径（按 deserved=4 推导）会误报。
+			if q.Capability != 8 || q.Used != 14 || q.Borrowed != 6 || q.Lendable != 0 {
+				t.Fatalf("dept-a 视图错：cap=%d used=%d borrowed=%d lendable=%d（应 8/14/6/0）",
+					q.Capability, q.Used, q.Borrowed, q.Lendable)
 			}
 		}
 		// 全量不变量：借用必须以 capability 为基准（原型口径），不能是 deserved。

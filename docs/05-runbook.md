@@ -62,10 +62,11 @@ Windows 也行，是新环境「先确认代码没问题」的第一道关口。
   （kubelet 会更新 allocatable，不会漂移）。
 - **加节点**：改 `deploy/kind/cluster.yaml` 的 nodes 列表，注意同步 `topology.zone` / `network.class`
   和集群总卡数；`ΣnominalQuota ≤ 总卡数` 这条约束要重新核一遍。
-- **改队列配额**：配额的真身在 `deploy/kueue/10-resource-flavor-and-cq.yaml` 的 `nominalQuota`
-  （gpu/cpu/memory 三样一起改，cpu=配额×4、memory=配额×16Gi），`deploy/queues.yaml` 的 `capability`
-  要同步成同一个数（只作落地上限）。改完 `kubectl apply` 两个文件，Kueue 立即按新额度判准入，
-  已在跑的作业不会被立刻驱逐；两层数字不一致时控制台会出告警。
+- **改队列配额**：配额只住在 `deploy/kueue/10-resource-flavor-and-cq.yaml` 的 `nominalQuota`
+  （gpu/cpu/memory 三样一起改，cpu=配额×4、memory=配额×16Gi）；Volcano 队列**不要**再写 `capability`
+  （它只认本队列已分配、不理解 cohort 借用，实测会把已准入的作业永久挡在 `Inqueue`）。
+  改完 `kubectl apply`，Kueue 立即按新额度判准入，已在跑的作业不会被立刻驱逐。
+  控制台「改配额」同样只写 Kueue，并顺手抹掉队列上历史遗留的 `capability` / `guarantee`。
 - **临时冻结队列**：控制台按钮会把 Volcano `Queue` 置 Closed，同时把对应 ClusterQueue 的
   `spec.stopPolicy` 置 `Hold`（解除冻结回 `None`）——只动一层等于只关了一半的门。
 - **改插件权重**：`deploy/volcano/scheduler-configmap.yaml` 的 `zoneaware.zoneWeight/networkWeight`，

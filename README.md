@@ -51,7 +51,7 @@ deploy/
   fake-gpu/                 假加速卡 device plugin（DaemonSet，每节点 8 个 nvidia.com/gpu）
   volcano/                  scheduler 配置（含 zoneaware + tdm）+ PriorityClass
   kueue/                    ResourceFlavor / 4 个 ClusterQueue（配额真身）/ 4 个 LocalQueue / 演示作业
-  queues.yaml               4 个 Volcano 部门队列（capability 与 Kueue nominalQuota 同值，只作落地上限）
+  queues.yaml               4 个 Volcano 部门队列（只留 weight/reclaimable，配额只在 Kueue）
   demo/                     A~J 各段用的作业清单
   tdm/                      可撤销（preemptable）训练作业
 scheduler-plugin/zoneaware/ 自定义 Volcano 插件（nodeOrderFn 打分）+ 构建脚本 + Dockerfile
@@ -113,7 +113,7 @@ K8s 对象长什么样。细节见 `docs/01-architecture.md` §9。
   才会暴露的 bug（label 中文取值、`deserved` 在 `spec` 且叶子队列不回写、队列关闭从 `spec.state`
   搬到 `status.state`、`spec.guarantee` 的嵌套写法）。完整记录见 **`docs/06-live-cluster-verification.md`**。
   注：`spec.guarantee` 最终没有进设计——配额只保留一个数字，改造后它是 Kueue 的 `nominalQuota`，
-  Volcano 的 `capability` 与之同值、只作落地上限，见 `docs/01` §4。
+  Volcano 队列不写 `capability`（它不理解 cohort 借用，会挡死已准入作业），见 `docs/01` §4。
   本轮按「Kueue 管准入、Volcano 管落地」重构后，提交链路已在真集群复测：控制台提交 → Workload
   `RESERVED IN cq-dept-b` → Job resumed → PodGroup `Running` → Pod Running；超额作业走 cohort 借用。
 - **两个模块只在设计层面成立、没有实机证据**：H（`zoneaware` 需要自建 scheduler 镜像，验证环境没有

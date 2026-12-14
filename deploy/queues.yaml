@@ -1,18 +1,17 @@
-# 4 个部门队列的**落地侧**上限。配额的真身在 Kueue（deploy/kueue/*.yaml 的 ClusterQueue.nominalQuota），
-# 这里的 capability 不是配额，而是「这个队列最多可能落到多少张卡」。
+# 4 个部门队列：Volcano 侧的「落地桶」，**只负责落地，不设额度上限**。
+# 配额的真身只有一个：Kueue 的 ClusterQueue.nominalQuota（deploy/kueue/*.yaml）。
 #
-# 为什么同一个数字写两处：准入（Kueue）只看「作业要多少卡、队列还剩多少配额」，
-# 不看节点、不看 gang、不看 zone；落地（Volcano）要看 PodGroup 能否整组放下、zone 偏好、节点余量。
-# 两层各需要一个上界，所以 nominalQuota 与 capability 同值：控制台改配额时两处一起写，
-# 出现不一致会在页面告警（页面上的配额读数一律以 Kueue 为准）。
-# 24 张卡（3 节点 × 8 卡）的集群里，capability 之和 22 卡，留 2 卡给平台自用队列（default）。
-# 「空闲份额可被借用、出借方提交任务时按 reclaimable 回收」在 scripts/demo.sh 的 D 段演示。
+# 为什么不在这里写 capability：Volcano 的队列额度检查是**第二道闸门**，它只认「本队列已分配 + 新请求
+# 是否超过 capability」，不知道 Kueue 已经批准了 cohort 借用。实测现场：dept-a nominalQuota=8，
+# Kueue 借了 4 张给一个 4 卡作业并放行（Job resume、Pod 已创建），但 dept-a capability=8 已经用满，
+# Volcano 判定 NotEnoughResources，PodGroup 永久 Inqueue —— 作业「准入成功、永远不跑」。
+# 既然准入只认 Kueue，落地层就不再设上界；这样 Kueue 批准的借用能真正落地。
 #
 # 语义速查：
-#   capability  —— 落地上限；超过就只排队，不越界（配额本身看 Kueue nominalQuota）
 #   reclaimable —— 本队列占着空闲卡时，是否允许别的队列把卡要回去；true 才进共享 cohort
 #   deserved    —— proportion 插件算出的当前应得份额，写在 spec.deserved（不是 status！）
 #   weight      —— 集群空闲时按权重分账
+#   （capability 不设；页面上的「配额」一律读 Kueue nominalQuota）
 #
 # 为什么不设 guarantee：配额只要一个数字就够用。准入配额负责隔离（谁也不能超），
 # ΣnominalQuota ≤ 集群总卡数负责平台侧永远有卡可用，reclaimable 负责把已发出的卡收得回来；
@@ -34,8 +33,6 @@ metadata:
 spec:
   weight: 1
   reclaimable: true
-  capability:
-    nvidia.com/gpu: 8
 ---
 apiVersion: scheduling.volcano.sh/v1beta1
 kind: Queue
@@ -48,8 +45,6 @@ metadata:
 spec:
   weight: 1
   reclaimable: true
-  capability:
-    nvidia.com/gpu: 4
 ---
 apiVersion: scheduling.volcano.sh/v1beta1
 kind: Queue
@@ -62,8 +57,6 @@ metadata:
 spec:
   weight: 1
   reclaimable: true
-  capability:
-    nvidia.com/gpu: 6
 ---
 apiVersion: scheduling.volcano.sh/v1beta1
 kind: Queue
@@ -76,5 +69,3 @@ metadata:
 spec:
   weight: 1
   reclaimable: true
-  capability:
-    nvidia.com/gpu: 4

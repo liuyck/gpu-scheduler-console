@@ -86,7 +86,7 @@ kubectl --kubeconfig "$KC" -n volcano-system logs deploy/volcano-scheduler --tai
 ## C · 4 个队列、配额 8/4/6/4、超额只排队 【✅ 实机】
 
 **实现**：配额的真身在 Kueue（`deploy/kueue/10-resource-flavor-and-cq.yaml` 的 `nominalQuota` 8/4/6/4，
-带 cohort `gpu-cohort`），Volcano `deploy/queues.yaml` 的 `capability` 同步成同值、只作落地上限
+带 cohort `gpu-cohort`），Volcano `deploy/queues.yaml` 只留 `weight` / `reclaimable`（不写 `capability`），落地不设额度闸门
 （`reclaimable: true` + `weight: 1`，没有第二层保底）。基线负载让 dept-a 用满 8 卡，再提交一个 8 卡新作业。
 
 **验证**
@@ -224,7 +224,7 @@ curl -X POST localhost:8080/api/queues/dept-c/state -d '{"state":"Closed"}'
 
 **边界（两件事要分开讲）**：
 
-1. 置顶**不突破 `capability`**。配额是硬上限，队列额度用满时，置顶的作业照样排队——这一点不变。
+1. 置顶**不突破队列配额**。配额是硬上限，队列额度用满时，置顶的作业照样排队——这一点不变。
 2. 但置顶改变的不只是"排序"，还有**抢占资格**：改完 `priorityClassName` / `podgroup.spec.priority` 之后，
    Volcano 的 `preempt` action 会在下一个 session 里挑低优先级作业驱逐。实机上就发生过一次——
    置顶 `ocr-batch-01` 后，6 卡的 `train-llm-01` 被真的赶走（`docs/06` §3 G 行）。
