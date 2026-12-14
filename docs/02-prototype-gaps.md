@@ -78,7 +78,7 @@
 
 | 原型元素 | 原型要求 | 实现位置 | 数据来源 | 证据 / 备注 |
 | --- | --- | --- | --- | --- |
-| 总览 KPI「跨队列借用中」 | 反映真实借用 | `index.html` 卡片 + `api.go` `totals.borrowed` | `Σ max(allocated − deserved, 0)`；叶子队列 `deserved` 空时退化为 `allocated − guarantee` | `01` §4；**读作"超保底占用"**，不是严格借用 |
+| 总览 KPI「跨队列借用中」 | 反映真实借用 | `index.html` 卡片 + `api.go` `totals.borrowed` | `Σ max(allocated − capability, 0)` | `01` §4；与原型同口径：**只有超过配额上限才算借用**，占用条超出部分画斜纹 |
 | 总览 KPI「排队中（等待 N 张卡）」 | 等待卡数 = 未运行作业的整组需求 | `totals.queuedGpu` | 各作业 `minMember × gpuPerPod` 求和（不含已运行部分） | `01` §4/§5 |
 | 总览 KPI「利用率」 | used / 总卡数 | `totals.utilization` | 节点侧 `allocatable` 与已绑定 Pod 的 GPU 之和 | 实机 8/24 = 0.333 |
 | 队列页 借出 / 借入 两列 | 区分方向 | 前端标「推导」 | 同上公式的正负两侧 | `01` §4 |
@@ -94,8 +94,10 @@
 
 两个口径补充，避免评审追问时答不上：
 
-- **"借用中"退化的原因**：v1.12 的 proportion 只回写 `root` 的 `spec.deserved`，叶子队列为空 → 代码回落
-  `guarantee`。所以这个 KPI 的准确读法是"超出自己保底份额的占用"，Volcano 不记录"从哪个队列借的"。
+- **"借用中"的准确读法**：`allocated > capability` 的部分才算借用，和原型一致（`cap=8 / used=10 → 借用 2`），
+  占用条上这一段画斜纹。不能用 `allocated − deserved` 算：v1.12 的 proportion 只回写 `root` 的 `spec.deserved`，
+  叶子队列为空时回落 `guarantee`，会把"配额内正常占用"误报成借用（`dept-a` 用 4/8 也会显示借用 4）。
+  Volcano 不记录"从哪个队列借的"，所以只能推导、不能当事实。
 - **"卡位 #N"**：K8s 没有物理 GPU index 的语义，序号由"按 Pod 名排序后顺序占位"生成，只用于人读，
   不能拿去和 `nvidia-smi` 的 GPU 编号对照。
 

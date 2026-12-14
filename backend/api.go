@@ -189,12 +189,12 @@ func (a *App) queueViews(s *snapshot) []apiQueue {
 				v.Dept = "平台自用（Volcano 默认队列）"
 			}
 		}
-		// borrowed/lendable 不是 Volcano 直接暴露的字段，这里用 deserved 做基准推导，
-		// 推导规则写在 docs/02-prototype-gaps.md，前端会标注为「推导值」。
+		// borrowed/lendable 不是 Volcano 直接暴露的字段，这里按**配额上限**推导，
+		// 口径与原型保持一致：只有「已用 > capability」才算借用（原型里 dept-a cap=8 used=10 → 借用 2）。
 		//
-		// 真实集群上的坑（v1.12 实测）：proportion 只把 deserved 回写到 root 队列，
-		// 叶子队列的 spec/status.deserved 一直是空的。没有基准就把所有在跑的卡都算成
-		// 「借用」，语义是错的，所以这里用保底份额 guarantee 兜底。
+		// 为什么不能用 deserved 当基准：真实集群（v1.12 实测）proportion 只把 deserved 回写到 root 队列，
+		// 叶子队列的 deserved 常年是空的；拿 guarantee 兜底会把「配额内正常占用」也算成借用，
+		// 于是 dept-a 明明没超额也显示「借用 4 张」——这正是要纠正的口径错误。
 		deserved := q.Deserved
 		if deserved == 0 {
 			deserved = q.Guarantee
@@ -203,11 +203,11 @@ func (a *App) queueViews(s *snapshot) []apiQueue {
 		// 系统默认队列没有「份额」概念：它本来就不是部门配额的一部分，
 		// 把它的 allocated 算成「跨队列借用」会让 KPI 变成一句假话。
 		if !system {
-			if q.Allocated > deserved {
-				v.Borrowed = q.Allocated - deserved
+			if q.Capability > 0 && q.Allocated > q.Capability {
+				v.Borrowed = q.Allocated - q.Capability
 			}
-			if q.Capability > deserved {
-				v.Lendable = q.Capability - deserved
+			if q.Capability > q.Allocated {
+				v.Lendable = q.Capability - q.Allocated
 			}
 		}
 		for _, j := range s.Jobs {

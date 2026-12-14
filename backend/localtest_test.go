@@ -1058,8 +1058,30 @@ func TestLocalHTTPEndpoints(t *testing.T) {
 		t.Fatalf("overview 里的事件流为空（前端首屏就靠它）")
 	}
 	for _, q := range overview.Queues {
-		if q.Name == "dept-a" && (q.Capability != 8 || q.Borrowed != 4) {
-			t.Fatalf("dept-a 视图错：cap=%d borrowed=%d（应 8/4）", q.Capability, q.Borrowed)
+		if q.Name == "dept-a" {
+			// 借用口径：只有 allocated > capability 才算借用。dept-a cap=8 / alloc=8 正好用满，
+			// 借入与可借出都必须是 0；旧口径（按 deserved=4 推导）会在这里误报借用 4 张。
+			if q.Capability != 8 || q.Borrowed != 0 || q.Lendable != 0 {
+				t.Fatalf("dept-a 视图错：cap=%d borrowed=%d lendable=%d（应 8/0/0）", q.Capability, q.Borrowed, q.Lendable)
+			}
+		}
+		// 全量不变量：借用必须以 capability 为基准（原型口径），不能是 deserved。
+		if q.System {
+			continue
+		}
+		wantBorrow := q.Used - q.Capability
+		if wantBorrow < 0 {
+			wantBorrow = 0
+		}
+		if q.Borrowed != wantBorrow {
+			t.Fatalf("%s borrowed=%d，按 max(0, %d-%d) 应为 %d", q.Name, q.Borrowed, q.Used, q.Capability, wantBorrow)
+		}
+		wantLend := q.Capability - q.Used
+		if wantLend < 0 {
+			wantLend = 0
+		}
+		if q.Lendable != wantLend {
+			t.Fatalf("%s lendable=%d，按 max(0, %d-%d) 应为 %d", q.Name, q.Lendable, q.Capability, q.Used, wantLend)
 		}
 	}
 

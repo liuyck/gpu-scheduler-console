@@ -187,7 +187,7 @@ table{border-collapse:collapse;width:100%}
           <div class="kpi"><div class="label">跨队列借用中</div><div class="val" id="kpiBorrowed">-<span class="unit">张</span></div><div class="foot" id="kpiBorrowedFoot">-</div></div>
         </div>
         <div class="card" style="margin-bottom:14px">
-          <div class="card-hd"><h3>队列占用</h3><span class="hint">实心 = deserved 之内 · 斜纹 = 超出 deserved 的借用部分</span></div>
+          <div class="card-hd"><h3>队列占用</h3><span class="hint">实心 = 配额（capability）之内 · 斜纹 = 超出配额上限、借用其他队列的部分</span></div>
           <div class="card-bd"><div class="bars" id="overviewBars"></div>
             <div class="legend" style="margin-top:16px">
               <span><i class="u"></i>配额内</span><span><i style="background:repeating-linear-gradient(45deg,#93A5F5,#93A5F5 4px,#C7D2FB 4px,#C7D2FB 8px);border-color:transparent"></i>借用</span><span><i></i>空闲</span>
@@ -201,7 +201,7 @@ table{border-collapse:collapse;width:100%}
 
       <!-- 队列 -->
       <section class="page-content" id="page-queues">
-        <div class="page-head"><h2>队列与配额</h2><p>capability 为硬上限；deserved 之内的份额受保护，空闲配额可被其他队列借用，出借方有新任务时按 reclaimable 回收</p>
+        <div class="page-head"><h2>队列与配额</h2><p>借用只按 capability 判定：已用超过本队列配额上限的部分才叫借用（斜纹）。deserved 是调度器按份额算出的参考值，口径不同，不参与借入/可借出统计</p>
           <div class="right"><button class="btn primary" onclick="newQueue()">新建队列</button></div></div>
         <div class="card"><div class="table-wrap"><table class="data-table">
           <thead><tr><th>队列</th><th>归属部门</th><th>capability</th><th>deserved</th><th>已用</th><th>借入*</th><th>可借出*</th><th>排队</th><th>状态</th><th>操作</th></tr></thead>
@@ -212,7 +212,7 @@ table{border-collapse:collapse;width:100%}
             <tbody id="wlRows"></tbody></table></div></div>
         <div class="card" style="margin-top:14px"><div class="card-hd"><h3>配额语义</h3><span class="hint">为什么不再用「used 超过 capability」这种示意值</span></div>
           <div class="card-bd"><div class="code-box" id="quotaExplain"></div></div></div>
-        <div class="foot-note">* 借入/可借出为控制台按 deserved 推导的值：Volcano 只暴露 allocated 与 deserved，没有 lend/borrow 字段（详见交付文档 02 节）。<b>root</b> 是 Volcano 的聚合根，已从队列视图剔除；<b>default</b> 是平台自用队列，标注为系统队列、不参与借用统计。</div>
+        <div class="foot-note">* 借入 = max(0, allocated − capability)，可借出 = max(0, capability − allocated)，都由控制台按队列实算推导（Volcano 没有 lend/borrow 字段，详见交付文档 02 节）。<b>root</b> 是 Volcano 的聚合根，已从队列视图剔除；<b>default</b> 是平台自用队列，标注为系统队列、不参与借用统计。</div>
       </section>
 
       <!-- 任务 -->
@@ -332,7 +332,7 @@ function renderOverview(){
   document.getElementById('kpiQueued').innerHTML=(t.queuedJobs||0)+'<span class="unit">个</span>';
   document.getElementById('kpiQueuedFoot').textContent='合计需求 '+(t.queuedGpu||0)+' 张卡';
   document.getElementById('kpiBorrowed').innerHTML=(t.borrowed||0)+'<span class="unit">张</span>';
-  document.getElementById('kpiBorrowedFoot').textContent='可借出余额 '+(t.lendable||0)+' 张（按 deserved 推导）';
+  document.getElementById('kpiBorrowedFoot').textContent='可借出余额 '+(t.lendable||0)+' 张（capability − 已用）';
 
   const qs=ov.queues||[];
   const scale=Math.max(1,...qs.map(q=>Math.max(q.capability||0,q.used||0)));
@@ -365,8 +365,8 @@ function renderQueues(){
   const qs=ov.queues||[];
   document.getElementById('quotaExplain').textContent=
     qs.map(q=>q.name.padEnd(10)+' capability='+String(q.capability).padEnd(4)+'deserved='+String(q.deserved).padEnd(4)+
-      'allocated='+String(q.used).padEnd(4)+(q.system?'← 系统队列：没有份额概念，不参与借用统计':(q.used>q.deserved?'← 超出 deserved 的部分属于借用，出借方一提交就会被 reclaim':(q.deserved>q.used?'← 有额度可被其他队列借用':'')))).join('\n')+
-    '\n\n回收触发：当某队列的 job 因 capability / deserved 不足无法入队时，reclaim action 会驱逐借用方超出 deserved 的 Pod，'+
+      'allocated='+String(q.used).padEnd(4)+(q.system?'← 系统队列：没有份额概念，不参与借用统计':(q.used>q.capability?'← 已超出 capability，超出部分即借用（斜纹），出借方一提交就会被 reclaim':(q.capability>q.used?'← 配额内还有 '+q.lendable+' 张空位，可被其他队列借用':'')))).join('\n')+
+    '\n\n回收触发：当出借方自己的 job 因 capability 不足无法入队时，reclaim action 会驱逐借用方超出 capability 的 Pod，'+
     '\n前提是 scheduler 配置里启用了 reclaim action，且出借队列 spec.reclaimable=true。';
 }
 
@@ -529,11 +529,11 @@ function showQueue(name){
   const q=(S.overview.queues||[]).find(x=>x.name===name);if(!q)return;
   openModal('队列详情 · '+name,
     '<dl class="kv"><dt>归属部门</dt><dd>'+esc(q.dept||'—')+'</dd>'+
-    '<dt>capability</dt><dd class="mono">'+q.capability+' 张（硬上限）</dd>'+
-    '<dt>deserved</dt><dd class="mono">'+q.deserved+' 张（当前应得份额）</dd>'+
+    '<dt>capability</dt><dd class="mono">'+q.capability+' 张（队列配额）</dd>'+
+    '<dt>deserved</dt><dd class="mono">'+q.deserved+' 张（调度器份额，参考值，不参与借用判定）</dd>'+
     '<dt>已分配</dt><dd class="mono">'+q.used+' 张</dd>'+
-    '<dt>借入</dt><dd class="mono">'+q.borrowed+' 张（推导）</dd>'+
-    '<dt>可借出</dt><dd class="mono">'+q.lendable+' 张（推导）</dd>'+
+    '<dt>借入</dt><dd class="mono">'+q.borrowed+' 张（= max(0, 已分配 − capability)，只有超出配额才算借用）</dd>'+
+    '<dt>可借出</dt><dd class="mono">'+q.lendable+' 张（= max(0, capability − 已分配)，配额内空位可被其他队列借用）</dd>'+
     '<dt>排队任务</dt><dd class="mono">'+q.queued+' 个</dd>'+
     '<dt>状态</dt><dd>'+qtag(q.state)+'</dd></dl>'+
     '<div class="code-box">apiVersion: scheduling.volcano.sh/v1beta1\nkind: Queue\nmetadata:\n  name: '+esc(q.name)+

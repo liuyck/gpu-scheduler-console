@@ -185,15 +185,19 @@ Pod 模板补队列注解，控制台这边只负责把它喊出来。
 控制台的规则是：
 
 ```
-borrowed = max(allocated - deserved, 0)     # 我现在用的比应得的多 → 多出来的是借的
-lendable = max(deserved - allocated, 0)     # 我应得但没用满 → 可被别人借走的量
+borrowed = max(allocated - capability, 0)  # 用的比本队列配额上限还多 → 多出来的才是借的
+lendable = max(capability - allocated, 0)  # 配额内还空着 → 可被别人借走的量
 ```
 
-**这里有一个必须说清的口径坑**：叶子队列的 `spec.deserved` 为空时，代码回落到 `guarantee` 兜底，
-于是 `borrowed` 实际等于 `allocated - guarantee`，语义变成"**超出保底份额多少**"，而不是严格的
-"从别人那儿借了多少"。所以界面上的"跨队列借用"应当读作"超保底占用"。被问"这 8 张借的是谁家的"时，
-正确答案是"它超出自己 guarantee 的部分，谁家空着就是从谁家拿的，Volcano 不记录具体来源"——
-这也是为什么这个数只能标「推导」，不能当事实。
+**基准为什么是 capability 而不是 deserved**（口径已按原型校正过一次）：
+
+- 原型里的借用定义就是「超过配额上限」：`dept-a cap=8 used=10 → 借用 2`，占用条上超出的那一段画斜纹；
+  如果基准换成 deserved，同一个状态会被算成另一种数，跟原型对不上。
+- 真实集群上 deserved 也不适合当基准：v1.12 的 proportion 只把 `deserved` 回写到 `root` 队列，
+  叶子队列的 `spec.deserved` 常年为空；若回落到 `guarantee` 兜底，`dept-a` 明明只在配额内用了 4 张，
+  也会显示「借用 4 张」——把「配额内正常占用」误报成借用。
+- `deserved` 仍然显示，但只作为「调度器当前算出来的份额参考」，不参与借入/可借出判定。
+  所以界面上 borrowed 读作「超出自己配额上限、从别人空位里拿的部分」，而具体从哪家拿的，Volcano 不记录。
 
 ## 5. 排队原因分类器
 
@@ -428,7 +432,7 @@ Kueue Workload 从 admitted 变回 pending）。而 `console-action` 是唯一�
 | 4 | 所有数量从 Pod 实算 | 读 spec 或 `minMember` 反推 | spec 是"想要"，Pod 是"真的"；作业里最容易被抓的就是拿 spec 报数 | 快照必须一次拿全 Pod，不能漏 namespace |
 | 5 | CRD 版本做能力探测（v1beta2 → v1beta1），状态读 `status.state` | 写死某个版本 | 实机 CRD 只 served v1beta2，写死 v1beta1 会静默空列表；队列状态已从 spec 迁到 status | 每次启动多几次 discovery 调用 |
 | 6 | 原因分类器 8 类、固定优先级、结论带 evidence | 只给"资源不足"一句话 | 确定性原因（冻结/亲和性/未准入）必须先报，否则用户会去扩容一个根本不缺卡的集群 | 规则要跟着 Volcano/Kueue 语义维护，升级要回归 |
-| 7 | 借用/可借出按公式推导，界面标「推导」 | 假装集群有 borrowed 字段 | Volcano 没有这个字段；编一个数比不显示更糟 | 数字依赖 deserved 的算法，proportion 插件换配置会变 |
+| 7 | 借用/可借出按 `allocated` 与 `capability` 推导，界面标「推导」+ 斜纹 | 假装集群有 borrowed 字段；用 deserved 当基准 | Volcano 没有这个字段；用 deserved 会把配额内占用误算成借用（叶子队列 deserved 为空，回落 guarantee 更离谱） | 需自己承担"从谁家借的"说不清：Volcano 不记录来源 |
 | 8 | 队列配额按**整组**需求比 capability | 按单 Pod 比 | 6 Pod × 1 卡进 cap=4 的队列，第一个放得进、整组永远放不进，这才是真实形态 | 需要先算 `minMember × gpuPerPod`，依赖 Pod 反算正确 |
 | 9 | Σcapability = 22 < 24，刻意不建第 5 个部门队列 | 每个队列都给 8 卡 | 许诺过热会让 Pending 原因错乱（看着有额度其实没卡）；作业也只要 4 个队列 | 平台可用卡被压到 2 张，属主动让出 |
 | 10 | 事件多路合并并标 `source`，倒序 | 只展示 k8s Event | Event 缺"没有事件的变化"（队列分配量、Workload 准入），也答不了"这次改动是谁干的" | 多一路就多一处解析成本，时间格式要统一兜底 |
