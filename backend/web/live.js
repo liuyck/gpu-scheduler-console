@@ -65,6 +65,7 @@
     window.renderBars();
     window.renderQueues();
     window.renderJobs();
+    patchJobButtons();
     window.renderNodes();
     window.renderTimeline('overviewTimeline', window.EVENTS, 8);
     window.renderTimeline('eventTimeline', window.EVENTS);
@@ -439,6 +440,15 @@
 
   // 侧边栏那句「产品原型 · 数据为示意」在真数据页上是不成立的，只替换这一处陈述，
   // 以及总览脚注里「所有数值均为示意」半句；其余原型文案一律不动。
+  // 任务行右侧那个按钮，原型写的是「排队原因」。现在它打开的是完整任务详情
+  // （状态 + 调度原因 + 证据链 + Pod 列表），只叫「排队原因」会让人以为只对排队任务有效；
+  // 但它是原型 markup 里的文案，所以在这里改字，不碰 index.html。
+  function patchJobButtons() {
+    $$('#jobRows button').forEach(function (b) {
+      if (b.textContent.trim() === '排队原因') b.textContent = '任务详情';
+    });
+  }
+
   function fixDisclaimer() {
     var foot = $('.sidebar-foot');
     if (foot) foot.innerHTML = '真实集群 · 每 3 秒轮询<br>数据来自 /api/web 快照';

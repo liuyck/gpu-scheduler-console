@@ -92,7 +92,7 @@
 | 队列页 可借出 / 借入 两列 | 区分方向 | `queues[].lend / borrow`；表头「借出」→「可借出」 | `lend = max(0, cap − used)`；`borrow = max(0, used − cap)` | `01` §4；Volcano 不记录"谁借给谁"，只能给余量，所以表头必须改词 |
 | 队列页 改配额 / 新建队列 | 内联编辑 | `live.js` 接管原型按钮 → `POST /api/queues/{name}/capability`、`POST /api/queues` | 直写 Queue CR | `07` P2-1；实机建过 `dept-e` 再删掉 |
 | 队列页 冻结 / 解冻 | 一键切换 | `live.js` 接管 → `POST /api/queues/{name}/state` | `status.state ∈ {Open, Closed, Closing}` | `07` P0-4（非法值现在 400） |
-| 任务页 排队原因 | 可下钻到证据 | `live.js` 覆写 `showJob()`，复用原型 `openModal` 与 `.kv/.reason-box/.code-box` 样式 | `reason.go` 8 类 + 每类 `evidence` | `01` §5；弹窗给出证据列表与可直接复制的 kubectl 命令 |
+| 任务页 任务详情（原型按钮原写「排队原因」） | 可下钻到证据 | `live.js` 覆写 `showJob()` 并把按钮文案改成「任务详情」，复用原型 `openModal` 与 `.kv/.reason-box/.code-box` 样式 | `reason.go` 8 类 + 每类 `evidence` | `01` §5；弹窗给出状态、证据列表与可直接复制的 kubectl 命令 |
 | 任务页 置顶 / 驱逐 | 真写 API | `live.js` 接管 → `/priority`、`/evict` | patch PodGroup + 删 Pod | `03` G 段（含一次真实抢占）；置顶后弹回缺口/可抢占/可回收卡数 |
 | 任务页 状态筛选 | 全部状态可筛 | `live.js` 按真实数据补齐 `#fState` 选项 | Running/Pending/Preempted/Completed/Failed/Aborted | 原型只写死前三种（`01` §6.3） |
 | 节点页 卡位图例 | 原型有 4 态 | 运行时隐藏「预留（gang 待满足）」 | Pod 绑定结果 | `07` P2-5；K8s 没有 `reserved` 卡位状态，留着就是编状态 |

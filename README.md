@@ -71,7 +71,7 @@ Scheduler/                  原始作业包（index.html + README.md），只读
 | C | 4 队列 8/4/6/4，超额只排队 | `deploy/queues.yaml` + proportion 插件 | `demo.sh c` |
 | D | 借用与回收完整往返 | `demo/06-d-borrow-base.yaml`（借满 24 卡）→ `demo/07-reclaim.yaml`（触发 reclaim） | `demo.sh d` |
 | E | minMember=4 仅 2 卡空闲时全 Pending | `demo/09-fill-22.yaml` + `demo/03-gang-pending.yaml` | `demo.sh e` |
-| F | 4 类排队原因区分 | `backend/reason.go` + 控制台「排队原因」弹窗（附证据） | `demo.sh f` |
+| F | 4 类排队原因区分 | `backend/reason.go` + 控制台任务「任务详情」弹窗（附证据） | `demo.sh f` |
 | G | 置顶 / 驱逐 / 冻结真实生效 | `backend/api.go` 三个写接口，直接 patch PodGroup / 删 Pod / patch Queue | `demo.sh g` |
 | H | 自定义插件一个打分钩子生效 | `scheduler-plugin/zoneaware`（zone 60 + network 40，可撤销节点 -50） | `demo.sh h` |
 | I | TDM 白天推理优先 / 夜间训练优先 | `deploy/volcano/scheduler-configmap.yaml` 的 tdm 段 + `scripts/tdm.sh` | `bash scripts/tdm.sh on/close/off` |
