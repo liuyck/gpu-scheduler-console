@@ -1718,6 +1718,56 @@ func TestPriorityPatchesWorkload(t *testing.T) {
 	}
 }
 
+// 任务列表要按「生效优先级」从高到低排，与 Kueue 的准入顺序一致；
+// 优先级相同时还没结束的在前，再按创建时间新的在上。
+func TestJobsSortedByPriority(t *testing.T) {
+	w := newWorld(t)
+	w.addKueueJob(t) // kueue-infer-4p，Workload 优先级 0
+	suspend := true
+	// 再加一个优先级 5000 的作业（名字排在后面，确保不是按名字/时间碰巧对上）
+	w.batchJobs = append(w.batchJobs, batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "zeta-urgent", Namespace: "gpu-pool", UID: "z-uid"},
+		Spec: batchv1.JobSpec{
+			Parallelism: boolToInt32Ptr(1), Suspend: &suspend,
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name: "worker", Image: "busybox:1.36",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+					corev1.ResourceName(gpuResource): *resource.NewQuantity(1, resource.DecimalSI),
+				}},
+			}}}},
+		},
+	})
+	w.workloads = append(w.workloads, &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "Workload",
+		"metadata": map[string]interface{}{
+			"name": "job-zeta-urgent-zzz", "namespace": "gpu-pool",
+			"ownerReferences": []interface{}{map[string]interface{}{
+				"apiVersion": "batch/v1", "kind": "Job", "name": "zeta-urgent", "uid": "z-uid", "controller": true,
+			}},
+		},
+		"spec": map[string]interface{}{"queueName": "lq-dept-a", "priority": int64(5000)},
+		"status": map[string]interface{}{"conditions": []interface{}{
+			map[string]interface{}{"type": "QuotaReserved", "status": "True", "lastTransitionTime": time.Now().Format(time.RFC3339)},
+		}},
+	}})
+
+	c := w.build(t)
+	a := newApp(c)
+	s := mustSnapshot(t, a)
+	views := a.jobViews(s, map[string]reasonResult{})
+	if len(views) < 2 {
+		t.Fatalf("至少要两个任务才能验证排序，实际 %d", len(views))
+	}
+	if views[0].Name != "zeta-urgent" {
+		var order []string
+		for _, v := range views {
+			order = append(order, fmt.Sprintf("%s(prio=%d)", v.Name, v.Priority))
+		}
+		t.Fatalf("高优先级任务应排第一，实际顺序 %v", order)
+	}
+}
+
 // 队列列表顺序：优先级高的在前，同优先级按创建时间（老的在前、新建的垫底）。
 // 不能按名字排——新建一个叫 "aaa" 的队列会插到 dept-a 前面，看起来像队列被顶替了。
 func TestNewQueueSortsLast(t *testing.T) {

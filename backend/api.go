@@ -272,7 +272,29 @@ func (a *App) jobViews(s *snapshot, reasons map[string]reasonResult) []apiJob {
 			Reason:     r.Detail, ReasonCode: r.Code, ReasonLabel: r.Label,
 		})
 	}
+	// 任务列表按「生效优先级」从高到低排——这就是 Kueue 看准入顺序的口径，
+	// 页面顺序必须和调度器的判断一致，否则用户会问「为什么它在上面却没跑」。
+	// 优先级相同时：还没结束的（在跑/排队）先于已结束的，再按创建时间新的在上。
+	sort.SliceStable(out, func(i, k int) bool {
+		if out[i].Priority != out[k].Priority {
+			return out[i].Priority > out[k].Priority
+		}
+		doneI, doneK := jobFinished(out[i].State), jobFinished(out[k].State)
+		if doneI != doneK {
+			return !doneI
+		}
+		return out[i].CreatedISO > out[k].CreatedISO
+	})
 	return out
+}
+
+// jobFinished 判断任务是否已经结束（完成 / 失败）。排序时用它把"还在排队/在跑"的顶到前面。
+func jobFinished(state string) bool {
+	switch state {
+	case "Complete", "Completed", "Succeeded", "Failed":
+		return true
+	}
+	return false
 }
 
 // recentPreempt 用事件流判断任务最近是否被抢占
