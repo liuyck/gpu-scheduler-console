@@ -79,7 +79,7 @@
 | A | 环境与卡数（3 节点 × 8 = 24 张假卡） | ✅ 实机 | `docs/06` §2；`evidence/live-overview.json` |
 | B | 调度器为 Volcano、任务真跑 | ✅ 实机 | `docs/06` §2、`evidence/live-after-fix.json`（`scheduler.version`） |
 | C | 4 队列配额 8/4/8/4（Σ=24，等于集群总卡，无全局余量），准入由 Kueue `nominalQuota` 把关 | ✅ 实机 | `docs/06` §3；`kubectl get clusterqueue cq-dept-b -o yaml` |
-| D | 借出 → 回收往返（cohort + `reclaimWithinCohort=Any`） | ✅ 实机（借用 + 回收都复现过，见 `docs/04` §5.1） | `docs/06` §3 |
+| D | 借出 → 回收往返（cohort + `reclaimWithinCohort=LowerPriority`） | ✅ 实机（`Any` 也上机验证过，因同优先级互挤回退，见 `docs/04` §5.1） | `docs/06` §3 |
 | E | gang 调度 | ✅ 实机 | `docs/06` §3（22/24 后提 4 Pod → `gang`） |
 | F | 亲和性 / 冻结 | ✅ 实机（仅 `nodeSelector` 路径） | `docs/06` §3 |
 | G | 置顶 / 驱逐 / 冻结三项手动干预 | ✅ 实机（含一次真实抢占） | `docs/06` §3、§4 |
@@ -183,8 +183,8 @@ Volcano 侧字段的语义（字段名与 `v1beta1.Queue.Status` 对齐）：
 `spec.guarantee`（保底份额，reclaim 不会把队列压到它以下），但我们不用。理由是保底会和借用叠成两套账：页面要同时解释"配额内 / 保底 / 借来的"三层，
 运维改一个数字还要判断另一个数字的约束，而它带来的收益（队列被回收时的下限）可以用更简单的办法拿到——
 `ΣnominalQuota ≤ 集群总卡数` 保证不超卖（本项目 8/4/8/4 = 24/24，正好顶到边界、没有平台余量），
-`reclaimable: true` 保证已发出去的卡在 Volcano 侧收得回来，cohort 侧则靠 `reclaimWithinCohort=Any`
-把被借走的份额要回来（见 `docs/04` §5.1）。少一层预算，
+`reclaimable: true` 保证已发出去的卡在 Volcano 侧收得回来，cohort 侧则靠 `reclaimWithinCohort=LowerPriority`
+按优先级回收（`Any` 的实测代价见 `docs/04` §5.1）。少一层预算，
 少一类"配额 4 保底 2 到底能跑几个"的追问。
 
 **`deserved` 的位置是这张表唯一的反直觉点**：v1.12 的 proportion 插件把结果写回 **`spec.deserved`**（不是
@@ -222,8 +222,9 @@ Error from server: admission webhook "validatequeue.volcano.sh" denied the reque
 
 配额之和 = **24**（8+4+8+4），总卡数 24。`ΣnominalQuota = 24 = 总卡数` 是这个设计的地基：部门队列之间
 可以互相借，但**不超卖**——任何时刻四个人加起来最多就是 24 张。代价也很实际：**没有平台级余量**，
-一个部门借满就把 cohort 借空，别的部门要拿回自己的份额只能靠 cohort 回收（`reclaimWithinCohort=Any`，
-实测见 `docs/04` §5.1）。
+一个部门借满就把 cohort 借空；别人要拿回自己的份额，只能靠"优先级更高的作业"触发 cohort 回收
+（`reclaimWithinCohort=LowerPriority`），或者从源头限制借入（`borrowingLimit`）。两者取舍与实测见
+`docs/04` §5.1。
 
 **如果配额之和 > 集群总卡数会怎样**：不会报错，也不会崩溃，只是"许诺过热"——每个队列都以为
 自己最多能到 8 卡，实际只有 24 卡可分，于是先到先得，后到的队列在 `allocated` 达不到自己的配额时

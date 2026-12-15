@@ -70,8 +70,10 @@
    里的「集群空闲 N 张 / 整组需要 M 张」这行字，而不是再加一个 code。
 4. 本项目不设第二层保底（`spec.guarantee`）：配额就是 Kueue `nominalQuota` 一个数字（Volcano 的
    capability 与之同值，只作落地上限）。四个部门 8/4/8/4，`Σnominal = 24` 正好等于集群总卡，
-   **没有平台级余量**——所以"我 4 张配额却排不上队"只能靠 cohort 回收来解：`reclaimWithinCohort=Any`
-   （见 `docs/04` §5.1）。`reclaimable: true` 只影响 Volcano 落地侧的抢占，管不到准入。
+   **没有平台级余量**——所以"我 4 张配额却排不上队"要么靠优先级更高的作业触发 cohort 回收
+   （`reclaimWithinCohort=LowerPriority`），要么从源头限制借入（`borrowingLimit`）。曾经把回收改成
+   `Any` 让同优先级也能被收回，实测会出现同优先级来回互挤，已回退，见 `docs/04` §5.1。
+   `reclaimable: true` 只影响 Volcano 落地侧的抢占，管不到准入。
    硬要再叠一层保底，只会多出"配额 4 保底 2 到底能跑几个"这类问题。
 
 ## 6. 原型元素 × 实现对照（页面级，评审可逐行打勾）

@@ -108,7 +108,8 @@ kubectl --kubeconfig "$KC" -n gpu-pool get job train-multimodal -o jsonpath='{.s
 
 > 本节记录的是**改造前**（配额住在 Volcano `capability` 上）的实机往返，事实仍成立。
 > 改为「Kueue 管准入」之后，借用的**裁决权**移到了 cohort（`borrowWithinCohort=LowerPriority`），
-> 回收走 `reclaimWithinCohort=Any`（`docs/04` §5.1：`LowerPriority` 在抢方优先级已是 0 时永远立不起来）；`deploy/demo/06/07` 已转成 `PodGroup + batch Job`，
+> 回收走 `reclaimWithinCohort=LowerPriority`（按优先级回收；`Any` 也上机试过，会因同优先级互挤回退，
+> 见 `docs/04` §5.1）；`deploy/demo/06/07` 已转成 `PodGroup + batch Job`，
 > 但要按 cohort 口径重跑一遍才算新的实机证据。在那之前，本节按"借用已复现、回收待复测"记账。
 
 **实现**（`deploy/demo/06-d-borrow-base.yaml` → `07-reclaim.yaml`）

@@ -49,12 +49,12 @@ spec:
   cohortName: gpu-cohort
   preemption:
     withinClusterQueue: LowerPriority
-    # 回收（把被别人借走的份额要回来）不按优先级挑受害者：Any。
-    # 起因是实测：dept-a 借满到 24/24，dept-b 自己 nominal 4 全空，但 cohort 剩余 0，
-    # 4 卡任务一直 WaitingForQuota；而它 priority=0，dept-a 在跑的作业是 0/0/1/2，
-    # 没有严格更低优先级的受害者，LowerPriority 的回收永远不成立。
-    # 配额是"保障"不是"先到先得"，所以回收按 Any：谁占了份额就收谁的。
-    reclaimWithinCohort: Any
+    # 回收只收"严格更低优先级"的借用量。曾经试过 Any（任意优先级都能被回收，
+    # 用来救"抢方优先级已是最低 0、永远回收不到"的局面），实机跑出来的代价是
+    # 同优先级互挤：dept-b 的 4 卡任务跑完 120 秒后，dept-a 立刻又把 4 张借回去，
+    # 两个部门来回抢同一批卡。要"份额必须能要回来"，正确的工具是 borrowingLimit
+    # （不让一个队列借空 cohort），不是把优先级门槛关掉。见 docs/04 §5.1。
+    reclaimWithinCohort: LowerPriority
     borrowWithinCohort:
       policy: LowerPriority
   resourceGroups:
@@ -84,12 +84,12 @@ spec:
   cohortName: gpu-cohort
   preemption:
     withinClusterQueue: LowerPriority
-    # 回收（把被别人借走的份额要回来）不按优先级挑受害者：Any。
-    # 起因是实测：dept-a 借满到 24/24，dept-b 自己 nominal 4 全空，但 cohort 剩余 0，
-    # 4 卡任务一直 WaitingForQuota；而它 priority=0，dept-a 在跑的作业是 0/0/1/2，
-    # 没有严格更低优先级的受害者，LowerPriority 的回收永远不成立。
-    # 配额是"保障"不是"先到先得"，所以回收按 Any：谁占了份额就收谁的。
-    reclaimWithinCohort: Any
+    # 回收只收"严格更低优先级"的借用量。曾经试过 Any（任意优先级都能被回收，
+    # 用来救"抢方优先级已是最低 0、永远回收不到"的局面），实机跑出来的代价是
+    # 同优先级互挤：dept-b 的 4 卡任务跑完 120 秒后，dept-a 立刻又把 4 张借回去，
+    # 两个部门来回抢同一批卡。要"份额必须能要回来"，正确的工具是 borrowingLimit
+    # （不让一个队列借空 cohort），不是把优先级门槛关掉。见 docs/04 §5.1。
+    reclaimWithinCohort: LowerPriority
     borrowWithinCohort:
       policy: LowerPriority
   resourceGroups:
@@ -119,12 +119,12 @@ spec:
   cohortName: gpu-cohort
   preemption:
     withinClusterQueue: LowerPriority
-    # 回收（把被别人借走的份额要回来）不按优先级挑受害者：Any。
-    # 起因是实测：dept-a 借满到 24/24，dept-b 自己 nominal 4 全空，但 cohort 剩余 0，
-    # 4 卡任务一直 WaitingForQuota；而它 priority=0，dept-a 在跑的作业是 0/0/1/2，
-    # 没有严格更低优先级的受害者，LowerPriority 的回收永远不成立。
-    # 配额是"保障"不是"先到先得"，所以回收按 Any：谁占了份额就收谁的。
-    reclaimWithinCohort: Any
+    # 回收只收"严格更低优先级"的借用量。曾经试过 Any（任意优先级都能被回收，
+    # 用来救"抢方优先级已是最低 0、永远回收不到"的局面），实机跑出来的代价是
+    # 同优先级互挤：dept-b 的 4 卡任务跑完 120 秒后，dept-a 立刻又把 4 张借回去，
+    # 两个部门来回抢同一批卡。要"份额必须能要回来"，正确的工具是 borrowingLimit
+    # （不让一个队列借空 cohort），不是把优先级门槛关掉。见 docs/04 §5.1。
+    reclaimWithinCohort: LowerPriority
     borrowWithinCohort:
       policy: LowerPriority
   resourceGroups:
@@ -154,12 +154,12 @@ spec:
   cohortName: gpu-cohort
   preemption:
     withinClusterQueue: LowerPriority
-    # 回收（把被别人借走的份额要回来）不按优先级挑受害者：Any。
-    # 起因是实测：dept-a 借满到 24/24，dept-b 自己 nominal 4 全空，但 cohort 剩余 0，
-    # 4 卡任务一直 WaitingForQuota；而它 priority=0，dept-a 在跑的作业是 0/0/1/2，
-    # 没有严格更低优先级的受害者，LowerPriority 的回收永远不成立。
-    # 配额是"保障"不是"先到先得"，所以回收按 Any：谁占了份额就收谁的。
-    reclaimWithinCohort: Any
+    # 回收只收"严格更低优先级"的借用量。曾经试过 Any（任意优先级都能被回收，
+    # 用来救"抢方优先级已是最低 0、永远回收不到"的局面），实机跑出来的代价是
+    # 同优先级互挤：dept-b 的 4 卡任务跑完 120 秒后，dept-a 立刻又把 4 张借回去，
+    # 两个部门来回抢同一批卡。要"份额必须能要回来"，正确的工具是 borrowingLimit
+    # （不让一个队列借空 cohort），不是把优先级门槛关掉。见 docs/04 §5.1。
+    reclaimWithinCohort: LowerPriority
     borrowWithinCohort:
       policy: LowerPriority
   resourceGroups:

@@ -138,9 +138,9 @@ spec:
               nominalQuota: "8"
   queueingStrategy: BestEffortFIFO
   preemption:
-    reclaimWithinCohort: Any
+    reclaimWithinCohort: LowerPriority   # 跨队列回收也按优先级，理由见 §5.1
     borrowWithinCohort:
-      policy: Never                # 本项目用 LowerPriority：只允许高优先级抢低优先级的借用
+      policy: LowerPriority              # 只允许高优先级抢低优先级的借用
 ---
 # 3. LocalQueue：用户侧的队列入口（命名空间 + 名字 = 作业 label 里的 lq-dept-a）
 apiVersion: kueue.x-k8s.io/v1beta2
@@ -295,17 +295,19 @@ Volcano 影子队列不设 `capability`，也**不参与**上述任何读数；�
 2. **队列权重只在一处配**：公平性交给 Kueue 的 cohort（或 Volcano 的 `weight`），**不要两边都配**，
    否则同一份"公平"被算两遍。
 3. **抢占只在一处裁决**：本项目给每个 ClusterQueue 开了 `preemption.withinClusterQueue=LowerPriority`，
-   `reclaimWithinCohort=Any`（跨队列回收，见 §5.1），`borrowWithinCohort.policy=LowerPriority`——**准入侧的
+   `reclaimWithinCohort=LowerPriority`（跨队列回收同样按优先级，见 §5.1 的实测与取舍），
+   `borrowWithinCohort.policy=LowerPriority`——**准入侧的
    抢占由 Kueue 判**（确定该不该把额度从别的 Workload 手里要回来）；Volcano 侧不再额外开 `preempt` 去抢
    同队列同优先级的 Pod（v1.12 的 `preempt` 没有优先级资格门槛，实测会同优先级互抢，把 4 跑 4 卡的作业拖死）。
    换言之：**"谁该让出配额"由 Kueue 决定，"让出后 Pod 落哪张卡"由 Volcano 决定**。
 4. **冲突可观测**：控制台把 `Workload.Priority` 与 `PodGroup.priority` 并列展示，两者不一致时直接标红——
    这类不一致是配置错误，不应该被"平均"掉。
 
-### 5.1 为什么 `reclaimWithinCohort` 是 `Any` 而不是 `LowerPriority`
+### 5.1 跨队列回收：`LowerPriority` vs `Any`（两版都上过机）
 
-实测现场（2026-12-15）：dept-a 借满 `24/24`（`borrowed=16`），dept-b 自己 `nominalQuota=4` 且用量 0，
-但作业 `trrain-test-b`（priority 0、4 卡）一直 `WaitingForQuota: insufficient unused quota ... 4 more needed`。
+现场（2026-12-15）：dept-a 借满 `24/24`（`borrowed=16`），dept-b 自己 `nominalQuota=4` 且用量 0，
+作业 `trrain-test-b`（priority 0、4 卡）却一直
+`WaitingForQuota: insufficient unused quota ... 4 more needed`，排了 12766 秒。
 
 原因是准入的可用量按 **cohort 路径取最小值**，不是只看本队列：
 
@@ -315,25 +317,34 @@ available(cq-dept-b) = min(nominal 4 − used 0, cohort 24 − cohortUsed 24) = 
 
 `nominalQuota` 是"份额"，不是预留的卡。dept-a 的 `borrowingLimit` 没设（不限），把整个 cohort 借空了。
 
-而 `LowerPriority` 的回收需要**严格更低优先级**的受害者：抢方 priority=0，dept-a 在跑的是 0/0/1/2，
-没有更低的 → 回收永不成立，日志里只有 `WaitingForQuota`。
+`LowerPriority` 的回收需要**严格更低优先级**的受害者：抢方 priority=0，dept-a 在跑的是 0/0/1/2，
+没有更低的 → 回收永不成立，日志里只有 `WaitingForQuota`。这是规则的**正确表现**，不是 bug：
+在"按优先级回收"的语义下，一个最低优先级的作业本来就不该挤掉同优先级的人。
 
-改成 `Any` 之后同一实验（把 4 个 CQ 都改成 `Any`，等 6 秒）：
+后来把 4 个 CQ 都改成 `Any` 做过一轮实测，确认机制可用、也确认了代价：
 
 ```
-job-trrain-test-2 (dept-a, 8 卡) → REASON=WaitingForQuota   ← 被踢
-job-trrain-test-b (dept-b, 4 卡) → QuotaReserved → Admitted
+job-trrain-test-2 (dept-a, 8 卡) → Stopped / WaitingForQuota   ← 被回收
+job-trrain-test-b (dept-b, 4 卡) → QuotaReserved → Admitted，4 Pod Running
 cq-dept-a GPU 24→16 borrowed 16→8；cq-dept-b GPU 0→4
+日志：Preempted ... due to reclamation within the cohort;
+      preemptor path: /gpu-cohort/cq-dept-b; preemptee path: /gpu-cohort/cq-dept-a
 ```
 
-Kueue 日志原文：`Preempted ... due to reclamation within the cohort; preemptor path: /gpu-cohort/cq-dept-b;
-preemptee path: /gpu-cohort/cq-dept-a`，随后 `Admitted by ClusterQueue cq-dept-b`（排队 12766s 后放行）。
+**代价（实测出现，非理论担忧）**：`trrain-test-b` 跑完 120 秒、作业收尾后，`trrain-test-2` 立刻又把 4 张
+借回去，`cq-dept-a` 回到 24/16。同优先级会**互相来回挤**——两个部门都提交作业时，谁后到谁赢，谁跑完
+谁被挤回去，长期驻留任务会被反复重启。`Any` 关掉的是"优先级门槛"这一层语义，而这一层恰恰是 Kueue
+准入模型里最该保住的东西。
 
-代价要讲清楚：`Any` 意味着**同优先级也会互相回收**——一个部门提交新作业，可能把另一部门正在跑的
-同优先级作业踢回队列（受害者会重新排队，`Job` 被 `Stopped`、Pod 全部删除）。所以它回答的是"配额是保障
-还是先到先得"这个业务问题；本项目选"保障"。如果不想这么激进，两条替代路线：给 borrower 设
-`borrowingLimit`（从根上不让一个队列借空 cohort），或给新建作业默认带一点优先级让 `LowerPriority`
-能立起来。
+**最终决定：回到 `LowerPriority`**。理由是"配额是保障"这个诉求不该靠取消门槛来实现：
+
+| 想要的效果 | 正确的工具 | 说明 |
+|---|---|---|
+| 不让一个队列借空 cohort | `borrowingLimit`（按资源设） | 从源头限住借入上限，cohort 里常留份额给别的部门 |
+| 让新作业能挤掉低优先级老作业 | `Workload.spec.priority` / 置顶（max+1） | 优先级已经是真开关，实测立即触发 |
+| 同优先级互挤 | **不要**用 `Any` 换 | 会把常驻任务拖成反复重启 |
+
+也就是说，剩下的解法方向是 `borrowingLimit`（这次没做，仍在待定清单里），而不是放宽回收门槛。
 
 ## 6. 队列冻结只拦准入，不拦提交
 
