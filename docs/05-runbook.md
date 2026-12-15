@@ -95,7 +95,10 @@ Windows 也行，是新环境「先确认代码没问题」的第一道关口。
   clusterqueues/localqueues，外加 `create` podgroups/jobs（提交作业）、`patch` podgroups/jobs/queues/
   clusterqueues（置顶、冻结、改配额）与 `delete` pods（驱逐）。
 - 控制台没有登录与会话（作业明确不要求）；暴露到公网前必须加反向代理鉴权。
-- 演示用的 `busybox` 镜像与 `sleep 86400` 是为"任务真跑起来"服务的，不带任何业务逻辑。
+- 演示用的 `busybox` 镜像与容器里的 `sleep` 是为"任务真跑起来"服务的，不带任何业务逻辑。
+  **执行时长是提交参数**（`POST /api/jobs` 的 `duration`，单位秒，默认 120，上限 86400），
+  提交表单里也能填；值会写进 Job 注解 `console.duration`，`kubectl describe` 一眼可见。
+  跑完容器正常退出，作业变 `Completed`，卡位自动归还——不要再写死长时长，否则演示作业会一直占卡。
 
 ## 6. Code Review 指引（按 importance 排序）
 

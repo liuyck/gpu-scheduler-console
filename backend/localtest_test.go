@@ -1610,6 +1610,68 @@ func TestFrozenQueueStillAcceptsSubmit(t *testing.T) {
 	}
 }
 
+// 模拟负载的执行时长是提交参数（duration，秒，默认 120）。
+// 写死长时长会让每个演示作业都变成常驻占卡对象，把卡池吃满、掩盖真实调度行为。
+func TestSubmitDurationParameter(t *testing.T) {
+	w := newWorld(t)
+	c := w.build(t)
+	a := newApp(c)
+	mustSnapshot(t, a)
+	mux, err := routes(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	submit := func(body string) (int, map[string]interface{}) {
+		resp, err := http.Post(srv.URL+"/api/jobs", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST /api/jobs: %v", err)
+		}
+		defer resp.Body.Close()
+		var out map[string]interface{}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	cmdOf := func(name string) (string, string) {
+		job, err := c.dyn.Resource(gvrBatchJob).Namespace("gpu-pool").Get(context.Background(), name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("作业 %s 没建出来：%v", name, err)
+		}
+		cmd := ""
+		if list, ok, _ := unstructured.NestedSlice(job.Object, "spec", "template", "spec", "containers"); ok && len(list) > 0 {
+			if m, ok := list[0].(map[string]interface{}); ok {
+				if c, ok, _ := unstructured.NestedStringSlice(m, "command"); ok {
+					cmd = strings.Join(c, " ")
+				}
+			}
+		}
+		return cmd, job.GetAnnotations()["console.duration"]
+	}
+
+	// 默认 120 秒
+	if code, body := submit(`{"name":"dur-default","queue":"dept-b","replicas":1,"gpuPerPod":1,"minAvailable":1}`); code != 200 {
+		t.Fatalf("默认时长提交应 200，实际 %d（%v）", code, body)
+	}
+	if cmd, ann := cmdOf("dur-default"); !strings.Contains(cmd, "sleep 120") || ann != "120s" {
+		t.Fatalf("默认执行时长应为 120 秒，实际 command=%q annotation=%q", cmd, ann)
+	}
+
+	// 显式指定 30 秒
+	if code, body := submit(`{"name":"dur-30","queue":"dept-b","replicas":1,"gpuPerPod":1,"minAvailable":1,"duration":30}`); code != 200 {
+		t.Fatalf("duration=30 提交应 200，实际 %d（%v）", code, body)
+	}
+	if cmd, ann := cmdOf("dur-30"); !strings.Contains(cmd, "sleep 30") || ann != "30s" {
+		t.Fatalf("执行时长应取请求值 30，实际 command=%q annotation=%q", cmd, ann)
+	}
+
+	// 超范围直接 400，不写脏对象
+	if code, body := submit(`{"name":"dur-bad","queue":"dept-b","replicas":1,"gpuPerPod":1,"minAvailable":1,"duration":999999}`); code != 400 {
+		t.Fatalf("duration 超上限应 400，实际 %d（%v）", code, body)
+	}
+}
+
 // 冻结的判据必须来自 Kueue 的 Workload condition（reason=Suspended），
 // 而不是靠数字猜。实测两种 reason 互斥：冻结写 Suspended，缺配额写 WaitingForQuota，
 // 喂错方向就会出现「让运维去加配额，其实是要解冻」。

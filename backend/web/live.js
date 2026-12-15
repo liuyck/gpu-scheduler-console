@@ -380,6 +380,11 @@
       {
         key: 'minAvailable', label: 'minMember（gang 最小成员数）', value: '1', numeric: true,
         hint: 'Volcano 的 gang 语义：凑不满这个数，整组都不启动；一般填 Pod 数量'
+      },
+      {
+        // 容器是 sleep 出来的模拟负载，所以「跑多久」就是任务本身的参数，默认 2 分钟。
+        key: 'duration', label: '执行时长（秒）', value: '120', numeric: true,
+        hint: '模拟负载的 sleep 秒数，跑完作业即 Completed；想看长跑占卡效果再调大'
       }
     ], '提交', function (v, btn) {
       btn.disabled = true;
@@ -388,7 +393,8 @@
       api('POST', '/api/jobs', {
         name: v.name, queue: v.queue,
         gpuPerPod: parseInt(v.gpuPerPod, 10) || 1,
-        replicas: replicas, minAvailable: minAvailable
+        replicas: replicas, minAvailable: minAvailable,
+        duration: parseInt(v.duration, 10) || 120
       }).then(function () {
         // 超额不再拒绝、也不弹窗提示：作业照常创建，会排队与否由调度器决定，
         // 页面上队列条的 queued 和事件时间线里那条 warn 记录足够说明情况。

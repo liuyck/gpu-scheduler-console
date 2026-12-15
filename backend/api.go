@@ -1200,6 +1200,11 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		PriorityCls  string `json:"priorityClass"`
 		Image        string `json:"image"`
 		Zone         string `json:"zone"`
+		// Duration 是这个模拟任务的执行时长（秒）。容器是 sleep 出来的假负载，
+		// 时长就是「任务跑多久」本身，所以它是业务参数而不是写死的常量：
+		// 演示 gang/排队要短（默认 120 秒，两分钟就该看到 Completed），
+		// 要观察长跑占卡效果再调大。
+		Duration int64 `json:"duration"`
 	}{}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体必须是 JSON"})
@@ -1238,6 +1243,15 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.PriorityCls == "" {
 		body.PriorityCls = "gpu-normal"
+	}
+	// 执行时长：默认 120 秒。上限 86400（一天）——再长的模拟负载没有意义，
+	// 只会变成「提交完忘了删、卡池一直被占」的演示垃圾。
+	if body.Duration == 0 {
+		body.Duration = 120
+	}
+	if body.Duration < 1 || body.Duration > 86400 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "duration 必须 1..86400 秒"})
+		return
 	}
 
 	s, _, _ := a.current()
@@ -1387,6 +1401,9 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 				"console.created-by":    "gpu-scheduler-console",
 				"console.queue":         body.Queue,
 				"console.min-available": fmt.Sprintf("%d", body.MinAvailable),
+				// 执行时长也落到对象上：kubectl describe 就能看出这个作业是多久的模拟负载，
+				// 不用去翻提交时填了什么。
+				"console.duration": fmt.Sprintf("%ds", body.Duration),
 			},
 		},
 		"spec": map[string]interface{}{
@@ -1406,9 +1423,12 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 					"restartPolicy": "OnFailure",
 					"nodeSelector":  nodeSelector,
 					"containers": []interface{}{map[string]interface{}{
-						"name":    "worker",
-						"image":   body.Image,
-						"command": []interface{}{"sh", "-c", "echo " + body.Name + " running; sleep 86400"},
+						"name":  "worker",
+						"image": body.Image,
+						// 容器是模拟负载：按 duration 秒睡完正常退出，作业随即 Completed。
+						// 时长来自请求参数（默认 120 秒），原先写死 86400 是为了「一直跑着好看」，
+						// 结果每提交一次就留一个占卡的常驻作业，卡池被演示作业吃满。
+						"command": []interface{}{"sh", "-c", fmt.Sprintf("echo %s running; sleep %d", body.Name, body.Duration)},
 						"resources": map[string]interface{}{
 							"limits": map[string]interface{}{
 								"cpu":       body.CPU,
@@ -1444,8 +1464,8 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	a.events.add(Event{Time: time.Now(), Level: "info", Kind: "action", Subject: body.Name,
-		Message: fmt.Sprintf("提交作业 <b>%s</b>：队列 %s，%d Pod × %d 卡（minAvailable=%d，%s）；作业以 suspend 状态交给 Kueue %s 排队准入",
-			body.Name, body.Queue, body.Replicas, body.GPUPerPod, body.MinAvailable, body.PriorityCls, lqName(body.Queue)),
+		Message: fmt.Sprintf("提交作业 <b>%s</b>：队列 %s，%d Pod × %d 卡（minAvailable=%d，%s，执行 %d 秒）；作业以 suspend 状态交给 Kueue %s 排队准入",
+			body.Name, body.Queue, body.Replicas, body.GPUPerPod, body.MinAvailable, body.PriorityCls, body.Duration, lqName(body.Queue)),
 		Meta: "操作来源：控制台；准入由 Kueue 决定，拿到配额后 Pod 交给 Volcano 做 gang 与 zone 决策", Source: "console-action"})
 	if quotaNote != "" {
 		a.events.add(Event{Time: time.Now(), Level: "warn", Kind: "action", Subject: body.Name,
