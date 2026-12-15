@@ -207,7 +207,7 @@ func (a *App) diff(s *snapshot) {
 			msg = fmt.Sprintf("队列 <b>%s</b> 状态 %s → %s", q.Name, orDash(oldState), q.State)
 			if q.State != "Open" {
 				lv = "warn"
-				msg += "（冻结：新提交的作业会被 admission webhook 拒绝，已在跑的 Pod 不受影响）"
+				msg += "（冻结：暂停发配额，新作业仍可提交但会停在准入前；已在跑的 Pod 不受影响）"
 			} else {
 				lv = "ok"
 				msg += "（解冻，恢复接收新作业）"

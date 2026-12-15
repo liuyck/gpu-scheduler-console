@@ -1264,12 +1264,13 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		q.QuotaReserved = sq.QuotaReserved
 		q.Admitted = sq.Admitted
 	}
-	if queueFrozen(q.State) {
-		writeJSON(w, http.StatusConflict, map[string]string{
-			"error": fmt.Sprintf("队列 %s 处于 %s，Volcano 的 admission webhook 会直接拒绝新作业（先解冻）", q.Name, q.State),
-		})
-		return
-	}
+	// 队列冻结不拦提交：冻结的语义是「暂停发配额」，不是「不许交作业」。
+	// 实测（Kueue v0.21.1 + CQ stopPolicy=Hold）：Job 照样能创建，Workload 立刻生成，
+	// 只是 QuotaReserved 条件停在 reason=Suspended / message="ClusterQueue cq-x is inactive"，
+	// Job 保持 suspend、一个 Pod 都不创建；解冻后 3 秒内自动准入。
+	// 所以这里只留一个提示，不给 409 —— 早先那句「Volcano webhook 会拒绝」既不符合事实，
+	// 也把「提交」和「准入」两层语义搅成了一件。
+	frozen := queueFrozen(q.State)
 
 	// 准入闸门在 Kueue，所以先确认「这个队列在 Kueue 侧存在」。
 	// LocalQueue 缺失时 Kueue 不会给作业建 Workload，Job 会永远 suspend 且页面上没有任何原因——
@@ -1287,8 +1288,12 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	}
 	// 超额不拦截：交给 Kueue 排。差别在于「排队」现在是干净排队——
 	// 没拿到配额的作业保持 suspend、一个 Pod 都不会创建，而不是先造出一批 Pending Pod 再去抢。
-	var quotaNote string
-	if q.Capability > 0 {
+	var quotaNote, frozenNote string
+	if frozen {
+		// 冻结时只说冻结：再叠一句「超出配额」会把真正的原因埋掉（此时配额根本不会被检查）。
+		frozenNote = fmt.Sprintf("队列 %s 已冻结（ClusterQueue %s 处于 Hold）：作业已创建并停在准入前，解冻后自动准入，冻结期间不会创建 Pod",
+			q.Name, cqName(q.Name))
+	} else if q.Capability > 0 {
 		need := body.MinAvailable * body.GPUPerPod
 		reserved := q.QuotaReserved
 		if q.Admitted == 0 && reserved == 0 {
@@ -1448,9 +1453,20 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 			Meta:    fmt.Sprintf("queue=%s · capability=%d · quotaReserved=%d", q.Name, q.Capability, q.QuotaReserved),
 			Source:  "console-action"})
 	}
+	if frozenNote != "" {
+		a.events.add(Event{Time: time.Now(), Level: "warn", Kind: "action", Subject: body.Name,
+			Message: fmt.Sprintf("<b>%s</b> 提交到已冻结队列 %s：作业已创建，等待解冻后准入（不会创建 Pod）", body.Name, q.Name),
+			Meta:    fmt.Sprintf("queue=%s · stopPolicy=Hold · 解冻后自动准入", q.Name),
+			Source:  "console-action"})
+	}
 	out := map[string]interface{}{"ok": true, "name": body.Name, "namespace": body.Namespace}
 	if quotaNote != "" {
 		out["warning"] = quotaNote
+		out["queued"] = true
+	}
+	if frozenNote != "" {
+		out["note"] = frozenNote
+		out["frozen"] = true
 		out["queued"] = true
 	}
 	writeJSON(w, http.StatusOK, out)

@@ -123,6 +123,11 @@ type jobInfo struct {
 	Suspended     bool
 	Admitted      bool   // Kueue Workload 已准入（QuotaReserved/Admitted 条件为 True）
 	AdmissionNote string // 未准入时 Workload condition 的原文，页面直接展示
+	// AdmissionCode 是 Workload 上 QuotaReserved 条件的 reason 原文，用来区分「为什么没准入」：
+	//   Suspended        → 队列被冻结（message: ClusterQueue xxx is inactive）
+	//   WaitingForQuota  → 配额不够（message: insufficient unused quota for nvidia.com/gpu ...）
+	// 这两件事的处置方向相反（一个是去解冻，一个是等配额/加配额），只能靠这个字段分，不能靠数字猜。
+	AdmissionCode string
 	Orphan        bool   // Kind=PodGroup 且没有宿主 Job：字段无法反算，界面上必须显式标注
 	PodGroup      string // 归属的 PodGroup 名（真实集群里是 "<job>-<uid>" 或 "podgroup-<uid>"）
 	Priority      int64
@@ -196,18 +201,23 @@ type podSnapshot struct {
 }
 
 type workloadInfo struct {
-	Name       string
-	Namespace  string
-	Queue      string
-	ClusterQ   string
-	OwnerKind  string
-	OwnerName  string
-	GPU        int64
-	Admitted   bool
-	QuotaRes   bool
-	Conditions []conditionInfo
-	CreatedAt  time.Time
-	Pods       []string
+	Name      string
+	Namespace string
+	Queue     string
+	ClusterQ  string
+	OwnerKind string
+	OwnerName string
+	GPU       int64
+	Admitted  bool
+	QuotaRes  bool
+	// QuotaReason / QuotaMessage 是 QuotaReserved 条件的原文，也是「为什么没拿到配额」的唯一权威答案：
+	// 冻结队列时 Kueue 写 reason=Suspended、message="ClusterQueue cq-x is inactive"；
+	// 配额不够时写 reason=WaitingForQuota、message="insufficient unused quota for nvidia.com/gpu ..."。
+	QuotaReason  string
+	QuotaMessage string
+	Conditions   []conditionInfo
+	CreatedAt    time.Time
+	Pods         []string
 }
 
 type snapshot struct {
@@ -851,8 +861,15 @@ func (c *cluster) loadWorkloads(ctx context.Context, s *snapshot) {
 			if c.Type == "Admitted" && c.Status == "True" {
 				w.Admitted = true
 			}
-			if c.Type == "QuotaReserved" && c.Status == "True" {
-				w.QuotaRes = true
+			if c.Type == "QuotaReserved" {
+				if c.Status == "True" {
+					w.QuotaRes = true
+				}
+				// 拿不到配额时 reason 才是关键：Suspended=队列冻结，WaitingForQuota=配额不足。
+				if c.Reason != "" {
+					w.QuotaReason = c.Reason
+					w.QuotaMessage = c.Message
+				}
 			}
 		}
 		// Workload 指向的作业名写在 ownerReferences 里（batch Job / vcjob），
@@ -879,6 +896,7 @@ func (c *cluster) loadWorkloads(ctx context.Context, s *snapshot) {
 			continue
 		}
 		j.Admitted = w.Admitted
+		j.AdmissionCode = w.QuotaReason
 		if !w.Admitted {
 			j.AdmissionNote = firstQuotaMessage(w)
 		}

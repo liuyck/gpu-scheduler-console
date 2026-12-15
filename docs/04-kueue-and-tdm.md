@@ -301,3 +301,34 @@ Volcano 影子队列不设 `capability`，也**不参与**上述任何读数；�
    换言之：**"谁该让出配额"由 Kueue 决定，"让出后 Pod 落哪张卡"由 Volcano 决定**。
 4. **冲突可观测**：控制台把 `Workload.Priority` 与 `PodGroup.priority` 并列展示，两者不一致时直接标红——
    这类不一致是配置错误，不应该被"平均"掉。
+
+## 6. 队列冻结只拦准入，不拦提交
+
+"冻结一个队列"在 Kueue 里就是 `ClusterQueue.spec.stopPolicy=Hold`，它的语义是**停止发放配额**，
+不是"禁止提交作业"。两层必须分开看：
+
+| 动作 | 冻结时 | 由谁决定 |
+|---|---|---|
+| 提交作业（创建 batch Job + PodGroup） | ✅ 允许，接口返回 200 | 控制台只校验"队列存在 / LocalQueue 存在" |
+| 准入（扣配额、resume Job、创建 Pod） | ❌ 不发生 | Kueue（`Hold` 直接不给配额） |
+| 解冻 | 排队中的作业自动按 `BestEffortFIFO` 依次放行 | Kueue |
+
+实测（Kueue v0.21.1，本集群 `cq-dept-b` 打成 `Hold`）：
+Job 创建成功并保持 `Suspended`，Workload 立刻生成，`QuotaReserved` 条件停在
+`reason=Suspended`、`message="ClusterQueue cq-dept-b is inactive"`，Pod 数为 0；
+改回 `stopPolicy=None` 后 3 秒内 `Admitted=True`、Pod 创建、作业 Running。
+所以控制台早期在提交入口 409 拒绝的做法已删除（那句"Volcano 的 admission webhook 会直接拒绝"也不成立）。
+
+**怎么区分"冻结"和"配额不够"**：只看 Workload 上 `QuotaReserved` 条件的 `reason`，二者互斥：
+
+| `QuotaReserved.reason` | 含义 | 页面结论 |
+|---|---|---|
+| `Suspended` | 队列被停用（`Active=False`，`Can't admit new workloads: is stopped.`） | 队列冻结：作业已创建、等解冻 |
+| `WaitingForQuota` | 配额不够（原文写明缺几张卡、卡在哪个 flavor） | 配额不足：等配额释放/回收 |
+| `QuotaReserved`（True） | 已拿到配额 | 已准入，接下来是 Volcano 落地 |
+
+这个 reason 是 Kueue 自己的结论，比"用已用数减配额去估"可靠，也是唯一能把
+"该去解冻"和"该去加配额"分开的字段。控制台的「任务详情」把这句原文原样作为证据展示。
+
+一个容易踩的坑：作业冻结期间 PodGroup 的 `phase` 照样是 `Inqueue`（Volcano 的 enqueue 控制器不看 Kueue），
+此时一个 Pod 都没有。**不能拿 PodGroup 的 `Inqueue` 当"已入队/可调度"的证据**。

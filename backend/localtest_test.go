@@ -1557,3 +1557,128 @@ func TestNodeModelPrefersDisplayAnnotation(t *testing.T) {
 		}
 	}
 }
+
+// 队列冻结不等于禁止提交：冻结的语义是「暂停发配额」。
+// 实测（Kueue v0.21.1，CQ stopPolicy=Hold）Job 照样创建成功、Workload 立刻生成、
+// QuotaReserved 停在 reason=Suspended，Job 保持 suspend 且不创建 Pod；解冻后自动准入。
+// 所以提交接口必须 200，并明确告诉调用方「作业已创建、等解冻」。
+func TestFrozenQueueStillAcceptsSubmit(t *testing.T) {
+	w := newWorld(t)
+	c := w.build(t, "dept-b") // CQ cq-dept-b stopPolicy=Hold
+	a := newApp(c)
+	mustSnapshot(t, a)
+	mux, err := routes(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	body := `{"name":"frozen-submit","queue":"dept-b","replicas":1,"gpuPerPod":1,"minAvailable":1}`
+	resp, err := http.Post(srv.URL+"/api/jobs", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST /api/jobs: %v", err)
+	}
+	defer resp.Body.Close()
+	var out map[string]interface{}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode != 200 {
+		t.Fatalf("冻结队列提交应 200（作业照常创建），实际 %d：%v", resp.StatusCode, out)
+	}
+	if frozen, _ := out["frozen"].(bool); !frozen {
+		t.Fatalf("返回体应带 frozen=true，实际 %v", out)
+	}
+	if note, _ := out["note"].(string); !strings.Contains(note, "冻结") {
+		t.Fatalf("返回体 note 应说明队列已冻结，实际 %q", note)
+	}
+
+	// 作业必须真的建出来了：冻结只影响准入，不影响对象创建
+	job, err := c.dyn.Resource(gvrBatchJob).Namespace("gpu-pool").Get(context.Background(), "frozen-submit", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("冻结队列里作业没创建出来：%v", err)
+	}
+	if suspend, _, _ := unstructured.NestedBool(job.Object, "spec", "suspend"); !suspend {
+		t.Fatalf("作业必须以 suspend=true 交给 Kueue 管准入")
+	}
+	if _, err := c.dyn.Resource(gvrPodGroup).Namespace("gpu-pool").Get(context.Background(), "frozen-submit", metav1.GetOptions{}); err != nil {
+		t.Fatalf("PodGroup 也应创建：%v", err)
+	}
+	// 队列状态仍是冻结，接口没有顺手解冻
+	s := mustSnapshot(t, a)
+	if qb, ok := findQueue(s, "dept-b"); !ok || !queueFrozen(qb.State) {
+		t.Fatalf("提交不该改变队列冻结状态，实际 %+v", qb)
+	}
+}
+
+// 冻结的判据必须来自 Kueue 的 Workload condition（reason=Suspended），
+// 而不是靠数字猜。实测两种 reason 互斥：冻结写 Suspended，缺配额写 WaitingForQuota，
+// 喂错方向就会出现「让运维去加配额，其实是要解冻」。
+func TestFrozenReasonFromWorkloadCondition(t *testing.T) {
+	w := newWorld(t)
+	suspend := true
+	w.batchJobs = append(w.batchJobs, batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "frozen-probe", Namespace: "gpu-pool", UID: "d-uid",
+			Labels: map[string]string{"kueue.x-k8s.io/queue-name": "lq-dept-b"},
+		},
+		Spec: batchv1.JobSpec{
+			Parallelism: boolToInt32Ptr(1), Suspend: &suspend,
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name: "worker", Image: "busybox:1.36",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+					corev1.ResourceName(gpuResource): *resource.NewQuantity(1, resource.DecimalSI),
+				}},
+			}}}},
+		},
+		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: "Suspended", Status: corev1.ConditionTrue}}},
+	})
+	w.workloads = append(w.workloads, &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "Workload",
+		"metadata": map[string]interface{}{
+			"name": "job-frozen-probe-abc", "namespace": "gpu-pool",
+			"ownerReferences": []interface{}{map[string]interface{}{
+				"apiVersion": "batch/v1", "kind": "Job", "name": "frozen-probe", "uid": "d-uid", "controller": true,
+			}},
+		},
+		"spec": map[string]interface{}{"queueName": "lq-dept-b"},
+		"status": map[string]interface{}{"conditions": []interface{}{
+			map[string]interface{}{"type": "QuotaReserved", "status": "False", "reason": "Suspended",
+				"message": "ClusterQueue cq-dept-b is inactive", "lastTransitionTime": time.Now().Format(time.RFC3339)},
+			map[string]interface{}{"type": "Admitted", "status": "False", "reason": "NoReservation",
+				"message": "The workload has no reservation", "lastTransitionTime": time.Now().Format(time.RFC3339)},
+		}},
+	}})
+	c := w.build(t, "dept-b")
+	a := newApp(c)
+	s := mustSnapshot(t, a)
+
+	job, ok := findJob(s, "gpu-pool", "frozen-probe")
+	if !ok {
+		t.Fatal("作业没进快照")
+	}
+	res := explain(job, s)
+	if res.Code != ReasonFrozen {
+		t.Fatalf("QuotaReserved.reason=Suspended 应归为「队列冻结」，实际 %s：%s", res.Code, res.Detail)
+	}
+	if !strings.Contains(strings.Join(res.Evidence, " | "), "cq-dept-b is inactive") {
+		t.Fatalf("证据里应带上 Kueue 原文，实际：%v", res.Evidence)
+	}
+
+	// 同一个作业，Kueue 改口说「配额不够」：必须改判成配额不足，而不是继续贴冻结标签
+	if _, err := c.dyn.Resource(gvrWorkloadCandidates[0]).Namespace("gpu-pool").Patch(
+		context.Background(), "job-frozen-probe-abc", types.MergePatchType,
+		[]byte(`{"status":{"conditions":[{"type":"QuotaReserved","status":"False","reason":"WaitingForQuota","message":"insufficient unused quota for nvidia.com/gpu in flavor gpu-flavor, 2 more needed","lastTransitionTime":"2026-01-01T00:00:00Z"},{"type":"Admitted","status":"False","reason":"NoReservation","message":"The workload has no reservation","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}`),
+		metav1.PatchOptions{}, "status"); err != nil {
+		t.Fatal(err)
+	}
+	s2 := mustSnapshot(t, a)
+	job2, _ := findJob(s2, "gpu-pool", "frozen-probe")
+	res2 := explain(job2, s2)
+	if res2.Code != ReasonQuota {
+		t.Fatalf("QuotaReserved.reason=WaitingForQuota 应归为「配额不足」，实际 %s：%s", res2.Code, res2.Detail)
+	}
+	if !strings.Contains(res2.Detail, "insufficient unused quota") {
+		t.Fatalf("配额不足的 detail 应引用 Kueue 原文，实际 %q", res2.Detail)
+	}
+}

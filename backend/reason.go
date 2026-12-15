@@ -87,6 +87,43 @@ func explainInner(job jobInfo, s *snapshot) reasonResult {
 		} else {
 			res.Detail = fmt.Sprintf("作业 %s 处于 suspend，Pod 尚未创建：等 Kueue 把 Workload 准入（QuotaReserved）后才会放开", job.Name)
 		}
+		// 冻结队列里提交的作业也走到这里（Job 能建、Pod 一个都不会有），
+		// 但绝不能归成「准入等待」：一个是等配额自动下来，一个是等人工解冻，处置方向相反。
+		// 判据优先用 Kueue 写在 Workload 上的原话 QuotaReserved.reason=Suspended
+		// （实测 message: "ClusterQueue cq-x is inactive"），它比「队列行看着像 Closed」更权威；
+		// 队列状态只在读不到 Workload 时兜底。
+		if frozen, frozenMsg := admissionFrozen(job, s, q, ok); frozen {
+			res.Code = ReasonFrozen
+			res.Detail = fmt.Sprintf("队列 %s 已冻结：作业 %s 已创建并停在准入前，解冻后自动按 FIFO 准入（冻结期间不会创建 Pod）", job.Queue, job.Name)
+			res.Evidence = append(res.Evidence,
+				fmt.Sprintf("Kueue 冻结判据：ClusterQueue %s 处于 Hold（页面队列状态=%s）", cqName(job.Queue), q.State))
+			if frozenMsg != "" {
+				res.Evidence = append(res.Evidence, "Workload condition QuotaReserved/Suspended："+frozenMsg)
+			}
+			res.Evidence = append(res.Evidence,
+				fmt.Sprintf("batch Job %s/%s：suspend=%v，已有 Pod 0 个", job.Namespace, job.Name, job.Suspended),
+				"冻结只暂停发配额、不阻止提交：Job 对象已成功创建，Pod 数为 0 是正常现象，不是提交失败",
+			)
+			return res
+		}
+		// Kueue 已经给了明确结论「配额不够」时就用它的原话，别再笼统说「等准入」：
+		// 原文里连「缺几张卡、卡在哪个 flavor」都有，比任何估算都准。
+		if job.AdmissionCode == "WaitingForQuota" {
+			res.Code = ReasonQuota
+			detail := strings.TrimSpace(job.AdmissionNote)
+			if detail == "" {
+				detail = "配额不足"
+			}
+			res.Detail = fmt.Sprintf("等 Kueue 发配额（队列 %s）：%s", job.Queue, detail)
+			if ok && q.Capability > 0 {
+				res.Evidence = append(res.Evidence, fmt.Sprintf("队列 %s：配额 %d 张，已准入 %d 张", q.Name, q.Capability, q.QuotaReserved))
+			}
+			res.Evidence = append(res.Evidence,
+				"作业保持 suspend、Pod 不创建：排队发生在准入层，不占用节点",
+				"配额释放或 cohort 内被回收后会自动准入，无需重新提交",
+			)
+			return res
+		}
 		if ok && q.Capability > 0 {
 			res.Evidence = append(res.Evidence, fmt.Sprintf("队列 %s 的准入配额 %d 张（Kueue %s.nominalQuota），已预留 %d 张",
 				q.Name, q.Capability, cqName(q.Name), q.QuotaReserved))
@@ -164,13 +201,34 @@ func explainInner(job jobInfo, s *snapshot) reasonResult {
 		return res
 	}
 
-	// 1. 队列冻结优先级最高：只要队列不 Open，新任务什么都不用谈
+	// 1. 队列冻结优先级最高：Kueue 不会给 Hold 状态的 ClusterQueue 发配额，再怎么等也进不来。
+	// 这里判的是「已经有 Pod 在等落地」的情形；冻结队列里新提交的作业在 0.1 就已经归到「队列冻结」。
 	if ok && queueFrozen(q.State) {
 		res.Code = ReasonFrozen
-		res.Detail = fmt.Sprintf("队列 %s 处于 %s 状态，enqueue 直接跳过该队列的所有 PodGroup", q.Name, q.State)
+		res.Detail = fmt.Sprintf("队列 %s 已冻结（ClusterQueue %s 处于 Hold）：新作业可以提交，但拿不到配额，Pod 不会创建；解冻后自动准入", q.Name, cqName(q.Name))
 		res.Evidence = append(res.Evidence,
-			fmt.Sprintf("Queue/%s.spec.state=%s", q.Name, q.State),
-			"冻结只影响新任务入队，不影响已运行任务；解冻后按优先级重新入队",
+			fmt.Sprintf("ClusterQueue/%s.spec.stopPolicy=Hold", cqName(q.Name)),
+			"冻结只拦准入、不拦提交：作业提交后停在准入前，这不是提交失败",
+			"正在运行的作业不受冻结影响；解冻后按 BestEffortFIFO 顺序放行",
+		)
+		return res
+	}
+
+	// 1.5 Kueue 明确写着「配额不够」（QuotaReserved.reason=WaitingForQuota）时，
+	// 用它带的那句原文替代任何估算：原文里连「缺几张卡、卡在哪个 flavor」都有。
+	if job.AdmissionCode == "WaitingForQuota" {
+		res.Code = ReasonQuota
+		detail := strings.TrimSpace(job.AdmissionNote)
+		if detail == "" {
+			detail = "配额不足"
+		}
+		res.Detail = fmt.Sprintf("等 Kueue 发配额（队列 %s）：%s", job.Queue, detail)
+		if ok && q.Capability > 0 {
+			res.Evidence = append(res.Evidence, fmt.Sprintf("队列 %s：配额 %d 张，已准入 %d 张", q.Name, q.Capability, q.QuotaReserved))
+		}
+		res.Evidence = append(res.Evidence,
+			"作业保持 suspend、Pod 不创建：排队发生在准入层，不占用节点",
+			"配额释放或 cohort 内被回收后会自动准入，无需重新提交",
 		)
 		return res
 	}
@@ -264,6 +322,29 @@ func explainInner(job jobInfo, s *snapshot) reasonResult {
 
 	res.Evidence = append(res.Evidence, freeNodesBrief(s))
 	return res
+}
+
+// admissionFrozen 判断「这个作业是不是因为队列被冻结而没拿到准入」，返回 true 和 Kueue 写下的那句话。
+//
+// 判据顺序（先权威、后兜底）：
+//  1. Workload 的 QuotaReserved 条件 reason=Suspended —— 这是 Kueue 自己的结论，
+//     实测 message 为 "ClusterQueue cq-dept-b is inactive"；配额不足时它写的是 WaitingForQuota，
+//     两者不会混淆，所以用它当第一判据。
+//  2. 读不到 Workload（刚提交还没被控制器接管）时，退回队列行状态：stopPolicy=Hold 会被 loadQueues 映射成 Closed。
+func admissionFrozen(job jobInfo, s *snapshot, q queueInfo, hasQueue bool) (bool, string) {
+	if job.AdmissionCode == "Suspended" {
+		msg := ""
+		if w := workloadOf(s, job); w != nil {
+			msg = strings.TrimSpace(w.QuotaMessage)
+		} else if strings.TrimSpace(job.AdmissionNote) != "" {
+			msg = strings.TrimSpace(job.AdmissionNote)
+		}
+		return true, msg
+	}
+	if job.AdmissionCode == "" && hasQueue && queueFrozen(q.State) {
+		return true, ""
+	}
+	return false, ""
 }
 
 func (j jobInfo) GPUPodNeed() int64 {
