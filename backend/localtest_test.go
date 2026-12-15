@@ -2162,6 +2162,16 @@ func TestQuotaHeadroomDistinguishesBorrowingLimit(t *testing.T) {
 	if strings.Contains(nominalOnly, "打满") || !strings.Contains(nominalOnly, "nominal") {
 		t.Fatalf("只用到 nominal 时不能说借入打满，实际 %q", nominalOnly)
 	}
+
+	// 集群现在不设 borrowingLimit（以集群上限为准）：此时绝不能再出现"借入打满"这种结论，
+	// 否则会让人以为被自己的队列上限挡住了，实际只是集群真的没卡。
+	noCap := quotaHeadroom(queueInfo{Name: "dept-a", Capability: 8, BorrowingLimit: 0, Allocated: 24, QuotaBorrowed: 16})
+	if strings.Contains(noCap, "打满") {
+		t.Fatalf("未设 borrowingLimit 时不能说借入打满，实际 %q", noCap)
+	}
+	if !strings.Contains(noCap, "cohort") || !strings.Contains(noCap, "借用 16 张") {
+		t.Fatalf("未设 borrowingLimit 时应说明上限是整个 cohort，实际 %q", noCap)
+	}
 }
 
 // PodsReadyTimeout 也是 Evicted，但它不是「被抢占」。

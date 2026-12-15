@@ -379,6 +379,41 @@ b/c/d 的份额。这正是"`nominalQuota` 是保障不是预留"的另一面：
 `borrowingLimit` **不追溯**：已经准入超限的用量不会因为它被踢出去，只拦新作业。上线时 dept-a 的
 24/16 是靠作业自然结束（或人工驱逐）收敛回 16/8 的。
 
+**第四版（最终）：去掉 `borrowingLimit`，借入以集群上限为准**。用户决策原话是"队列的借用上限去除，
+以集群上限为准"。理由就是上面那句代价：硬顶会把队列自己的容量也限死，出现"集群明明有空卡、
+自己的作业却 Pending"这种反直觉现象。
+
+做法（2026-12-15 上机）：
+
+```
+四个 CQ 的每个 resource 都 remove borrowingLimit（json patch / replace，逐条删，
+整份 apply 会退回旧值——见 §7 的坑），其余不动：
+reclaimWithinCohort=Any · borrowWithinCohort.policy=LowerPriority · withinClusterQueue=LowerPriority
+```
+
+实测（删完 12 秒后）：
+
+```
+cq-dept-a GPU total=24 borrowed=16   ← 一个队列吃满整个 cohort
+trrain-test-2 (dept-a 8 卡) 从 WaitingForQuota → QuotaReserved → Admitted → PodsReady
+  （期间 preempt 掉了同队列里优先级更低的作业，reason: prioritization in the ClusterQueue）
+cq-dept-b / c / d 用量 0
+```
+
+| 现在的能力 | 具体表现 |
+|---|---|
+| 借入上限 | **没有 per-queue 上限**，能占到整个 cohort 的总量（= 集群 24 卡） |
+| 份额保障 | 仍由 `reclaimWithinCohort=Any` 兜底：出借方一要，借入方必被回收（实测可回收） |
+| 已知代价 | 一个队列能把集群借空，别人的任务只能靠抢占拿回来（表现为"跑一半被抢"） |
+
+要压住"独占 + 反复横跳"，只能二选一：把 `borrowingLimit` 加回来（锁振幅、但会锁住自己），
+或者按部门给优先级分层（让 reclaim 有明确受害者）。当前选的是"不封顶"，意味着演示时可能出现
+dept-a 独占 24 卡的画面——那是配置的必然结果，不是调度器故障。
+
+控制台文案同步：`quotaHeadroom()` 在 `borrowingLimit` 为空时不再说"借入打满"，改说
+"借入不设 per-queue 上限，上限是整个 cohort 的配额总和"，到 nominal 用满时提示"超出部分全靠借、
+随时可能被 reclaim 回去"。
+
 ## 6. 队列冻结只拦准入，不拦提交
 
 "冻结一个队列"在 Kueue 里就是 `ClusterQueue.spec.stopPolicy=Hold`，它的语义是**停止发放配额**，

@@ -641,6 +641,7 @@ func preemptKindCN(reason string) string {
 //
 //	nominal 用满        → 自己份额吃到上限，要跑更多就得扩 nominalQuota；
 //	borrowingLimit 打满 → 连借来的上限也到顶了，即使集群还有空闲卡（那是别人的份额）也进不来。
+//	（集群当前**不设** borrowingLimit：借入上限就是整个 cohort 的总量，见 deploy/kueue/10-*.yaml）
 //
 // 只写一句「配额不足」会把两者混为一谈，用户会去加配额，其实该做的是等别人释放、或调 borrowingLimit。
 func quotaHeadroom(q queueInfo) string {
@@ -651,6 +652,8 @@ func quotaHeadroom(q queueInfo) string {
 	s := fmt.Sprintf("队列 %s：nominal %d 张", q.Name, q.Capability)
 	if q.BorrowingLimit > 0 {
 		s += fmt.Sprintf(" + borrowingLimit %d = 占用上限 %d 张", q.BorrowingLimit, total)
+	} else {
+		s += "（借入不设 per-queue 上限，上限是整个 cohort 的配额总和）"
 	}
 	s += fmt.Sprintf("，当前已准入 %d 张", q.Allocated)
 	if q.QuotaBorrowed > 0 {
@@ -660,7 +663,7 @@ func quotaHeadroom(q queueInfo) string {
 	case q.BorrowingLimit > 0 && q.Allocated >= total:
 		s += " —— 借入额度已打满，卡在 borrowingLimit；集群即使有空闲卡也是别的队列的份额，借不进来"
 	case q.Allocated >= q.Capability:
-		s += " —— 自有 nominal 已用满"
+		s += " —— 自有 nominal 已用满，超出部分全靠借；这部分份额随时可能被原主 reclaim 回去"
 	}
 	return s
 }

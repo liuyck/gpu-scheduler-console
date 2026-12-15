@@ -21,6 +21,17 @@
 #   所有 reclaimable=true 的队列都进 cohort "gpu-cohort"，空闲配额可以被别的队列借走，
 #   出借方需要时按优先级 reclaim 回来（见下面的 preemption 配置）。
 #   reclaimable=false 的队列自成 cohort，借不进也借不出——这就是「独占」的实现方式。
+#
+# **借入不设 per-queue 上限**（不写 borrowingLimit）：一个队列能占多少，上限就是整个
+# cohort 的配额总和，也就是集群总卡数 24。设了 borrowingLimit 的后果是"集群明明有空卡，
+# 本队列却因为借入硬顶进不来"（实测：dept-a 占到 16 张后，它自己的 8 卡作业一直 Pending，
+# 而集群还有 8 张空卡属于 b/c/d）。现在的取舍是：不封顶，靠 reclaimWithinCohort=Any
+# 保证"份额被原主要回去时一定能收回"——出借方永远拿得回自己的名义配额。
+#
+# 代价也要写清楚：没有上限，一个队列可以把整个 cohort 借空（实测 dept-a 一度占到 24/24），
+# 别人的任务此时只能靠 reclaim 抢回来，表现为"跑一半被抢占"。这是「以集群上限为准」的
+# 必然结果，不是 bug；若演示时不想看到这种独占，就需要重新引入 borrowingLimit 或
+# 给队列加优先级分层，二选一。详见 docs/04 §5.1。
 ---
 # 资源画像：一批同质资源。不写 nodeLabels 表示所有带 nvidia.com/gpu 的节点都算。
 # 真要做多代际 GPU（A100 池 / 4090 池）时，再加一个带 nodeLabels 的 Flavor：
@@ -54,9 +65,9 @@ spec:
     # 更低优先级的受害者，回收永远不成立（实测排队 12766 秒）。而"配额是保障"这件事
     # 不该被优先级门槛挡住。
     #
-    # Any 单独用的副作用是**同优先级来回互挤**（dept-b 任务跑完 120 秒后，dept-a 立刻
-    # 把 4 张借回去，两者在 24/16 之间反复横跳）。所以它必须配下面的 borrowingLimit：
-    # 借入有上限，谁都不可能借空 cohort，抖动的幅度就被锁住了。见 docs/04 §5.1。
+    # Any 的副作用是**同优先级来回互挤**（dept-b 任务跑完 120 秒后，dept-a 立刻把 4 张借回去）。
+    # 现在不设 borrowingLimit，这个抖动的幅度由"集群总卡数"兜着，而不是被借入上限锁住；
+    # 要压抖只能靠作业时长错开或给队列优先级分层。见 docs/04 §5.1。
     reclaimWithinCohort: Any
     borrowWithinCohort:
       policy: LowerPriority
@@ -65,20 +76,13 @@ spec:
       flavors:
         - name: gpu-flavor
           resources:
-            # borrowingLimit = nominalQuota：一个队列最多借到和自己配额一样多，
-            # 即"上限 = 2 × 配额"（dept-a 最多 16 张，dept-b/d 最多 8 张）。
-            # 这样 cohort 里永远留得住份额，配合 reclaimWithinCohort=Any，
-            # 出借方一要就能收回来，又不会把别人整池借空。
-            # 数值是权衡，不是定理：想更保守就调小（例如 dept-a 只借 4，永远留 8 张给 b/d）。
+            # 只写 nominalQuota：借入上限 = cohort 总量（集群 24 卡），本队列不封顶。
             - name: "nvidia.com/gpu"
               nominalQuota: 8
-              borrowingLimit: 8
             - name: "cpu"
               nominalQuota: 32
-              borrowingLimit: 32
             - name: "memory"
               nominalQuota: 128Gi
-              borrowingLimit: 128Gi
 ---
 # dept-b：4 卡（智能计算平台部）
 apiVersion: kueue.x-k8s.io/v1beta2
@@ -95,14 +99,6 @@ spec:
   cohortName: gpu-cohort
   preemption:
     withinClusterQueue: LowerPriority
-    # 跨队列回收按 Any：谁多占了 cohort 里别人的份额就收谁的，不看优先级。
-    # 原因：dept-b 的 4 卡任务优先级 0，dept-a 在跑的也是 0/0/1/2，LowerPriority 找不到
-    # 更低优先级的受害者，回收永远不成立（实测排队 12766 秒）。而"配额是保障"这件事
-    # 不该被优先级门槛挡住。
-    #
-    # Any 单独用的副作用是**同优先级来回互挤**（dept-b 任务跑完 120 秒后，dept-a 立刻
-    # 把 4 张借回去，两者在 24/16 之间反复横跳）。所以它必须配下面的 borrowingLimit：
-    # 借入有上限，谁都不可能借空 cohort，抖动的幅度就被锁住了。见 docs/04 §5.1。
     reclaimWithinCohort: Any
     borrowWithinCohort:
       policy: LowerPriority
@@ -113,13 +109,10 @@ spec:
           resources:
             - name: "nvidia.com/gpu"
               nominalQuota: 4
-              borrowingLimit: 4
             - name: "cpu"
               nominalQuota: 16
-              borrowingLimit: 16
             - name: "memory"
               nominalQuota: 64Gi
-              borrowingLimit: 64Gi
 ---
 # dept-c：8 卡（视觉检索部）
 apiVersion: kueue.x-k8s.io/v1beta2
@@ -136,14 +129,6 @@ spec:
   cohortName: gpu-cohort
   preemption:
     withinClusterQueue: LowerPriority
-    # 跨队列回收按 Any：谁多占了 cohort 里别人的份额就收谁的，不看优先级。
-    # 原因：dept-b 的 4 卡任务优先级 0，dept-a 在跑的也是 0/0/1/2，LowerPriority 找不到
-    # 更低优先级的受害者，回收永远不成立（实测排队 12766 秒）。而"配额是保障"这件事
-    # 不该被优先级门槛挡住。
-    #
-    # Any 单独用的副作用是**同优先级来回互挤**（dept-b 任务跑完 120 秒后，dept-a 立刻
-    # 把 4 张借回去，两者在 24/16 之间反复横跳）。所以它必须配下面的 borrowingLimit：
-    # 借入有上限，谁都不可能借空 cohort，抖动的幅度就被锁住了。见 docs/04 §5.1。
     reclaimWithinCohort: Any
     borrowWithinCohort:
       policy: LowerPriority
@@ -154,13 +139,10 @@ spec:
           resources:
             - name: "nvidia.com/gpu"
               nominalQuota: 8
-              borrowingLimit: 8
             - name: "cpu"
               nominalQuota: 32
-              borrowingLimit: 32
             - name: "memory"
               nominalQuota: 128Gi
-              borrowingLimit: 128Gi
 ---
 # dept-d：4 卡（数据平台部）
 apiVersion: kueue.x-k8s.io/v1beta2
@@ -177,14 +159,6 @@ spec:
   cohortName: gpu-cohort
   preemption:
     withinClusterQueue: LowerPriority
-    # 跨队列回收按 Any：谁多占了 cohort 里别人的份额就收谁的，不看优先级。
-    # 原因：dept-b 的 4 卡任务优先级 0，dept-a 在跑的也是 0/0/1/2，LowerPriority 找不到
-    # 更低优先级的受害者，回收永远不成立（实测排队 12766 秒）。而"配额是保障"这件事
-    # 不该被优先级门槛挡住。
-    #
-    # Any 单独用的副作用是**同优先级来回互挤**（dept-b 任务跑完 120 秒后，dept-a 立刻
-    # 把 4 张借回去，两者在 24/16 之间反复横跳）。所以它必须配下面的 borrowingLimit：
-    # 借入有上限，谁都不可能借空 cohort，抖动的幅度就被锁住了。见 docs/04 §5.1。
     reclaimWithinCohort: Any
     borrowWithinCohort:
       policy: LowerPriority
@@ -195,10 +169,7 @@ spec:
           resources:
             - name: "nvidia.com/gpu"
               nominalQuota: 4
-              borrowingLimit: 4
             - name: "cpu"
               nominalQuota: 16
-              borrowingLimit: 16
             - name: "memory"
               nominalQuota: 64Gi
-              borrowingLimit: 64Gi
