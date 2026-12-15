@@ -18,6 +18,7 @@ const (
 	ReasonWaiting   = "waiting"
 	ReasonRunning   = "running"
 	ReasonSuspend   = "suspend"   // Kueue 侧未准入 / 作业 suspend，Pod 还没被创建
+	ReasonPreempted = "preempted" // 曾经在跑，被抢占/回收后回到 suspend 重新排队（不是一开始就没配额）
 	ReasonAdmitted  = "admitted"  // Kueue 已准入、Pod 已创建，卡在 Volcano 落地（gang 凑不齐）
 	ReasonOrphan    = "orphan"    // 只有 PodGroup，找不到宿主 Job，字段无法反算
 	ReasonFailed    = "failed"    // 终态：作业已失败，不该再按「资源等待」解释
@@ -39,6 +40,7 @@ var reasonLabels = map[string]string{
 	ReasonWaiting:   "资源等待",
 	ReasonRunning:   "已调度",
 	ReasonSuspend:   "Kueue 准入等待",
+	ReasonPreempted: "被抢占后重新排队",
 	ReasonAdmitted:  "已准入待落地",
 	ReasonOrphan:    "无宿主 PodGroup",
 	ReasonFailed:    "已失败",
@@ -106,6 +108,35 @@ func explainInner(job jobInfo, s *snapshot) reasonResult {
 			)
 			return res
 		}
+		// 被抢占 / 被 cohort 回收：作业**曾经在跑**，Pod 被删掉后回到 suspend 重新排队。
+		// 这一条必须排在「配额不足」之前说：用户在 kubectl describe 里读到的是 Preempted，
+		// 页面若只报「配额不足」，等于把因果链第一环丢了——两边看起来在说两件不同的事。
+		if !job.LastPreemptAt.IsZero() {
+			need := preemptNeed(job)
+			by := job.Preemptor
+			if by == "" {
+				by = "其他队列"
+			}
+			res.Code = ReasonPreempted
+			res.Detail = fmt.Sprintf("作业 %s 于 %s 被队列 %s 抢占（%s），Pod 已全部删除、回到 suspend：现在重新排队等 %d 卡配额",
+				job.Name, job.LastPreemptAt.Local().Format("01-02 15:04"), by, preemptKindCN(job.PreemptReason), need)
+			if job.AdmissionCode == "WaitingForQuota" && strings.TrimSpace(job.AdmissionNote) != "" {
+				res.Detail += "；Kueue 当前结论：" + strings.TrimSpace(job.AdmissionNote)
+			}
+			res.Evidence = append(res.Evidence,
+				"Workload condition Evicted/True："+job.PreemptMsg,
+				fmt.Sprintf("preemptor=%s · preemptee=%s（本作业）· 抢占时刻 %s",
+					by, job.Queue, job.LastPreemptAt.Local().Format("2006-01-02 15:04:05")),
+			)
+			// 为什么会「回不去」：队列此刻的账到底卡在哪一层（nominal 还是 borrowingLimit）。
+			if ok && q.Capability > 0 {
+				res.Evidence = append(res.Evidence, quotaHeadroom(q))
+			}
+			res.Evidence = append(res.Evidence,
+				fmt.Sprintf("running=%d / pending=%d / minMember=%d", job.Running, job.Pending, job.MinMember))
+			return res
+		}
+
 		// Kueue 已经给了明确结论「配额不够」时就用它的原话，别再笼统说「等准入」：
 		// 原文里连「缺几张卡、卡在哪个 flavor」都有，比任何估算都准。
 		if job.AdmissionCode == "WaitingForQuota" {
@@ -116,7 +147,12 @@ func explainInner(job jobInfo, s *snapshot) reasonResult {
 			}
 			res.Detail = fmt.Sprintf("等 Kueue 发配额（队列 %s）：%s", job.Queue, detail)
 			if ok && q.Capability > 0 {
-				res.Evidence = append(res.Evidence, fmt.Sprintf("队列 %s：配额 %d 张，已准入 %d 张", q.Name, q.Capability, q.QuotaReserved))
+				// 说清卡在哪一层：nominal 用满 ≠ borrowingLimit 打满，处置方向相反。
+				if q.BorrowingLimit > 0 && q.Allocated >= q.Capability+q.BorrowingLimit {
+					res.Detail += fmt.Sprintf("（队列 %s 的借入额度已打满：nominal %d + borrowingLimit %d = %d 张）",
+						q.Name, q.Capability, q.BorrowingLimit, q.Capability+q.BorrowingLimit)
+				}
+				res.Evidence = append(res.Evidence, quotaHeadroom(q))
 			}
 			res.Evidence = append(res.Evidence,
 				"作业保持 suspend、Pod 不创建：排队发生在准入层，不占用节点",
@@ -411,6 +447,19 @@ func workloadOf(s *snapshot, job jobInfo) *workloadInfo {
 
 // firstQuotaMessage 从 Workload 的 condition 里挑一条最能说明「为什么没准入」的原文。
 func firstQuotaMessage(w *workloadInfo) string {
+	// 先找 QuotaReserved：这才是「为什么没拿到配额」的原文。
+	// 早期直接取「第一条带 message 的 condition」，结果 PodsReady 的
+	// "Not all pods are ready or succeeded" 抢在前面，页面就把「还在等配额」写成
+	// 「Kueue 未准入（WaitForStart: Not all pods are ready）」——答非所问。
+	for _, c := range w.Conditions {
+		if c.Type != "QuotaReserved" || c.Message == "" {
+			continue
+		}
+		if c.Reason != "" {
+			return c.Reason + ": " + c.Message
+		}
+		return c.Message
+	}
 	for _, c := range w.Conditions {
 		if c.Message != "" {
 			if c.Reason != "" {
@@ -555,4 +604,63 @@ func cmp(a, b int64) string {
 	default:
 		return "="
 	}
+}
+
+// preemptNeed 是一个作业的整组卡数需求（抢占后重排时用来说「现在等几张」）。
+func preemptNeed(job jobInfo) int64 {
+	gpuPerPod := job.GPUPerPod
+	if gpuPerPod <= 0 {
+		gpuPerPod = 1
+	}
+	n := job.MinMember
+	if n <= 0 {
+		n = job.Replicas
+	}
+	if n <= 0 {
+		n = 1
+	}
+	return n * gpuPerPod
+}
+
+// preemptKindCN 把 Kueue 写在 condition 上的 reason 翻成人话。
+// InCohortReclamation = 同 cohort 内出借方的份额被人要回去了；Preempted = 被更高优先级挤掉。
+func preemptKindCN(reason string) string {
+	switch reason {
+	case "InCohortReclamation":
+		return "cohort 内回收：出借的份额被原主收回"
+	case "Preempted":
+		return "被更高优先级的作业抢占"
+	}
+	if reason == "" {
+		return "抢占"
+	}
+	return reason
+}
+
+// quotaHeadroom 说明「这个队列的账卡在哪一层」，这是两种完全不同的处置：
+//
+//	nominal 用满        → 自己份额吃到上限，要跑更多就得扩 nominalQuota；
+//	borrowingLimit 打满 → 连借来的上限也到顶了，即使集群还有空闲卡（那是别人的份额）也进不来。
+//
+// 只写一句「配额不足」会把两者混为一谈，用户会去加配额，其实该做的是等别人释放、或调 borrowingLimit。
+func quotaHeadroom(q queueInfo) string {
+	if q.Capability <= 0 {
+		return ""
+	}
+	total := q.Capability + q.BorrowingLimit
+	s := fmt.Sprintf("队列 %s：nominal %d 张", q.Name, q.Capability)
+	if q.BorrowingLimit > 0 {
+		s += fmt.Sprintf(" + borrowingLimit %d = 占用上限 %d 张", q.BorrowingLimit, total)
+	}
+	s += fmt.Sprintf("，当前已准入 %d 张", q.Allocated)
+	if q.QuotaBorrowed > 0 {
+		s += fmt.Sprintf("（其中借用 %d 张）", q.QuotaBorrowed)
+	}
+	switch {
+	case q.BorrowingLimit > 0 && q.Allocated >= total:
+		s += " —— 借入额度已打满，卡在 borrowingLimit；集群即使有空闲卡也是别的队列的份额，借不进来"
+	case q.Allocated >= q.Capability:
+		s += " —— 自有 nominal 已用满"
+	}
+	return s
 }

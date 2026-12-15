@@ -151,7 +151,14 @@ type jobInfo struct {
 	Taints           []corev1.Taint
 	Affinity         *corev1.Affinity
 	Annotations      map[string]string
-	LastPreemptAt    time.Time
+	// 抢占痕迹：「被谁抢、什么时候、什么原因」唯一权威的来源是 Kueue 写在 Workload 上的
+	// Evicted=True / Preempted=True 条件（k8s Event 一小时就过期，不能当账本）。
+	// 早期这里只有 LastPreemptAt 一个空字段，从未赋值——所以「被抢占」这件事在页面上根本不存在，
+	// 只能看到抢占之后「在等配额」，读者自然会觉得控制台把因果说反了。
+	LastPreemptAt time.Time
+	Preemptor     string // 抢占方队列：从 condition message 的 preemptor path 抠（/gpu-cohort/cq-dept-b → dept-b）
+	PreemptReason string // condition 的 reason 原文：InCohortReclamation 等
+	PreemptMsg    string
 }
 
 type queueInfo struct {
@@ -159,15 +166,19 @@ type queueInfo struct {
 	Dept string
 	// Capability 是这个队列的配额（张卡）。真身是 Kueue ClusterQueue 的 nominalQuota——
 	// 准入由它把关；Volcano Queue 上同名同值的 capability 只是落地侧上限。
-	Capability  int64
-	Allocated   int64
-	Deserved    int64
-	Reclaimable bool
-	State       string
-	Weight      int64
-	Pending     int64
-	Running     int64
-	Inqueue     int64
+	Capability int64
+	// BorrowingLimit 是 ClusterQueue 每个资源上的 borrowingLimit（我们不写就是 0 = 不限）。
+	// 它是**借入硬顶**：nominal + borrowingLimit 就是本队列能占用的上限。
+	// 页面与原因文案必须能分清「nominal 用满」和「borrowingLimit 打满」——处置方向相反。
+	BorrowingLimit int64
+	Allocated      int64
+	Deserved       int64
+	Reclaimable    bool
+	State          string
+	Weight         int64
+	Pending        int64
+	Running        int64
+	Inqueue        int64
 	// 以下三个来自 Kueue ClusterQueue.status，用于区分「准入排队」与「落地排队」。
 	QuotaReserved int64 // flavorsReservation.total：已准入并预留的卡
 	QuotaBorrowed int64 // flavorsReservation.borrowed：其中借来的部分
@@ -184,18 +195,21 @@ type queueInfo struct {
 // 页面上的「队列 / 配额 / 已用 / 借入 / 排队」全部落在这几个数字上，
 // Volcano 的 Queue 只作为落地层的影子对象（gang 需要一个 queue 名可挂），不参与配额与展示口径。
 type clusterQueueInfo struct {
-	Name       string
-	Display    string // 页面展示名：annotation console.queue，缺省去掉 cq- 前缀
-	Dept       string // annotation console.department
-	Nominal    int64
-	Reserved   int64
-	Usage      int64 // flavorsUsage.total：准入层实际占用（含已准入未起来的 Pod）
-	Borrowed   int64
-	Admitted   int64
-	Pending    int64
-	Cohort     string
-	StopPolicy string    // None / Hold，冻结队列就是 Hold
-	CreatedAt  time.Time // metadata.creationTimestamp：队列列表的次级排序键（新建的排最后）
+	Name    string
+	Display string // 页面展示名：annotation console.queue，缺省去掉 cq- 前缀
+	Dept    string // annotation console.department
+	Nominal int64
+	// BorrowingLimit：资源级的借入上限（spec.resourceGroups[].flavors[].resources[].borrowingLimit）。
+	// 缺省 0 表示不设上限；设了就是硬顶，nominal + borrowingLimit 是本 CQ 能占到的最大卡数。
+	BorrowingLimit int64
+	Reserved       int64
+	Usage          int64 // flavorsUsage.total：准入层实际占用（含已准入未起来的 Pod）
+	Borrowed       int64
+	Admitted       int64
+	Pending        int64
+	Cohort         string
+	StopPolicy     string    // None / Hold，冻结队列就是 Hold
+	CreatedAt      time.Time // metadata.creationTimestamp：队列列表的次级排序键（新建的排最后）
 }
 
 type podSnapshot struct {
@@ -488,6 +502,9 @@ func parseClusterQueue(item *unstructured.Unstructured) clusterQueueInfo {
 						continue
 					}
 					cq.Nominal += nestedInt64(rm, "nominalQuota")
+					// 同一个 resources[] 条目上还挂着 borrowingLimit；它不是「可选美化项」，
+					// 而是「这个队列最多能占多少」的另一半，原因文案靠它区分两种「配额不够」。
+					cq.BorrowingLimit += nestedInt64(rm, "borrowingLimit")
 				}
 			}
 		}
@@ -578,7 +595,8 @@ func (c *cluster) loadQueues(ctx context.Context, s *snapshot) {
 		}
 		q := queueInfo{
 			Name: name, Dept: cq.Dept,
-			Capability: cq.Nominal,
+			Capability:     cq.Nominal,
+			BorrowingLimit: cq.BorrowingLimit,
 			// 已用取准入层的实际占用：Kueue 扣了配额才算数（gang 卡住时也算已扣）。
 			Allocated:     cq.Usage,
 			QuotaReserved: cq.Reserved,
@@ -931,7 +949,71 @@ func (c *cluster) loadWorkloads(ctx context.Context, s *snapshot) {
 		if !w.Admitted {
 			j.AdmissionNote = firstQuotaMessage(w)
 		}
+		applyPreemption(j, w)
 	}
+}
+
+// applyPreemption 把「这个作业被谁抢了、什么时候」从 Workload 条件里取出来。
+//
+// 为什么非得读条件而不是 k8s Event：Event 只保留一小时，且 Pop 之后就不再出现在 list 里；
+// Workload 的 Evicted/Preempted 条件跟着对象一直在，是唯一能追溯的账本。
+// cohort 回收时 Kueue 会同时写 Evicted=True(reason=Preempted) 和 Preempted=True(reason=InCohortReclamation)，
+// 两条取最近一次的时间与原文即可。
+func applyPreemption(j *jobInfo, w *workloadInfo) {
+	for _, c := range w.Conditions {
+		if c.Status != "True" || (c.Type != "Evicted" && c.Type != "Preempted") {
+			continue
+		}
+		if !isPreemptEviction(c.Reason, c.Message) {
+			continue
+		}
+		if c.Since.After(j.LastPreemptAt) {
+			j.LastPreemptAt = c.Since
+			j.PreemptMsg = c.Message
+			j.PreemptReason = c.Reason
+		}
+	}
+	if j.PreemptMsg == "" {
+		return
+	}
+	// Kueue 在 cohort 回收时同时写两条（Evicted/Preempted），reason 分别是 Preempted 与
+	// InCohortReclamation，时间戳一模一样。取「更具体」的那个，否则文案会退化成
+	// 「被更高优先级的作业抢占」——实际是同 cohort 里出借的份额被原主收回，处置完全不同。
+	if strings.Contains(strings.ToLower(j.PreemptMsg), "reclamation") {
+		j.PreemptReason = "InCohortReclamation"
+	}
+	if j.Preemptor == "" {
+		j.Preemptor = preemptorQueue(j.PreemptMsg)
+	}
+}
+
+// isPreemptEviction 只认「被抢走」这一类驱逐。
+//
+// Kueue 的 Evicted 条件不止抢占一种：PodsReadyTimeout（Pod 迟迟不就绪）、队列被停用等
+// 也会把 Workload 逐出。把它们一并当成「被抢占」，页面上就会出现
+// 「被队列 其他队列 抢占（PodsReadyTimeout）」这种自相矛盾的结论——实测撞到过。
+func isPreemptEviction(reason, msg string) bool {
+	low := strings.ToLower(reason + " " + msg)
+	return strings.Contains(low, "preempt") || strings.Contains(low, "reclamation")
+}
+
+// preemptorQueue 从 Kueue 的原文里抠抢占方队列：
+// "...; preemptor path: /gpu-cohort/cq-dept-b; preemptee path: /gpu-cohort/cq-dept-a"
+// 取 path 的最后一段，顺手去掉 cq- 前缀，落到页面上的队列名（dept-b）。
+func preemptorQueue(msg string) string {
+	const marker = "preemptor path:"
+	i := strings.Index(msg, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := strings.TrimSpace(msg[i+len(marker):])
+	if k := strings.IndexAny(rest, ";, "); k >= 0 {
+		rest = rest[:k]
+	}
+	if k := strings.LastIndex(rest, "/"); k >= 0 {
+		rest = rest[k+1:]
+	}
+	return strings.TrimPrefix(strings.TrimSpace(rest), "cq-")
 }
 
 func (c *cluster) loadSchedulerInfo(ctx context.Context, s *snapshot) {

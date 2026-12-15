@@ -2049,3 +2049,178 @@ func TestSubmitVisibleInWebSnapshotImmediately(t *testing.T) {
 	}
 	t.Fatalf("提交后 /api/web 立刻读不到新作业 refresh-now（jobs=%d 条）", len(body.Jobs))
 }
+
+// 「被抢占」必须能成为解释，而且要以任务事件出现在时间线上。
+//
+// 现场：trrain-test-2 被 cq-dept-b 回收抢占（kubectl describe 里是 Preempted），
+// 之后回到 suspend 等配额，控制台只报「配额不足」——因果链的第一环整个丢了，
+// 用户看两边像在说两件不同的事。判据只能来自 Workload 的 Evicted/Preempted 条件：
+// k8s Event 一小时就过期，不能当账本。
+func TestPreemptedReasonAndEvent(t *testing.T) {
+	w := newWorld(t)
+	suspend := true
+	w.batchJobs = append(w.batchJobs, batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "preempt-probe", Namespace: "gpu-pool", UID: "p-uid",
+			Labels: map[string]string{"kueue.x-k8s.io/queue-name": "lq-dept-b"},
+		},
+		Spec: batchv1.JobSpec{
+			Parallelism: boolToInt32Ptr(2), Suspend: &suspend,
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name: "worker", Image: "busybox:1.36",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+					corev1.ResourceName(gpuResource): *resource.NewQuantity(1, resource.DecimalSI),
+				}},
+			}}}},
+		},
+		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: "Suspended", Status: corev1.ConditionTrue}}},
+	})
+	preemptAt := time.Now().Add(-30 * time.Minute).Truncate(time.Second)
+	const preemptMsg = "Preempted to accommodate a workload (UID: 74e59945, JobUID: 219f1226) due to reclamation within the cohort; preemptor path: /gpu-cohort/cq-dept-b; preemptee path: /gpu-cohort/cq-dept-a"
+	w.workloads = append(w.workloads, &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "Workload",
+		"metadata": map[string]interface{}{
+			"name": "job-preempt-probe-abc", "namespace": "gpu-pool",
+			"ownerReferences": []interface{}{map[string]interface{}{
+				"apiVersion": "batch/v1", "kind": "Job", "name": "preempt-probe", "uid": "p-uid", "controller": true,
+			}},
+		},
+		"spec": map[string]interface{}{"queueName": "lq-dept-b"},
+		"status": map[string]interface{}{"conditions": []interface{}{
+			map[string]interface{}{"type": "QuotaReserved", "status": "False", "reason": "WaitingForQuota",
+				"message": "insufficient unused quota for nvidia.com/gpu in flavor gpu-flavor, 2 more needed", "lastTransitionTime": preemptAt.Format(time.RFC3339)},
+			map[string]interface{}{"type": "Evicted", "status": "True", "reason": "Preempted",
+				"message": preemptMsg, "lastTransitionTime": preemptAt.Format(time.RFC3339)},
+			map[string]interface{}{"type": "Preempted", "status": "True", "reason": "InCohortReclamation",
+				"message": preemptMsg, "lastTransitionTime": preemptAt.Format(time.RFC3339)},
+			map[string]interface{}{"type": "Admitted", "status": "False", "reason": "NoReservation",
+				"message": "The workload has no reservation", "lastTransitionTime": preemptAt.Format(time.RFC3339)},
+		}},
+	}})
+	c := w.build(t, "dept-b")
+	a := newApp(c)
+	s := mustSnapshot(t, a)
+
+	job, ok := findJob(s, "gpu-pool", "preempt-probe")
+	if !ok {
+		t.Fatal("作业没进快照")
+	}
+	if !job.LastPreemptAt.Equal(preemptAt) {
+		t.Fatalf("抢占时刻应取条件里的 lastTransitionTime %s，实际 %s", preemptAt, job.LastPreemptAt)
+	}
+	if job.Preemptor != "dept-b" {
+		t.Fatalf("抢占方应从 preemptor path 抠出 dept-b，实际 %q", job.Preemptor)
+	}
+
+	res := explain(job, s)
+	if res.Code != ReasonPreempted {
+		t.Fatalf("被抢占过的作业应归为「被抢占后重新排队」，实际 %s：%s", res.Code, res.Detail)
+	}
+	if !strings.Contains(res.Detail, "dept-b") || !strings.Contains(res.Detail, "抢占") {
+		t.Fatalf("detail 要点明被谁抢走，实际 %q", res.Detail)
+	}
+	if !strings.Contains(strings.Join(res.Evidence, " | "), "preemptor path") {
+		t.Fatalf("证据里应保留 Kueue 原文，实际 %v", res.Evidence)
+	}
+
+	// 时间线：抢占必须是任务事件，且用条件里的时刻（不是「发现它的那一刻」）
+	a.diff(s)
+	var hit *Event
+	for _, e := range a.events.list(0) {
+		if e.Source == "kueue-condition" && e.Subject == "preempt-probe" {
+			ev := e
+			hit = &ev
+			break
+		}
+	}
+	if hit == nil {
+		t.Fatal("时间线上没有抢占事件")
+	}
+	if hit.Level != "err" || !strings.Contains(hit.Message, "抢占") {
+		t.Fatalf("抢占事件应是 err 级并点明抢占，实际 level=%s msg=%q", hit.Level, hit.Message)
+	}
+	if !hit.Time.Equal(preemptAt) {
+		t.Fatalf("事件时间应是真实抢占时刻 %s，实际 %s", preemptAt, hit.Time)
+	}
+
+	// 同一次抢占不能每轮 diff 都刷一遍
+	before := len(a.events.list(0))
+	a.diff(s)
+	if after := len(a.events.list(0)); after != before {
+		t.Fatalf("重复 diff 不应新增事件：%d → %d", before, after)
+	}
+}
+
+// borrowLimit 打满与 nominal 用满是两种问题，处置方向相反，文案必须能分开。
+func TestQuotaHeadroomDistinguishesBorrowingLimit(t *testing.T) {
+	atCap := quotaHeadroom(queueInfo{Name: "dept-a", Capability: 8, BorrowingLimit: 8, Allocated: 16, QuotaBorrowed: 8})
+	if !strings.Contains(atCap, "borrowingLimit") || !strings.Contains(atCap, "打满") {
+		t.Fatalf("占用到 nominal+borrowingLimit 时应指出借入打满，实际 %q", atCap)
+	}
+	nominalOnly := quotaHeadroom(queueInfo{Name: "dept-a", Capability: 8, BorrowingLimit: 8, Allocated: 8})
+	if strings.Contains(nominalOnly, "打满") || !strings.Contains(nominalOnly, "nominal") {
+		t.Fatalf("只用到 nominal 时不能说借入打满，实际 %q", nominalOnly)
+	}
+}
+
+// PodsReadyTimeout 也是 Evicted，但它不是「被抢占」。
+// 早期把 Evicted=True 一律当成被抢走，页面上冒出过
+// 「被队列 其他队列 抢占（PodsReadyTimeout）」这种自相矛盾的结论。
+func TestPodsReadyTimeoutIsNotPreemption(t *testing.T) {
+	w := newWorld(t)
+	suspend := true
+	w.batchJobs = append(w.batchJobs, batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "timeout-probe", Namespace: "gpu-pool", UID: "t-uid",
+			Labels: map[string]string{"kueue.x-k8s.io/queue-name": "lq-dept-b"},
+		},
+		Spec: batchv1.JobSpec{
+			Parallelism: boolToInt32Ptr(1), Suspend: &suspend,
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name: "worker", Image: "busybox:1.36",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+					corev1.ResourceName(gpuResource): *resource.NewQuantity(1, resource.DecimalSI),
+				}},
+			}}}},
+		},
+		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: "Suspended", Status: corev1.ConditionTrue}}},
+	})
+	w.workloads = append(w.workloads, &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "Workload",
+		"metadata": map[string]interface{}{
+			"name": "job-timeout-probe-abc", "namespace": "gpu-pool",
+			"ownerReferences": []interface{}{map[string]interface{}{
+				"apiVersion": "batch/v1", "kind": "Job", "name": "timeout-probe", "uid": "t-uid", "controller": true,
+			}},
+		},
+		"spec": map[string]interface{}{"queueName": "lq-dept-b"},
+		"status": map[string]interface{}{"conditions": []interface{}{
+			map[string]interface{}{"type": "QuotaReserved", "status": "False", "reason": "WaitingForQuota",
+				"message": "insufficient unused quota for nvidia.com/gpu in flavor gpu-flavor, 1 more needed", "lastTransitionTime": time.Now().Format(time.RFC3339)},
+			map[string]interface{}{"type": "Evicted", "status": "True", "reason": "PodsReadyTimeout",
+				"message": "Exceeded the PodsReady timeout, 0 running pods", "lastTransitionTime": time.Now().Format(time.RFC3339)},
+		}},
+	}})
+	c := w.build(t, "dept-b")
+	a := newApp(c)
+	s := mustSnapshot(t, a)
+
+	job, ok := findJob(s, "gpu-pool", "timeout-probe")
+	if !ok {
+		t.Fatal("作业没进快照")
+	}
+	if !job.LastPreemptAt.IsZero() {
+		t.Fatalf("PodsReadyTimeout 不该被记成抢占，实际抢占了 %s", job.LastPreemptAt)
+	}
+	if res := explain(job, s); res.Code == ReasonPreempted {
+		t.Fatalf("PodsReadyTimeout 不该归为「被抢占后重新排队」，实际 %q", res.Detail)
+	}
+	a.diff(s)
+	for _, e := range a.events.list(0) {
+		if e.Source == "kueue-condition" {
+			t.Fatalf("不该产生抢占事件，实际：%s", e.Message)
+		}
+	}
+}

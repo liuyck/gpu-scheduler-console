@@ -271,6 +271,7 @@ lendable = max(quota - allocated, 0)  # 配额内还空着 → 可被别人借�
 | 2 | `frozen` | 队列冻结 | `status.state ∈ {Closed, Closing}`（`Unknown` 不算，新建队列还没补状态） |
 | 3 | `affinity` | 亲和性不满足 | 逐节点匹配后候选数为 0 |
 | 3.5 | `admitted` | 已准入待落地 | Workload 已 Admitted、Pod 已创建但 `running < minMember`：卡在 Volcano 的 gang，不是配额问题 |
+| 3.6 | `preempted` | 被抢占后重新排队 | Workload 有 `Evicted=True`/`Preempted=True` 且属抢占语义：作业曾在跑，被抢/被回收后回到 suspend 重排 |
 | 4 | `gang` | Gang 无法满足 | 整组 `minMember × 卡数` 超过集群空闲，或单节点放不下这么多 Pod |
 | 5 | `quota` | 配额不足 | `allocated + 整组需求 > 配额（nominalQuota）` |
 | 6 | `waiting` | 资源等待 | 其余情况，通常是碎片导致的短暂等待 |
@@ -291,6 +292,14 @@ lendable = max(quota - allocated, 0)  # 配额内还空着 → 可被别人借�
   不存在的调度过程。
 - **配额按整组比，不按单 Pod**：6 Pod × 1 卡塞进 `capability=4` 的队列，第一个 Pod 放得进去、整组永远
   放不进去——这才是配额不足的真实形态。
+- **`preempted` 必须排在 `quota` 之前**：被抢走的作业此刻也在 `WaitingForQuota`，但"被抢走之后重排"
+  和"一开始就没配额"是两件事。前者说明份额被别的队列收回了，后者说明该扩配额；顺序放反，用户就会
+  在 `kubectl describe` 里读到 `Preempted`、在页面上读到"配额不足"，以为两边在说两件事。
+
+**"配额不足"必须说清卡在哪一层**（`quotaHeadroom`）：`nominalQuota` 用满和自己份额有关，
+`nominal + borrowingLimit` 打满则是**借入硬顶**——这时集群即使有空闲卡也进不来（那是别人的份额）。
+实测 dept-a 用满 16（nominal 8 + 借 8 = borrowingLimit 8）后，它自己的 8 卡作业会一直 Pending，
+文案若只说"配额不足"，处置方向就错了。
 
 **能力边界（诚实版，比早期文档收窄）**：分类器**没有**读 `PodGroup.status.conditions` 来决定 code，
 conditions 只是被解析进结构体、在详情弹窗里展示给用户自己看；也没有读 k8s Event 的 reason 做归因。
@@ -414,6 +423,16 @@ Volcano 没有事件流 API，时间线由多路合并（每条带 `source`，�
 | `console-diff` | 每轮快照与上一轮 diff（只 diff 作业） | "train-llm-01 从 Pending 变为 Running"、"train-b gang 无法满足：缺 4 张" |
 | `k8s-event` | 原生 `events.k8s.io`（Job / PodGroup 相关） | "作业被 Volcano 抢占：驱逐 8 个 Pod，释放 8 张卡" |
 | `volcano-condition` | PodGroup condition 变化 | "Unschedulable: queue resource not enough" |
+| `kueue-condition` | Workload 的 `Evicted` / `Preempted` 条件 | "trrain-test-2 被队列 dept-b 抢占（cohort 内回收）：释放 8 张卡…" |
+
+**被抢占为什么要单独一路（`kueue-condition`）**：k8s Event 一小时就过期，而"这个作业是被抢走的"
+是必须长期追得到的事实。只靠 Event 的话，时间线上很快只剩"Pending → 等配额"，读者看不出它曾经在跑，
+于是控制台的"配额不足"和 `kubectl describe` 里的 `Preempted` 看起来像在说两件事。
+这一路直接读 Workload 的 `Evicted=True` / `Preempted=True`（`applyPreemption`），
+事件时间取条件里的 `lastTransitionTime`（真实抢占时刻），并且：
+- 只认 `preempt` / `reclamation` 语义的驱逐——`PodsReadyTimeout` 也是 `Evicted`，但它不是被抢走；
+- 抢占方（`preemptor path: /gpu-cohort/cq-dept-b` → `dept-b`）从原文里抠出来，不用"按优先级猜"；
+- k8s 里那条英文 `Stopped … Preempted to accommodate …` 被显式跳过，同一次抢占只留一条中文记录。
 
 **只留任务事件（后续收敛）**：事件页原先还混着节点卡位变化（`节点 gpu-node-01 卡位占用 7→8`）、
 逐 Pod 的调度流水（`Successfully assigned … to …`）、队列 allocated 数字跳动、Kueue Workload 名字变更。
@@ -430,6 +449,10 @@ Volcano 没有事件流 API，时间线由多路合并（每条带 `source`，�
 `SuccessfulCreate`（"Created pod: trrain-test-2-clsw7"），8 个 Pod 就是 8 条，只说明"作业在被创建"，
 不说明"为什么没跑起来"；Kueue 的 `declared finished` 同理会与作业状态 diff 重复。
 过滤放在 `add()` 而不是展示层，环形缓冲里也不再存这些，翻页与计数不会被稀释。
+
+`podgroup` 那类结论只对**还在排队**的作业成立：作业已 `Completed`/`Failed`，或已经有 Pod 跑起来时，
+PodGroup 上残留的 `Unschedulable` 是它当初排队留下的历史，再刷一条「整组放不下」等于把历史当现状
+（还会配上「集群空闲 16 张却放不下」这种自相矛盾的话），所以这两类作业直接跳过。
 
 **时间线只显示 `msg`，不显示 subject**：所以每条翻译后的句子都自带作业名（"trrain-test-2 gang 无法满足：
 缺 8 张"），PodGroup 的事件也统一写成"gang 状态：整组已就绪 / 整组还没凑齐"，不会出现

@@ -161,7 +161,57 @@ func (a *App) diff(s *snapshot) {
 		a.events.add(Event{Time: time.Now(), Level: lv, Kind: "job", Subject: j.Name, Message: msg, Meta: meta, Source: "console-diff"})
 	}
 
+	// 抢占 / 回收也要进时间线。
+	//
+	// 这一段的来源是 Workload 的 Evicted/Preempted 条件，不是 k8s Event：
+	// k8s Event 一小时就过期，而「这个作业是被抢走的」是必须长期追得到的事实——
+	// 否则时间线上只剩「Pending → 等配额」，读者永远看不出它曾经在跑。
+	// 时间用条件里的 lastTransitionTime（真实的抢占时刻），不用「发现它的那一刻」。
 	for _, j := range s.Jobs {
+		if j.LastPreemptAt.IsZero() {
+			continue
+		}
+		key := "preempt/" + j.Namespace + "/" + j.Name
+		sig := j.LastPreemptAt.Format(time.RFC3339Nano)
+		if old, ok := a.events.setState(key, sig); ok && old == sig {
+			continue
+		}
+		by := j.Preemptor
+		if by == "" {
+			by = "其他队列"
+		}
+		gpu := j.MinMember
+		if gpu <= 0 {
+			gpu = j.Replicas
+		}
+		if gpu <= 0 {
+			gpu = 1
+		}
+		if j.GPUPerPod > 0 {
+			gpu *= j.GPUPerPod
+		}
+		msg := fmt.Sprintf("<b>%s</b> 被队列 <b>%s</b> 抢占（%s）：释放 %d 张卡，Pod 已全部删除、作业回到 suspend，重新排队等配额",
+			j.Name, by, preemptKindCN(j.PreemptReason), gpu)
+		meta := fmt.Sprintf("来源：Workload condition Evicted=True · 原文：%s · preemptee=%s · 抢占时刻 %s",
+			oneLine(j.PreemptMsg), j.Queue, j.LastPreemptAt.Local().Format("2006-01-02 15:04:05"))
+		a.events.add(Event{
+			Time: j.LastPreemptAt, Level: "err", Kind: "job", Subject: j.Name,
+			Message: msg, Meta: meta, Source: "kueue-condition",
+		})
+	}
+
+	for _, j := range s.Jobs {
+		// 已结束的作业不再产出「gang 无法满足」：PodGroup 上的 Unschedulable 是它当初排队时留下的，
+		// 作业已经 Completed 还往时间线上刷一条「整组放不下」，等于把历史当成现状。
+		switch j.Phase {
+		case "Completed", "Complete", "Succeeded", "Failed", "Aborted":
+			continue
+		}
+		// 已经有 Pod 跑起来的作业同理：PodGroup 上可能还挂着排队阶段的 Unschedulable，
+		// 拿它当「此刻整组放不下」就是在讲历史（而且会配上「集群空闲 16 张却放不下」这种自相矛盾的话）。
+		if j.Running > 0 {
+			continue
+		}
 		for _, c := range j.Conditions {
 			if c.Type != "Unschedulable" && !strings.Contains(strings.ToLower(c.Reason), "unschedulable") {
 				continue
@@ -261,6 +311,12 @@ func (a *App) ingestKubeEvents(ctx context.Context) {
 		// （"Created pod: trrain-test-2-clsw7"），8 个 Pod 就是 8 条，只说明"作业在被创建"，
 		// 不说明"为什么没跑起来"。同理 SuccessfulDelete / DeclaredFinished 也不进。
 		if perPodNoise(ev.Reason, ev.Message) {
+			continue
+		}
+		// Kueue 抢占作业时会给 Job 发一条 Stopped/Preempted（英文原文）。
+		// 同一次抢占已经由 Workload 条件派生的 kueue-condition 事件讲过一遍（中文、带 preemptor），
+		// 这里再留一条只会让时间线上出现「一遍中文一遍英文」的双份记录。
+		if ev.Reason == "Stopped" && strings.Contains(ev.Message, "Preempted to accommodate") {
 			continue
 		}
 		switch {
