@@ -146,6 +146,10 @@ tier2 `overcommit(1.0)/drf/predicates/proportion/nodeorder`）。
 模块 G 那次抢占是这次验证里最有说服力的一条：控制台点一下 → 改 `priorityClassName` → Volcano 触发抢占 →
 一个 6 卡的 `train-llm-01` 真的被赶走。这不是前端画的动画，是集群里 Pod 真的换了。
 
+> 后续修正（Kueue 接入之后）：抢占的判据已经变成 Kueue 的 `Workload.spec.priority`，
+> 而 `PodGroup` 根本没有 `spec.priority` 字段（CRD 只有 `priorityClassName`），
+> batch Job 的 `spec.template` 也不可变。上表 G 行的机制描述以 `docs/01` §手动干预 为准。
+
 截图/证据：
 
 - `docs/evidence/live-overview.json`：控制台 `/api/overview` 在真集群上的原始返回（队列账本、事件流、节点卡位）；

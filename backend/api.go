@@ -250,12 +250,15 @@ func (a *App) jobViews(s *snapshot, reasons map[string]reasonResult) []apiJob {
 		if pending < 0 {
 			pending = 0
 		}
-		// 生效优先级：有 priorityClassName 就取 PriorityClass 的 value，否则退回 PodGroup 的 spec.priority。
-		// 只看 PodGroup 会出现「置顶成功但列表还是 0」（PodGroup 的 priority 是 Volcano 从 class 派生出来的，
-		// 手改 class 之后这个字段不一定同步），评审一眼就能看出界面没变化。
+		// 生效优先级：Kueue Workload 上的 spec.priority 才是准入与抢占真正比较的值。
+		// 没有 Workload（或还没算出来）时退回 PriorityClass 的值，再退回 PodGroup.spec.priority。
+		// 只看 PodGroup 会出「置顶成功但页面没变」，只看 class 又会出「置顶后 Kueue 毫无反应」。
 		prio := j.Priority
 		if v, ok := s.PriorityClasses[j.PriorityCls]; ok && j.PriorityCls != "" {
 			prio = v
+		}
+		if j.WorkloadPriority != 0 {
+			prio = j.WorkloadPriority
 		}
 		out = append(out, apiJob{
 			Name: j.Name, Namespace: j.Namespace, Queue: j.Queue, Kind: j.Kind, Orphan: j.Orphan,
@@ -545,9 +548,16 @@ func (a *App) handleJobDetail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("job %s/%s not found", ns, name)})
 }
 
-// 置顶：把作业的优先级提到最高，parity 上等价于业务里的「插队」。
-// 真正决定 Volcano 排序的是 PodGroup.spec.priority，所以这条一定得改；
-// VolcanoJob 额外把 priorityClassName 改掉，让后续重建的 Pod 也带上。
+// 置顶：把作业的优先级提到最高，语义上等价于业务里的「插队」。
+//
+// 这套架构里优先级要落两层，少一层就会「点了没反应」（实测复现过）：
+//
+//	Kueue  Workload.spec.priority  ← 真正决定准入顺序与抢占谁的是它；
+//	                                 改 Job 的 priorityClassName 不会回写已存在的 Workload
+//	Volcano PodGroup.spec.priorityClassName ← 落地层（Volcano 自己的 gang 排序），只有 class 没有数值
+//
+// Job 的 Pod 模板不再参与：batch/v1 的 spec.template 不可变，服务端会拒绝，
+// 而且它只影响「以后新建的 Pod/Workload」。新建作业的模板优先级在提交时就写好了。
 func (a *App) handlePriority(w http.ResponseWriter, r *http.Request) {
 	ns, name := r.PathValue("ns"), r.PathValue("name")
 	s, _, _ := a.current()
@@ -599,6 +609,41 @@ func (a *App) handlePriority(w http.ResponseWriter, r *http.Request) {
 
 	var actions []string
 	var notFound, failed []string
+	pending := ""
+	// 第一层（最关键）：Kueue Workload.spec.priority。
+	// 只改 PodGroup 不会生效——实测把 PodGroup.spec.priority 打到 100000，
+	// Workload 仍是 0，Kueue 照旧按 FIFO 排、也不触发抢占，页面上看起来就是「置顶无效」。
+	// spec.priority 在 Kueue 侧是可变的，所以这里直接 patch（含排队与运行中的 Workload：
+	// 提高排队作业的优先级会让 Kueue 去抢占同队列的低优先级作业）。
+	wlPatched := 0
+	for _, wl := range s.Workloads {
+		if wl.Namespace != ns || wl.OwnerName != name {
+			continue
+		}
+		_, err := a.cluster.dyn.Resource(gvrWorkloadCandidates[0]).Namespace(ns).Patch(ctx, wl.Name,
+			types.MergePatchType,
+			[]byte(fmt.Sprintf(`{"spec":{"priority":%d}}`, body.Priority)),
+			metav1.PatchOptions{})
+		switch {
+		case err == nil:
+			actions = append(actions, fmt.Sprintf("workload/%s.spec.priority=%d", wl.Name, body.Priority))
+			wlPatched++
+		case apierrors.IsNotFound(err):
+			notFound = append(notFound, "workload/"+wl.Name)
+		default:
+			failed = append(failed, "workload/"+wl.Name+": "+err.Error())
+		}
+	}
+	if wlPatched == 0 {
+		pending = "该作业还没有 Workload（由 Kueue 控制器创建），优先级先记在事件的诊断里，Workload 出现后需要再点一次"
+	}
+
+	// 第二层：Job 的 Pod 模板 **不动**。batch/v1 的 spec.template 是 immutable 字段，
+	// 实测 `kubectl patch job ... priorityClassName` 服务端直接回 "field is immutable"，
+	// 改了也只会得到一条错误、且不会影响已存在的 Pod 与 Workload。
+	// 优先级进模板这件事放在提交时做（handleSubmitJob 写 priorityClassName），
+	// 已存在的作业只靠上面的 Workload.spec.priority 生效。
+
 	if job.Kind == "VolcanoJob" && body.PriorityClass != "" {
 		_, err := a.cluster.dyn.Resource(gvrVcJob).Namespace(ns).Patch(ctx, name,
 			types.MergePatchType,
@@ -614,19 +659,28 @@ func (a *App) handlePriority(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	pending := ""
+	pending = ""
 	if job.PodGroup != "" {
-		_, err := a.cluster.dyn.Resource(gvrPodGroup).Namespace(ns).Patch(ctx, job.PodGroup,
-			types.MergePatchType,
-			[]byte(fmt.Sprintf(`{"spec":{"priority":%d}}`, body.Priority)),
-			metav1.PatchOptions{})
-		switch {
-		case err == nil:
-			actions = append(actions, fmt.Sprintf("podgroup/%s.spec.priority=%d", job.PodGroup, body.Priority))
-		case apierrors.IsNotFound(err):
-			notFound = append(notFound, "podgroup")
-		default:
-			failed = append(failed, "podgroup: "+err.Error())
+		// Volcano PodGroup 的 spec 只有 minMember / minResources / minTaskMember /
+		// networkTopology / priorityClassName / queue —— **没有 priority 字段**
+		// （查 CRD 确认过；往里写 spec.priority 只会得到 "unknown field" 警告，
+		// 字段被静默丢弃，读回永远是空，这也是早前「改了 PodGroup 却没反应」的一部分原因）。
+		// 所以这一层只写 priorityClassName，数值优先级由它引用的 PriorityClass 决定。
+		if body.PriorityClass == "" {
+			pending = "PodGroup 只认 priorityClassName，本次只传了数值优先级，PodGroup 这层没动"
+		} else {
+			_, err := a.cluster.dyn.Resource(gvrPodGroup).Namespace(ns).Patch(ctx, job.PodGroup,
+				types.MergePatchType,
+				[]byte(fmt.Sprintf(`{"spec":{"priorityClassName":%q}}`, body.PriorityClass)),
+				metav1.PatchOptions{})
+			switch {
+			case err == nil:
+				actions = append(actions, "podgroup/"+job.PodGroup+".spec.priorityClassName="+body.PriorityClass)
+			case apierrors.IsNotFound(err):
+				notFound = append(notFound, "podgroup")
+			default:
+				failed = append(failed, "podgroup: "+err.Error())
+			}
 		}
 	} else {
 		pending = "该作业还没有 PodGroup（Pod 未创建），只有下次调度时才会带上优先级"
@@ -672,14 +726,15 @@ func (a *App) handlePriority(w http.ResponseWriter, r *http.Request) {
 	diag["preemptableVictims"] = victims
 	switch {
 	case job.Running >= minMember && minMember > 0:
-		diag["effect"] = "作业已在运行，置顶只影响后续同队列作业的排队顺序"
+		diag["effect"] = "作业已在运行，置顶只影响后续同队列作业的排队顺序（已经在跑的 Pod 不会因为改优先级被踢）"
 	case gap <= 0:
 		diag["effect"] = "缺口为 0，下一轮调度即可放置；置顶只影响它与其他排队作业的先后"
 	case len(victims) == 0:
 		diag["effect"] = fmt.Sprintf("仍缺 %d 张卡，且当前没有可抢占的受害者：置顶不会让它跑起来，需要等资源或降低整组需求", gap)
 	default:
-		// 同队列的才是 preempt 受害者；跨队列要等 proportion 判定为「超额借用」后由 reclaim 回收，
-		// 两者机制不同，混在一个「可抢占」数字里会误导（第三轮 TC-08 的诉求正是「别只说会抢」）。
+		// 抢占现在由 Kueue 判（ClusterQueue.preemption.withinClusterQueue=LowerPriority）：
+		// 提高本作业的 Workload 优先级后，Kueue 会去驱逐同队列里优先级更低、卡够用的那些 Workload。
+		// 跨队列要走 reclaim（份额不足时），机制不同，得分开说。
 		var sameCards, otherCards int64
 		var same, other []victimInfo
 		for _, v := range victims {
@@ -697,7 +752,7 @@ func (a *App) handlePriority(w http.ResponseWriter, r *http.Request) {
 		diag["reclaimableVictims"] = other
 		switch {
 		case sameCards >= gap:
-			diag["effect"] = fmt.Sprintf("仍缺 %d 张卡，同队列可抢占 %d 张（%s）：下一轮 session 由 Volcano 的 preempt 决定实际驱逐谁",
+			diag["effect"] = fmt.Sprintf("仍缺 %d 张卡，同队列可被 Kueue 抢占 %d 张（%s）：下一轮准入会把它们驱逐、腾出配额给本作业",
 				gap, sameCards, strings.Join(victimNames(same), ", "))
 		case sameCards+otherCards >= gap:
 			diag["effect"] = fmt.Sprintf("仍缺 %d 张卡：同队列只能抢 %d 张，还需跨队列回收 %d 张（%s）；跨队列要走 reclaim，份额不足时才会发生",
@@ -710,7 +765,7 @@ func (a *App) handlePriority(w http.ResponseWriter, r *http.Request) {
 	msg += "；" + fmt.Sprint(diag["effect"])
 
 	a.events.add(Event{Time: time.Now(), Level: "warn", Kind: "action", Subject: name,
-		Message: msg, Meta: "操作来源：控制台；Volcano 下一轮 session 生效", Source: "console-action"})
+		Message: msg, Meta: "操作来源：控制台；写 Kueue Workload.spec.priority（+ Volcano PodGroup），下一轮准入生效", Source: "console-action"})
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "applied": actions, "note": pending, "diagnosis": diag})
 }
 
@@ -1187,6 +1242,15 @@ func (a *App) priorityClassValue(ctx context.Context, name string) (int64, error
 	return int64(pc.Value), nil
 }
 
+// priorityLabel 给事件文案用：没指定优先级时说清"不设优先级（FIFO）"，
+// 而不是在句子里留一个空位。
+func priorityLabel(cls string) string {
+	if cls == "" {
+		return "优先级未设（按 FIFO 排，不会抢占已在跑的作业）"
+	}
+	return "优先级 " + cls
+}
+
 func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	body := struct {
 		Name         string `json:"name"`
@@ -1241,8 +1305,18 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "minAvailable 不能大于 replicas（gang 永远满足不了）"})
 		return
 	}
-	if body.PriorityCls == "" {
-		body.PriorityCls = "gpu-normal"
+	// 优先级：默认 **不设**（不再默认 gpu-normal）。
+	// 早期这里默认填 gpu-normal(500)，接上 Kueue 之后语义就变了：老作业没有
+	// priorityClassName（Workload 优先级 0），新提交的作业一律 500 → 每新建一个作业都会
+	// 把已在跑的作业抢占掉，用户看到的就是「一提交，别的任务被踢了」。
+	// 不设 class 时 Workload 优先级为 0，语义回到纯 FIFO：新建的排在后面。
+	if body.PriorityCls != "" {
+		if _, err := a.priorityClassValue(context.Background(), body.PriorityCls); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": fmt.Sprintf("PriorityClass %q 不存在；可用的有 gpu-urgent(100000) / gpu-high(1000) / gpu-normal(500) / gpu-low(100)", body.PriorityCls),
+			})
+			return
+		}
 	}
 	// 执行时长：默认 120 秒。上限 86400（一天）——再长的模拟负载没有意义，
 	// 只会变成「提交完忘了删、卡池一直被占」的演示垃圾。
@@ -1421,7 +1495,11 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 					// 落地侧：Pod 交给 Volcano 调度，并按 group-name 与 PodGroup 会合。
 					"schedulerName": "volcano",
 					"restartPolicy": "OnFailure",
-					"nodeSelector":  nodeSelector,
+					// 优先级必须进 Pod 模板：Kueue 建 Workload 时从 Pod 继承优先级，
+					// 不进模板的话每个作业的 Workload.spec.priority 都是 0，
+					// 「置顶」在同优先级里根本没有可比较的差异。
+					"priorityClassName": body.PriorityCls,
+					"nodeSelector":      nodeSelector,
 					"containers": []interface{}{map[string]interface{}{
 						"name":  "worker",
 						"image": body.Image,
@@ -1440,6 +1518,12 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 				},
 			},
 		},
+	}
+	// 没指定优先级时把 priorityClassName 摘掉（空字符串会让 apiserver 校验失败，
+	// 写 "gpu-normal" 又会让新作业默认高于老作业、一提交就抢占）。
+	if body.PriorityCls == "" {
+		delete(job["spec"].(map[string]interface{})["template"].(map[string]interface{})["spec"].(map[string]interface{}), "priorityClassName")
+		delete(pg["spec"].(map[string]interface{}), "priorityClassName")
 	}
 	jobObj, err := a.cluster.dyn.Resource(gvrBatchJob).Namespace(body.Namespace).
 		Create(ctx, &unstructured.Unstructured{Object: job}, metav1.CreateOptions{})
@@ -1465,7 +1549,7 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 
 	a.events.add(Event{Time: time.Now(), Level: "info", Kind: "action", Subject: body.Name,
 		Message: fmt.Sprintf("提交作业 <b>%s</b>：队列 %s，%d Pod × %d 卡（minAvailable=%d，%s，执行 %d 秒）；作业以 suspend 状态交给 Kueue %s 排队准入",
-			body.Name, body.Queue, body.Replicas, body.GPUPerPod, body.MinAvailable, body.PriorityCls, body.Duration, lqName(body.Queue)),
+			body.Name, body.Queue, body.Replicas, body.GPUPerPod, body.MinAvailable, priorityLabel(body.PriorityCls), body.Duration, lqName(body.Queue)),
 		Meta: "操作来源：控制台；准入由 Kueue 决定，拿到配额后 Pod 交给 Volcano 做 gang 与 zone 决策", Source: "console-action"})
 	if quotaNote != "" {
 		a.events.add(Event{Time: time.Now(), Level: "warn", Kind: "action", Subject: body.Name,

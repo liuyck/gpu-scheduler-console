@@ -225,7 +225,7 @@ curl -X POST localhost:8080/api/queues/dept-c/state -d '{"state":"Closed"}'
 **边界（两件事要分开讲）**：
 
 1. 置顶**不突破队列配额**。配额是硬上限，队列额度用满时，置顶的作业照样排队——这一点不变。
-2. 但置顶改变的不只是"排序"，还有**抢占资格**：改完 `priorityClassName` / `podgroup.spec.priority` 之后，
+2. 但置顶改变的不只是"排序"，还有**抢占资格**：改完 `Workload.spec.priority`（+ `PodGroup.spec.priorityClassName`）之后，
    Volcano 的 `preempt` action 会在下一个 session 里挑低优先级作业驱逐。实机上就发生过一次——
    置顶 `ocr-batch-01` 后，6 卡的 `train-llm-01` 被真的赶走（`docs/06` §3 G 行）。
 

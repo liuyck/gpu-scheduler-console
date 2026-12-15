@@ -285,7 +285,7 @@ Volcano 影子队列不设 `capability`，也**不参与**上述任何读数；�
 
 | 概念 | Kueue | Volcano | 冲突表现 |
 |---|---|---|---|
-| 数值优先级 | `Workload.Priority`（来自 `WorkloadPriorityClass`，没设时继承 Pod 的 `priorityClassName`） | `PodGroup.spec.priority`（来自 job/pod 的 `priorityClassName`）、`Queue.spec.weight` | 同一作业在两套排序里位置不同，导致"Kueue 先放行、Volcano 一直不排" |
+| 数值优先级 | `Workload.spec.priority`（来自 `WorkloadPriorityClass`，没设时继承 Pod 的 `priorityClassName`；**可变**，是抢占开关） | `PodGroup.spec.priorityClassName`（Volcano 的 gang 排序；PodGroup **没有** `spec.priority` 数值字段）、`Queue.spec.weight` | 同一作业在两套排序里位置不同，导致"Kueue 先放行、Volcano 一直不排" |
 | 抢占 | 配额不足时抢占同 ClusterQueue/cohort 内的 Workload | `preempt` action 抢占节点上的 Pod | 双重抢占，受害者被踢两次 |
 
 处理原则（本项目采用）：
@@ -332,3 +332,26 @@ Job 创建成功并保持 `Suspended`，Workload 立刻生成，`QuotaReserved` 
 
 一个容易踩的坑：作业冻结期间 PodGroup 的 `phase` 照样是 `Inqueue`（Volcano 的 enqueue 控制器不看 Kueue），
 此时一个 Pod 都没有。**不能拿 PodGroup 的 `Inqueue` 当"已入队/可调度"的证据**。
+## 7. 置顶到底改哪一层（实测纠正）
+
+「置顶」按钮以前只 patch `PodGroup.spec.priority`，页面和集群都没反应。逐层查下来是三件事：
+
+| 误以为的落点 | 实际情况 |
+|---|---|
+| `PodGroup.spec.priority` | **这个字段不存在**。PodGroup 的 spec 只有 `minMember / minResources / minTaskMember / networkTopology / priorityClassName / queue`；往里写只得到 `Warning: unknown field "spec.priority"`，读回永远是空 |
+| `Job.spec.template.spec.priorityClassName` | **不可变**。`batch/v1` 的 `spec.template` 被服务端锁死，patch 直接回 `field is immutable`，而且它只影响"以后新建的 Pod/Workload" |
+| `Workload.spec.priority` | ✅ **真正生效的那一层**。可 patch，改完同一轮准入就按新优先级比；提高排队作业的优先级会立刻触发 `withinClusterQueue=LowerPriority` 抢占 |
+
+所以现在的实现是两层：
+
+1. `Workload.spec.priority`（数值，来自 `PriorityClass`）—— 决定准入顺序与抢占谁；
+2. `PodGroup.spec.priorityClassName` —— 留给 Volcano 自己的 gang 排序。
+
+置顶的副作用要说在前面：实测把 8 卡作业的 Workload 优先级从 0 提到 1000 之后，
+Kueue 在十几秒内就把同队列里 8 卡、优先级 0 的作业驱逐了（Pod Terminating → Job 回到 Suspended），
+新作业拿到 8 卡开跑。**这是真实抢占，不是动画**。
+
+配套改了一条：**提交作业不再默认 `gpu-normal`**。原先默认 500，接上 Kueue 后语义变成
+"新作业优先级 500 > 老作业 0"，于是每提交一个作业就会把已在跑的作业抢掉。
+现在不指定就是不带 `priorityClassName`（Workload 优先级 0），回到纯 FIFO：新建的排后面。
+要插队就显式传 `priorityClass`，或者事后再点置顶。

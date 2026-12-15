@@ -28,6 +28,7 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -1615,6 +1616,83 @@ func TestFrozenQueueStillAcceptsSubmit(t *testing.T) {
 	}
 }
 
+// 置顶必须打到 Kueue 的 Workload.spec.priority（准入与抢占真正比较的值），
+// 并同步 Volcano PodGroup。只改 PodGroup 的话 Workload 仍是 0，
+// Kueue 照旧按 FIFO 排、也不触发抢占——实测就是这样「点了没反应」。
+func TestPriorityPatchesWorkload(t *testing.T) {
+	w := newWorld(t)
+	w.addKueueJob(t)
+	c := w.build(t)
+	if _, err := c.cs.SchedulingV1().PriorityClasses().Create(context.Background(), &schedulingv1.PriorityClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-urgent"}, Value: 100000,
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Job 模板不该被碰（batch/v1 的 spec.template 不可变，服务端会拒）。
+	// 这里放一份"旧值"模板，确认置顶之后它原样不动，而不是被静默改写。
+	if _, err := c.dyn.Resource(gvrBatchJob).Namespace("gpu-pool").Create(context.Background(),
+		&unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "batch/v1", "kind": "Job",
+			"metadata": map[string]interface{}{"name": "kueue-infer-4p", "namespace": "gpu-pool"},
+			"spec": map[string]interface{}{"template": map[string]interface{}{
+				"spec": map[string]interface{}{"priorityClassName": "gpu-normal"},
+			}},
+		}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	a := newApp(c)
+	mustSnapshot(t, a)
+	mux, err := routes(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/api/jobs/gpu-pool/kueue-infer-4p/priority",
+		"application/json", strings.NewReader(`{"priorityClass":"gpu-urgent"}`))
+	if err != nil {
+		t.Fatalf("POST priority: %v", err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Applied []string `json:"applied"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode != 200 {
+		t.Fatalf("置顶应 200，实际 %d（%v）", resp.StatusCode, out)
+	}
+
+	// Workload 的优先级必须被改掉
+	wl, err := c.dyn.Resource(gvrWorkloadCandidates[0]).Namespace("gpu-pool").
+		Get(context.Background(), "job-kueue-infer-4p-abc", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := nestedInt64(wl.Object, "spec", "priority"); p != 100000 {
+		t.Fatalf("Workload.spec.priority 应为 100000（gpu-urgent），实际 %d；applied=%v", p, out.Applied)
+	}
+
+	// Job 模板不可变，置顶不该去动它（真集群会回 field is immutable）
+	job, err := c.dyn.Resource(gvrBatchJob).Namespace("gpu-pool").Get(context.Background(), "kueue-infer-4p", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cls, _, _ := unstructured.NestedString(job.Object, "spec", "template", "spec", "priorityClassName")
+	if cls != "gpu-normal" {
+		t.Fatalf("Job 模板的 priorityClassName 不该被改，应仍为 gpu-normal，实际 %q", cls)
+	}
+
+	// 页面上的优先级要跟着变（生效值取 Workload）
+	s := mustSnapshot(t, a)
+	views := a.jobViews(s, map[string]reasonResult{})
+	for _, v := range views {
+		if v.Name == "kueue-infer-4p" && v.Priority != 100000 {
+			t.Fatalf("页面优先级应为 100000，实际 %d", v.Priority)
+		}
+	}
+}
+
 // 队列列表顺序：优先级高的在前，同优先级按创建时间（老的在前、新建的垫底）。
 // 不能按名字排——新建一个叫 "aaa" 的队列会插到 dept-a 前面，看起来像队列被顶替了。
 func TestNewQueueSortsLast(t *testing.T) {
@@ -1712,6 +1790,65 @@ func TestSubmitDurationParameter(t *testing.T) {
 	// 超范围直接 400，不写脏对象
 	if code, body := submit(`{"name":"dur-bad","queue":"dept-b","replicas":1,"gpuPerPod":1,"minAvailable":1,"duration":999999}`); code != 400 {
 		t.Fatalf("duration 超上限应 400，实际 %d（%v）", code, body)
+	}
+}
+
+// 不指定优先级时，模板里**不能**塞 gpu-normal。
+// 早期默认 gpu-normal(500)，接上 Kueue 后含义变成「新作业优先级 500 > 老作业 0」，
+// 于是每提交一个作业就把已在跑的作业抢占掉，页面上看着像「一提交就踢人」。
+func TestSubmitWithoutPriorityStaysFIFO(t *testing.T) {
+	w := newWorld(t)
+	c := w.build(t)
+	a := newApp(c)
+	mustSnapshot(t, a)
+	mux, err := routes(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	submit := func(body string) int {
+		resp, err := http.Post(srv.URL+"/api/jobs", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST /api/jobs: %v", err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := submit(`{"name":"prio-none","queue":"dept-b","replicas":1,"gpuPerPod":1,"minAvailable":1}`); code != 200 {
+		t.Fatalf("不指定优先级的提交应 200，实际 %d", code)
+	}
+	job, err := c.dyn.Resource(gvrBatchJob).Namespace("gpu-pool").Get(context.Background(), "prio-none", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cls, _, _ := unstructured.NestedString(job.Object, "spec", "template", "spec", "priorityClassName"); cls != "" {
+		t.Fatalf("不指定优先级时模板不该有 priorityClassName，实际 %q", cls)
+	}
+	pg, err := c.dyn.Resource(gvrPodGroup).Namespace("gpu-pool").Get(context.Background(), "prio-none", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cls, _, _ := unstructured.NestedString(pg.Object, "spec", "priorityClassName"); cls != "" {
+		t.Fatalf("不指定优先级时 PodGroup 不该有 priorityClassName，实际 %q", cls)
+	}
+
+	// 显式指定时必须写进去
+	if _, err := c.cs.SchedulingV1().PriorityClasses().Create(context.Background(), &schedulingv1.PriorityClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-high"}, Value: 1000,
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if code := submit(`{"name":"prio-high","queue":"dept-b","replicas":1,"gpuPerPod":1,"minAvailable":1,"priorityClass":"gpu-high"}`); code != 200 {
+		t.Fatalf("带 gpu-high 的提交应 200，实际 %d", code)
+	}
+	job, err = c.dyn.Resource(gvrBatchJob).Namespace("gpu-pool").Get(context.Background(), "prio-high", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cls, _, _ := unstructured.NestedString(job.Object, "spec", "template", "spec", "priorityClassName"); cls != "gpu-high" {
+		t.Fatalf("显式指定优先级应写进模板，实际 %q", cls)
 	}
 }
 

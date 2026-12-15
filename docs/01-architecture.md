@@ -417,7 +417,7 @@ Kueue Workload 从 admitted 变回 pending）。而 `console-action` 是唯一�
 
 | 操作 | 真实动作 | 为什么这样做 |
 |---|---|---|
-| 置顶 | patch `PodGroup.spec.priority` +（VolcanoJob 时）`spec.priorityClassName` | 只改前端排序没有意义；Volcano 每轮 session 按优先级重排 |
+| 置顶 | patch `Workload.spec.priority`（Kueue 准入/抢占）+ `PodGroup.spec.priorityClassName`（Volcano gang 排序） | 只改 PodGroup 不生效：Kueue 只认 Workload 的优先级。PodGroup 没有 `spec.priority` 字段（CRD 里只有 `priorityClassName`）；batch Job 的 `spec.template` 不可变，服务端会拒，所以优先级进模板只能在提交时做 |
 | 驱逐 | 删除该作业的 Pod（`volcano.sh/job-name` 与 `job-name` 两种标签都查） | 由控制器重建并重新排队；没有 Pod 可删时返回 409，不报假成功 |
 | 冻结 / 解冻 | patch `Queue.status.state`（v1.12 起 `spec.state` 已移除） | 原生语义：拦新任务，不动已在跑的 |
 | 新建队列 | `POST /api/queues` | 部门名进 annotation（label 值必须 ASCII，真 apiserver 会拒绝中文） |

@@ -128,26 +128,30 @@ type jobInfo struct {
 	//   WaitingForQuota  → 配额不够（message: insufficient unused quota for nvidia.com/gpu ...）
 	// 这两件事的处置方向相反（一个是去解冻，一个是等配额/加配额），只能靠这个字段分，不能靠数字猜。
 	AdmissionCode string
-	Orphan        bool   // Kind=PodGroup 且没有宿主 Job：字段无法反算，界面上必须显式标注
-	PodGroup      string // 归属的 PodGroup 名（真实集群里是 "<job>-<uid>" 或 "podgroup-<uid>"）
-	Priority      int64
-	PriorityCls   string
-	MinMember     int64
-	GPUPerPod     int64
-	Replicas      int64
-	GPUTotal      int64
-	Running       int64
-	Pending       int64
-	Succeeded     int64
-	CreatedAt     time.Time
-	NodeNames     []string
-	Pods          []string
-	Conditions    []conditionInfo
-	Selector      *metav1.LabelSelector
-	Taints        []corev1.Taint
-	Affinity      *corev1.Affinity
-	Annotations   map[string]string
-	LastPreemptAt time.Time
+	// WorkloadPriority 是 Kueue Workload 上的 spec.priority —— 准入排序与抢占真正比较的就是这个数。
+	// batch Job 上改 priorityClassName 不会回写到已经存在的 Workload，所以「置顶」必须直接改它；
+	// 页面上的优先级也以它为准（0 表示没设，退回 PriorityClass 的值）。
+	WorkloadPriority int64
+	Orphan           bool   // Kind=PodGroup 且没有宿主 Job：字段无法反算，界面上必须显式标注
+	PodGroup         string // 归属的 PodGroup 名（真实集群里是 "<job>-<uid>" 或 "podgroup-<uid>"）
+	Priority         int64
+	PriorityCls      string
+	MinMember        int64
+	GPUPerPod        int64
+	Replicas         int64
+	GPUTotal         int64
+	Running          int64
+	Pending          int64
+	Succeeded        int64
+	CreatedAt        time.Time
+	NodeNames        []string
+	Pods             []string
+	Conditions       []conditionInfo
+	Selector         *metav1.LabelSelector
+	Taints           []corev1.Taint
+	Affinity         *corev1.Affinity
+	Annotations      map[string]string
+	LastPreemptAt    time.Time
 }
 
 type queueInfo struct {
@@ -219,9 +223,11 @@ type workloadInfo struct {
 	// 配额不够时写 reason=WaitingForQuota、message="insufficient unused quota for nvidia.com/gpu ..."。
 	QuotaReason  string
 	QuotaMessage string
-	Conditions   []conditionInfo
-	CreatedAt    time.Time
-	Pods         []string
+	// Priority 是 spec.priority：Kueue 用它给 Workload 排序并决定抢占谁，是「置顶」真正的开关。
+	Priority   int64
+	Conditions []conditionInfo
+	CreatedAt  time.Time
+	Pods       []string
 }
 
 type snapshot struct {
@@ -866,6 +872,7 @@ func (c *cluster) loadWorkloads(ctx context.Context, s *snapshot) {
 			CreatedAt: item.GetCreationTimestamp().Time,
 		}
 		w.Queue, _, _ = unstructured.NestedString(item.Object, "spec", "queueName")
+		w.Priority = nestedInt64(item.Object, "spec", "priority")
 		// v1beta2 把分配结果放在 status.admission：clusterQueue 与资源用量都在这里，
 		// 老版本才写 status.clusterQueue。两处都读，避免 KPI 空白。
 		w.ClusterQ, _, _ = unstructured.NestedString(item.Object, "status", "admission", "clusterQueue")
@@ -920,6 +927,7 @@ func (c *cluster) loadWorkloads(ctx context.Context, s *snapshot) {
 		}
 		j.Admitted = w.Admitted
 		j.AdmissionCode = w.QuotaReason
+		j.WorkloadPriority = w.Priority
 		if !w.Admitted {
 			j.AdmissionNote = firstQuotaMessage(w)
 		}
