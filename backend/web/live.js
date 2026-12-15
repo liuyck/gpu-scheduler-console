@@ -66,6 +66,7 @@
     window.renderQueues();
     window.renderJobs();
     patchJobButtons();
+    paintMinMember();     // 第 4 列改写：原型画的是 min/replicas（配置值），这里换成「到没到 minMember」
     paintJustSubmitted();
     window.renderNodes();
     window.renderTimeline('overviewTimeline', window.EVENTS, 8);
@@ -235,7 +236,8 @@
     var html = '<dl class="kv">'
       + '<dt>队列</dt><dd class="mono">' + esc(j.queue) + '</dd>'
       + '<dt>资源需求</dt><dd class="mono">' + j.gpu + ' 卡 = ' + j.pods + ' Pod × ' + (j.gpuPerPod || 1) + ' 卡/Pod</dd>'
-      + '<dt>PodGroup</dt><dd class="mono">minMember=' + j.min + ' / replicas=' + j.pods + '</dd>'
+      + '<dt>PodGroup</dt><dd class="mono">minMember=' + j.min + ' / replicas=' + j.pods
+        + '（' + gangText(j) + '）</dd>'
       + '<dt>优先级</dt><dd class="mono">' + j.prio + '</dd>'
       + '<dt>状态</dt><dd>' + window.stateTag(j.state) + '</dd>'
       + '<dt>绑定节点</dt><dd class="mono">' + esc(j.node || '—') + '</dd>'
@@ -450,6 +452,50 @@
         tr.style.background = 'var(--primary-light)';
       }
     });
+  }
+
+  // 原型第 4 列（minMember）画的是 `min + ' / ' + pods`，也就是 minMember / 副本数——
+  // 两个都是提交时的配置值，跟「现在跑起来几个」无关，所以整页永远是 8 / 8、4 / 4，
+  // 既不回答 gang 有没有满足，也看不出准入到底卡在哪一步。
+  // 这里只改这一格的文本（不动原型 markup，也不动 index.html）：
+  //   running >= minMember → 「已满足 running/min」
+  //   否则                → 「未满足 running/min」
+  // 分母用 minMember（gang 门槛）而不是副本数，配置明细放进 title。
+  function paintMinMember() {
+    var jobs = {};
+    (window.JOBS || []).forEach(function (j) { jobs[j.name] = j; });
+    $$('#jobRows tr').forEach(function (tr) {
+      var tds = tr.querySelectorAll('td');
+      if (tds.length < 4) return;
+      var nameTd = tr.querySelector('td.name');
+      var j = nameTd ? jobs[nameTd.textContent.trim()] : null;
+      if (!j) return;
+      var min = Number(j.min) > 0 ? Number(j.min) : Number(j.pods);
+      var running = Number(j.running) || 0;
+      if (!min) return;                       // 没有 gang 门槛的作业，保持原型原样
+      var cell = tds[3];
+      var ok = !jobFinal(j.state) && running >= min;
+      cell.textContent = gangText(j);
+      cell.title = 'minMember=' + min + ' · 已运行 ' + running + ' · 副本 ' + (j.pods || '?');
+      cell.style.color = ok ? '#12b76a' : 'var(--muted, #98a2b3)';
+      cell.style.fontWeight = ok ? '600' : '400';
+    });
+  }
+
+  // gang 是否满足：running 到没到 minMember。列表列与详情弹窗共用这一个口径。
+  // 已结束的作业不能再拿 running 去比——Pod 早就退了，running 一定是 0，
+  // 那样每个跑完的作业都会显示「未满足」，等于把「完成」说成「失败」。
+  function jobFinal(state) {
+    return state === 'Completed' || state === 'Complete' || state === 'Succeeded' ||
+      state === 'Failed' || state === 'Aborted';
+  }
+
+  function gangText(j) {
+    var min = Number(j.min) > 0 ? Number(j.min) : Number(j.pods);
+    var running = Number(j.running) || 0;
+    if (jobFinal(j.state)) return '已结束（末次 ' + running + '/' + min + '）';
+    if (!min) return '无 gang 门槛';
+    return running >= min ? ('已满足 ' + running + '/' + min) : ('未满足 ' + running + '/' + min);
   }
 
   function jobRowExists(name) {

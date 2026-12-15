@@ -47,6 +47,7 @@
 |---|---|---|
 | `JOBS[].gpu` | 语义混用：`train-llm-01 gpu:8 pods:1` 是"每 Pod 8 卡"，`ft-0918 gpu:4 pods:4` 是"总 4 卡" | 拆成 `gpuPerPod` + `gpuRequired (= minMember × gpuPerPod)`，界面同时展示 |
 | `JOBS[].min` | 只有数字，没有对应实体 | 映射到 `PodGroup.spec.minMember`（真实对象），详情页可直接 `kubectl get podgroup` 核对 |
+| `JOBS[].min / pods`（列表第 4 列） | 原型画的是 `min / pods`，两个都是提交时的配置值，整页永远是 `8 / 8`、`4 / 4`，**不回答 gang 有没有满足** | 换成 `running` 与 `minMember` 比：`已满足 4/4` / `未满足 0/8`；已结束的作业显示 `已结束（末次 N/M）`，因为 Pod 早退了，running 必然是 0。后端 `webJob` 为此补了 `running` 字段 |
 | `QUEUES[].state` | 只有"正常" | 映射到队列 `status.state ∈ {Open, Closed}`（v1.12 起 `spec.state` 已从 CRD 移除），冻结时前端整条变灰并标注"冻结中" |
 | `QUEUES[].queued` | 手填数字 | 由快照统计：`State ∈ {Pending, Preempted}` 的作业数（含 Kueue 里 `suspend` 的 batch Job），整组需求求和进 `queuedGpu` |
 | `QUEUES[].borrow/lend` | 假设存在该字段 | 按 `allocated` 与 `capability` 推导，标「推导」；**只有超过配额上限才算借用**（真集群实测，见 `docs/06`） |

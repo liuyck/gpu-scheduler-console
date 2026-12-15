@@ -43,13 +43,17 @@ type webQueue struct {
 }
 
 type webJob struct {
-	Name      string   `json:"name"`
-	NS        string   `json:"ns"`
-	Queue     string   `json:"queue"`
-	GPU       int64    `json:"gpu"`
-	GPUPerPod int64    `json:"gpuPerPod"`
-	Pods      int64    `json:"pods"`
-	Min       int64    `json:"min"`
+	Name      string `json:"name"`
+	NS        string `json:"ns"`
+	Queue     string `json:"queue"`
+	GPU       int64  `json:"gpu"`
+	GPUPerPod int64  `json:"gpuPerPod"`
+	Pods      int64  `json:"pods"`
+	Min       int64  `json:"min"`
+	// Running 是这个作业当前真正跑起来的 Pod 数。
+	// 任务列表第 4 列要回答的是「gang 到没到 minMember」，那就必须用 running 和 min 比，
+	// 而不是拿两个配置值相除（min/replicas 永远是个常量，跟有没有跑起来无关）。
+	Running   int64    `json:"running"`
 	Prio      int64    `json:"prio"`
 	State     string   `json:"state"`
 	Node      string   `json:"node"`
@@ -168,7 +172,7 @@ func (a *App) handleWeb(w http.ResponseWriter, r *http.Request) {
 		}
 		outJ = append(outJ, webJob{
 			Name: j.Name, NS: j.Namespace, Queue: j.Queue,
-			GPU: j.GPUTotal, GPUPerPod: j.GPUPerPod, Pods: j.Replicas, Min: j.MinMember,
+			GPU: j.GPUTotal, GPUPerPod: j.GPUPerPod, Pods: j.Replicas, Min: j.MinMember, Running: j.Running,
 			Prio: j.Priority, State: j.State, Node: node,
 			Time: j.CreatedAt, Reason: reason, ReasonTag: r2.Label,
 			Orphan: j.Orphan, Evidence: r2.Evidence,
