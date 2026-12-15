@@ -171,6 +171,9 @@ type queueInfo struct {
 	AdmitPending  int64 // pendingWorkloads：还在等准入的作业数
 	// Shadow 表示落地层有一个同名 Volcano Queue（只提供 weight/reclaimable，不设任何配额）。
 	Shadow bool
+	// CreatedAt 用于队列列表排序：优先级（weight）相同时，老队列在前、新建的排最后。
+	// 按名字排会让一个叫 "aaa" 的新队列插到最前面，看着像「刚建的队列顶替了 dept-a 的位置」。
+	CreatedAt time.Time
 }
 
 // clusterQueueInfo 是 Kueue ClusterQueue 的读数。它就是**队列本体**：
@@ -187,7 +190,8 @@ type clusterQueueInfo struct {
 	Admitted   int64
 	Pending    int64
 	Cohort     string
-	StopPolicy string // None / Hold，冻结队列就是 Hold
+	StopPolicy string    // None / Hold，冻结队列就是 Hold
+	CreatedAt  time.Time // metadata.creationTimestamp：队列列表的次级排序键（新建的排最后）
 }
 
 type podSnapshot struct {
@@ -446,6 +450,7 @@ func (c *cluster) loadClusterQueues(ctx context.Context, s *snapshot) {
 // parseClusterQueue 把 ClusterQueue 翻成内部读数。列表与按名读取共用，避免口径分叉。
 func parseClusterQueue(item *unstructured.Unstructured) clusterQueueInfo {
 	cq := clusterQueueInfo{Name: item.GetName()}
+	cq.CreatedAt = item.GetCreationTimestamp().Time
 	cq.Cohort, _, _ = unstructured.NestedString(item.Object, "spec", "cohortName")
 	cq.StopPolicy, _, _ = unstructured.NestedString(item.Object, "spec", "stopPolicy")
 	ann := item.GetAnnotations()
@@ -577,6 +582,7 @@ func (c *cluster) loadQueues(ctx context.Context, s *snapshot) {
 			State:         "Open",
 			Weight:        1,
 			Reclaimable:   true,
+			CreatedAt:     cq.CreatedAt,
 		}
 		if cq.StopPolicy == "Hold" {
 			q.State = "Closed"
@@ -611,7 +617,24 @@ func (c *cluster) loadQueues(ctx context.Context, s *snapshot) {
 		s.Problems = append(s.Problems, fmt.Sprintf(
 			"Volcano Queue %s 没有对应的 ClusterQueue：不受 Kueue 治理，也不进队列列表（如需纳管，用控制台新建同名队列）", name))
 	}
-	sort.Slice(s.Queues, func(i, j int) bool { return s.Queues[i].Name < s.Queues[j].Name })
+	// 队列列表顺序：优先级（weight）高的在前；同优先级内按创建时间，老的在前、新建的排最后。
+	// 不能按名字排：新建一个叫 "aaa" 的队列会插到 dept-a 前面，看起来像队列被顶替了。
+	sort.SliceStable(s.Queues, func(i, j int) bool {
+		a, b := s.Queues[i], s.Queues[j]
+		if a.Weight != b.Weight {
+			return a.Weight > b.Weight
+		}
+		// 创建时间缺失（控制器还没回填、或非真实 apiserver 的测试环境）一律当「最新」，
+		// 排到有时间的队列后面——宁可让新队列垫底，也不能让它顶到第一行。
+		zi, zj := a.CreatedAt.IsZero(), b.CreatedAt.IsZero()
+		if zi != zj {
+			return zj
+		}
+		if !zi && !a.CreatedAt.Equal(b.CreatedAt) {
+			return a.CreatedAt.Before(b.CreatedAt)
+		}
+		return a.Name < b.Name
+	})
 }
 
 // queueFrozen 判断队列是否处于「不接收新作业」的状态。

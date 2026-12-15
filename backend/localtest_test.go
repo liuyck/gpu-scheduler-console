@@ -556,8 +556,10 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 	// 夹具按真集群的四档配额生成 cq-<queue>，顺带把 reservation 记成该队列已占的卡，
 	// 这样页面的「已预留 / 借用」才有数可读。
 	// 默认 4：夹具里新建的队列（dept-e 之类）在真实链路里也会由 ensureClusterQueue 建出同名 CQ。
-	for _, q := range w.queues {
+	for i, q := range w.queues {
 		name := q.GetName()
+		// 夹具里的队列按声明顺序「依次创建」：dept-a 最早，后面越来越新。
+		createdAt := time.Now().Add(-time.Duration(len(w.queues)-i) * time.Hour).Format(time.RFC3339)
 		quota := int64(4)
 		if v, ok := fixtureQuota[name]; ok {
 			quota = v
@@ -574,6 +576,9 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 			"kind":       "ClusterQueue",
 			"metadata": map[string]interface{}{
 				"name": cqName(name),
+				// 真实 apiserver 一定回填 creationTimestamp，夹具也要有，
+				// 否则队列排序退化成按名字，测不出「新建队列排最后」。
+				"creationTimestamp": createdAt,
 				"annotations": map[string]interface{}{
 					"console.department": dept,
 					"console.queue":      name,
@@ -1607,6 +1612,44 @@ func TestFrozenQueueStillAcceptsSubmit(t *testing.T) {
 	s := mustSnapshot(t, a)
 	if qb, ok := findQueue(s, "dept-b"); !ok || !queueFrozen(qb.State) {
 		t.Fatalf("提交不该改变队列冻结状态，实际 %+v", qb)
+	}
+}
+
+// 队列列表顺序：优先级高的在前，同优先级按创建时间（老的在前、新建的垫底）。
+// 不能按名字排——新建一个叫 "aaa" 的队列会插到 dept-a 前面，看起来像队列被顶替了。
+func TestNewQueueSortsLast(t *testing.T) {
+	w := newWorld(t)
+	c := w.build(t)
+	a := newApp(c)
+	mustSnapshot(t, a)
+	mux, err := routes(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 名字故意取最小的，按名字排一定会跑到最前面
+	resp, err := http.Post(srv.URL+"/api/queues", "application/json", strings.NewReader(
+		`{"name":"aaa-first","dept":"测试部门","capability":2,"namespace":"gpu-pool"}`))
+	if err != nil {
+		t.Fatalf("POST /api/queues: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("新建队列应 200，实际 %d", resp.StatusCode)
+	}
+
+	s := mustSnapshot(t, a)
+	names := make([]string, 0, len(s.Queues))
+	for _, q := range s.Queues {
+		names = append(names, q.Name)
+	}
+	if len(names) == 0 || names[len(names)-1] != "aaa-first" {
+		t.Fatalf("新建队列应排在最后，实际顺序：%v", names)
+	}
+	if names[0] == "aaa-first" {
+		t.Fatalf("新建队列不能顶到第一行，实际顺序：%v", names)
 	}
 }
 
