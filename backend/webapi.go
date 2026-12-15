@@ -177,14 +177,18 @@ func (a *App) handleWeb(w http.ResponseWriter, r *http.Request) {
 
 	outN := make([]webNode, 0, len(liveNodes))
 	for _, n := range liveNodes {
-		// 节点型号：实例类型 + 卡型都来自真实节点 label。
-		// 不能再优先取 node.kubernetes.io/instance-type——在 k3s 上它是 "k3s"（系统类型），
-		// 会被当成机型显示成「k3s」，等于拿集群发行版冒充硬件型号。
-		model := n.Labels["instance-type"]
-		if model == "" {
-			// node.kubernetes.io/instance-type 在 k3s/kind/minikube 上是**发行版**名字，
-			// 拿它当硬件型号会出现「机型 = k3s」。换主机名后节点重注册，标签只剩这一个，
-			// 这条分支就会把型号列刷成 k3s，所以发行版名字要跳过。
+		// 机型显示优先级：
+		// 1) 注解 gpu-console/model —— 给人看的展示名。label 的 value 只能是字母数字和 -_.，
+		//    「Ascend 910B 64G」这种带空格的型号塞不进 label，只能放注解里。
+		// 2) label instance-type —— 手打的硬件型号。
+		// 3) label node.kubernetes.io/instance-type —— 在 k3s/kind/minikube 上是**发行版**名字，
+		//    拿它当型号会显示成「k3s」（换主机名重注册后只剩这一个标签），所以发行版名字要跳过。
+		// 4) label gpu-type —— 至少能看出卡型。
+		model := n.Annotations["gpu-console/model"]
+		fromAnnotation := model != ""
+		if model != "" {
+			// 注解就是权威展示名，不再拼 gpu-type 后缀，避免原型里出现「Ascend 910B 64G · gpu-type=a100」
+		} else if model = n.Labels["instance-type"]; model == "" {
 			if inst := n.Labels["node.kubernetes.io/instance-type"]; inst != "" && !isDistroName(inst) {
 				model = inst
 			}
@@ -195,7 +199,7 @@ func (a *App) handleWeb(w http.ResponseWriter, r *http.Request) {
 		if model == "" {
 			model = "GPU 节点"
 		}
-		if g := n.Labels["gpu-type"]; g != "" && !strings.Contains(model, g) {
+		if g := n.Labels["gpu-type"]; g != "" && !fromAnnotation && !strings.Contains(model, g) {
 			model += " · gpu-type=" + g
 		}
 		slots := make([]string, 0, len(n.Slots))

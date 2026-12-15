@@ -1418,3 +1418,44 @@ func TestNodeModelIgnoresDistroName(t *testing.T) {
 		}
 	}
 }
+
+// label 的 value 只能字母数字和 -_.，「Ascend 910B 64G」这种带空格的展示名只能放注解；
+// 注解存在时它就是权威机型，不再拼 gpu-type 后缀（否则页面出现
+// 「Ascend 910B 64G · gpu-type=a100」，和原型对不上）。
+func TestNodeModelPrefersDisplayAnnotation(t *testing.T) {
+	w := newWorld(t)
+	c := w.build(t)
+	node, err := c.cs.CoreV1().Nodes().Get(context.Background(), "gpu-node-01", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.Annotations = map[string]string{"gpu-console/model": "Ascend 910B 64G"}
+	node.Labels["gpu-type"] = "a100"
+	if _, err := c.cs.CoreV1().Nodes().Update(context.Background(), node, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	a := newApp(c)
+	mustSnapshot(t, a)
+	mux, err := routes(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	var web struct {
+		Nodes []webNode `json:"nodes"`
+	}
+	resp, err := http.Get(srv.URL + "/api/web")
+	if err != nil {
+		t.Fatalf("GET /api/web: %v", err)
+	}
+	defer resp.Body.Close()
+	if err := json.NewDecoder(resp.Body).Decode(&web); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range web.Nodes {
+		if n.Name == "gpu-node-01" && n.Model != "Ascend 910B 64G" {
+			t.Fatalf("注解 gpu-console/model 没生效，机型=%q", n.Model)
+		}
+	}
+}

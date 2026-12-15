@@ -168,6 +168,7 @@ type apiNode struct {
 	RevocableZone string            `json:"revocableZone"`
 	Taints        []string          `json:"taints"`
 	Labels        map[string]string `json:"labels"`
+	Annotations   map[string]string `json:"annotations"`
 	Slots         []apiSlot         `json:"slots"`
 }
 
@@ -297,6 +298,7 @@ func (a *App) nodeViews(s *snapshot) []apiNode {
 			Name: n.Name, GPU: n.GPU, Used: n.UsedGPU, Free: n.freeGPU(), Zone: n.Zone,
 			Network: n.Network, Ready: n.Ready, Unschedulable: n.Unschedulable,
 			RevocableZone: n.RevocableZone, Taints: n.Taints, Labels: n.Labels,
+			Annotations: n.Annotations,
 		}
 		// 卡位分配：k8s 不暴露「具体用了第几张卡」，这里按 Pod 的请求数量顺序占位，
 		// 语义是「逻辑卡位占用」，不是物理 GPU index（见 docs/02）。

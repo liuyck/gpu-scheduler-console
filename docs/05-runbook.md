@@ -73,6 +73,20 @@ Windows 也行，是新环境「先确认代码没问题」的第一道关口。
   改完 `kubectl -n volcano-system rollout restart deploy/volcano-scheduler`。
 - **改 TDM 时间窗**：同上的 tdm 段（`HH:MM-HH:MM`），改完需重启 scheduler；`scripts/tdm.sh` 里的
   `apply_conf` 是可直接复用的写法。
+- **给节点打标（换主机名/新节点必做）**：卡位页的机型、zone、network 三列全部来自节点标签，
+  新注册的节点不会继承任何手打标签，不补就会显示「未标注」，zoneaware 的亲和与打分也一起失效：
+
+  ```bash
+  kubectl label node gpu-node-01 topology.zone=az1 network.class=rdma instance-type=Ascend-910B-64G
+  kubectl annotate node gpu-node-01 gpu-console/model="Ascend 910B 64G"
+  # gpu-node-02 同 az1/rdma，gpu-node-03 是 az2/tcp（对应原型里的三台节点）
+  ```
+
+  机型为什么放注解：label 的 value 只能是字母数字和 `-_.`，「Ascend 910B 64G」带空格写不进去，
+  所以 `gpu-console/model` 注解是**展示名**（优先级最高），label 只是兜底。
+- **换主机名后的幽灵节点**：Node 名字不可改，重新注册就是新建对象，旧对象会以 `NotReady`
+  留在集群里、`capacity` 里的卡还在，控制台会把它从卡池剔除并告警；确认上面没有业务后
+  `kubectl delete node <旧名字>` 清掉。
 
 ## 5. 安全与权限
 

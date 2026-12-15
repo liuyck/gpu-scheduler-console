@@ -99,6 +99,7 @@ type nodeInfo struct {
 	Unschedulable bool
 	Taints        []string
 	Labels        map[string]string
+	Annotations   map[string]string
 	RevocableZone string
 	Pods          []string
 }
@@ -267,6 +268,7 @@ func (c *cluster) snapshot(ctx context.Context) (*snapshot, error) {
 		ni := nodeInfo{
 			Name:          n.Name,
 			Labels:        n.Labels,
+			Annotations:   n.Annotations,
 			Zone:          n.Labels["topology.zone"],
 			Network:       n.Labels["network.class"],
 			RevocableZone: revocable,
