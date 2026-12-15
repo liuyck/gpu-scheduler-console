@@ -164,18 +164,25 @@ type queueInfo struct {
 	QuotaBorrowed int64 // flavorsReservation.borrowed：其中借来的部分
 	Admitted      int64 // admittedWorkloads
 	AdmitPending  int64 // pendingWorkloads：还在等准入的作业数
+	// Shadow 表示落地层有一个同名 Volcano Queue（只提供 weight/reclaimable，不设任何配额）。
+	Shadow bool
 }
 
-// clusterQueueInfo 是 Kueue ClusterQueue 的读数。配额以它为准，
-// 页面上的「配额 / 已用 / 借入」都可以直接落到这几个数字上。
+// clusterQueueInfo 是 Kueue ClusterQueue 的读数。它就是**队列本体**：
+// 页面上的「队列 / 配额 / 已用 / 借入 / 排队」全部落在这几个数字上，
+// Volcano 的 Queue 只作为落地层的影子对象（gang 需要一个 queue 名可挂），不参与配额与展示口径。
 type clusterQueueInfo struct {
-	Name     string
-	Nominal  int64
-	Reserved int64
-	Borrowed int64
-	Admitted int64
-	Pending  int64
-	Cohort   string
+	Name       string
+	Display    string // 页面展示名：annotation console.queue，缺省去掉 cq- 前缀
+	Dept       string // annotation console.department
+	Nominal    int64
+	Reserved   int64
+	Usage      int64 // flavorsUsage.total：准入层实际占用（含已准入未起来的 Pod）
+	Borrowed   int64
+	Admitted   int64
+	Pending    int64
+	Cohort     string
+	StopPolicy string // None / Hold，冻结队列就是 Hold
 }
 
 type podSnapshot struct {
@@ -420,44 +427,37 @@ func (c *cluster) loadClusterQueues(ctx context.Context, s *snapshot) {
 		return
 	}
 	for _, item := range list.Items {
-		cq := clusterQueueInfo{Name: item.GetName()}
-		cq.Cohort, _, _ = unstructured.NestedString(item.Object, "spec", "cohortName")
-		// nominalQuota 埋在 resourceGroups[].flavors[].resources[] 里，取 nvidia.com/gpu 那一项。
-		if groups, ok, _ := unstructured.NestedSlice(item.Object, "spec", "resourceGroups"); ok {
-			for _, raw := range groups {
-				gm, ok := raw.(map[string]interface{})
-				if !ok {
-					continue
-				}
-				flavors, _, _ := unstructured.NestedSlice(gm, "flavors")
-				for _, fr := range flavors {
-					fm, ok := fr.(map[string]interface{})
-					if !ok {
-						continue
-					}
-					res, _, _ := unstructured.NestedSlice(fm, "resources")
-					for _, rr := range res {
-						rm, ok := rr.(map[string]interface{})
-						if !ok {
-							continue
-						}
-						if name, _, _ := unstructured.NestedString(rm, "name"); name != gpuResource {
-							continue
-						}
-						cq.Nominal += nestedInt64(rm, "nominalQuota")
-					}
-				}
+		cq := parseClusterQueue(&item)
+		s.ClusterQueues = append(s.ClusterQueues, cq)
+	}
+	sort.Slice(s.ClusterQueues, func(i, j int) bool { return s.ClusterQueues[i].Name < s.ClusterQueues[j].Name })
+}
+
+// parseClusterQueue 把 ClusterQueue 翻成内部读数。列表与按名读取共用，避免口径分叉。
+func parseClusterQueue(item *unstructured.Unstructured) clusterQueueInfo {
+	cq := clusterQueueInfo{Name: item.GetName()}
+	cq.Cohort, _, _ = unstructured.NestedString(item.Object, "spec", "cohortName")
+	cq.StopPolicy, _, _ = unstructured.NestedString(item.Object, "spec", "stopPolicy")
+	ann := item.GetAnnotations()
+	cq.Display = ann["console.queue"]
+	if cq.Display == "" {
+		cq.Display = strings.TrimPrefix(cq.Name, "cq-")
+	}
+	cq.Dept = ann["console.department"]
+	// nominalQuota 埋在 resourceGroups[].flavors[].resources[] 里，取 nvidia.com/gpu 那一项。
+	if groups, ok, _ := unstructured.NestedSlice(item.Object, "spec", "resourceGroups"); ok {
+		for _, raw := range groups {
+			gm, ok := raw.(map[string]interface{})
+			if !ok {
+				continue
 			}
-		}
-		// status 里两套读数：flavorsReservation 是「已准入并预留」，flavorsUsage 是「实际占用」。
-		// 准入层的账看 reservation —— 这正是 Kueue 扣配额的那一刻。
-		if rs, ok, _ := unstructured.NestedSlice(item.Object, "status", "flavorsReservation"); ok {
-			for _, raw := range rs {
-				m, ok := raw.(map[string]interface{})
+			flavors, _, _ := unstructured.NestedSlice(gm, "flavors")
+			for _, fr := range flavors {
+				fm, ok := fr.(map[string]interface{})
 				if !ok {
 					continue
 				}
-				res, _, _ := unstructured.NestedSlice(m, "resources")
+				res, _, _ := unstructured.NestedSlice(fm, "resources")
 				for _, rr := range res {
 					rm, ok := rr.(map[string]interface{})
 					if !ok {
@@ -466,16 +466,57 @@ func (c *cluster) loadClusterQueues(ctx context.Context, s *snapshot) {
 					if name, _, _ := unstructured.NestedString(rm, "name"); name != gpuResource {
 						continue
 					}
-					cq.Reserved += nestedInt64(rm, "total")
-					cq.Borrowed += nestedInt64(rm, "borrowed")
+					cq.Nominal += nestedInt64(rm, "nominalQuota")
 				}
 			}
 		}
-		cq.Admitted = nestedInt64(item.Object, "status", "admittedWorkloads")
-		cq.Pending = nestedInt64(item.Object, "status", "pendingWorkloads")
-		s.ClusterQueues = append(s.ClusterQueues, cq)
 	}
-	sort.Slice(s.ClusterQueues, func(i, j int) bool { return s.ClusterQueues[i].Name < s.ClusterQueues[j].Name })
+	// status 里两套读数：flavorsReservation 是「已准入并预留」，flavorsUsage 是「实际占用」。
+	// 准入层的账看 reservation —— 这正是 Kueue 扣配额的那一刻。
+	if rs, ok, _ := unstructured.NestedSlice(item.Object, "status", "flavorsReservation"); ok {
+		for _, raw := range rs {
+			m, ok := raw.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			res, _, _ := unstructured.NestedSlice(m, "resources")
+			for _, rr := range res {
+				rm, ok := rr.(map[string]interface{})
+				if !ok {
+					continue
+				}
+				if name, _, _ := unstructured.NestedString(rm, "name"); name != gpuResource {
+					continue
+				}
+				cq.Reserved += nestedInt64(rm, "total")
+				cq.Borrowed += nestedInt64(rm, "borrowed")
+			}
+		}
+	}
+	cq.Admitted = nestedInt64(item.Object, "status", "admittedWorkloads")
+	cq.Pending = nestedInt64(item.Object, "status", "pendingWorkloads")
+	// flavorsUsage 是「实际占用」：准入层真正扣掉的卡（含已准入但 Pod 还没起来的 gang 作业）。
+	// 页面「已用」用它，和「配额已被扣」这件事同义。
+	if us, ok, _ := unstructured.NestedSlice(item.Object, "status", "flavorsUsage"); ok {
+		for _, raw := range us {
+			m, ok := raw.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			res, _, _ := unstructured.NestedSlice(m, "resources")
+			for _, rr := range res {
+				rm, ok := rr.(map[string]interface{})
+				if !ok {
+					continue
+				}
+				if name, _, _ := unstructured.NestedString(rm, "name"); name != gpuResource {
+					continue
+				}
+				cq.Usage += nestedInt64(rm, "total")
+			}
+		}
+	}
+	return cq
 }
 
 // clusterQueueByName 供队列视图做「配额以 Kueue 为准」的覆盖。
@@ -488,31 +529,77 @@ func (s *snapshot) clusterQueueByName(name string) *clusterQueueInfo {
 	return nil
 }
 
+// loadQueues 组出页面上的队列行。
+//
+// 队列本体是 **Kueue ClusterQueue**：配额（nominalQuota）、已用（flavorsUsage）、
+// 借入（borrowed）、排队（pendingWorkloads）、冻结（stopPolicy）全部来自准入层，
+// 和「谁被准入」是同一本账。Volcano 的 Queue 在这套设计里退化成**影子对象**：
+// 只因为 PodGroup 要挂一个 queue 名、以及顺带保留 weight/reclaimable 两个调度层参数，
+// 它的 capability 一律不设（那是第二道闸门，会把 Kueue 放行、靠 cohort 借来的作业挡回去）。
 func (c *cluster) loadQueues(ctx context.Context, s *snapshot) {
+	// 影子对象是可选信息：读不到也不影响队列列表（列表只认 CQ），只是少一列调度层参数。
+	shadows := map[string]queueInfo{}
 	list, err := c.dyn.Resource(gvrQueue).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		s.Problems = append(s.Problems, "读取 Volcano Queue 失败: "+err.Error())
-		return
+		s.Problems = append(s.Problems, "读取 Volcano Queue（落地层影子对象）失败: "+err.Error())
+	} else {
+		for _, item := range list.Items {
+			q := parseQueue(&item)
+			shadows[q.Name] = q
+		}
 	}
-	for _, item := range list.Items {
-		q := parseQueue(&item)
-		// 配额真身在 Kueue：只要 cq-<queue> 存在，就以它的 nominalQuota 为准。
-		// Volcano 侧**不再设 capability**（见 deploy/queues.yaml 的注释）：它的队列额度检查是第二道闸门，
-		// 会把 Kueue 已经放行、靠 cohort 借来的作业重新挡回去（实测 dept-a cap=8 时，
-		// Kueue 准入过的 4 卡作业在 Volcano 侧永远 Inqueue）。既然准入只认 Kueue，这里就不该再拦。
-		if cq := s.clusterQueueByName(cqName(q.Name)); cq != nil {
-			if q.Capability > 0 && q.Capability < cq.Nominal {
+
+	matched := map[string]bool{}
+	for _, cq := range s.ClusterQueues {
+		name := cq.Display
+		if name == "" {
+			name = cq.Name
+		}
+		q := queueInfo{
+			Name: name, Dept: cq.Dept,
+			Capability: cq.Nominal,
+			// 已用取准入层的实际占用：Kueue 扣了配额才算数（gang 卡住时也算已扣）。
+			Allocated:     cq.Usage,
+			QuotaReserved: cq.Reserved,
+			QuotaBorrowed: cq.Borrowed,
+			Admitted:      cq.Admitted,
+			AdmitPending:  cq.Pending,
+			State:         "Open",
+			Weight:        1,
+			Reclaimable:   true,
+		}
+		if cq.StopPolicy == "Hold" {
+			q.State = "Closed"
+		}
+		if sh, ok := shadows[name]; ok {
+			matched[name] = true
+			q.Weight = sh.Weight
+			q.Reclaimable = sh.Reclaimable
+			q.Shadow = true
+			// Volcano 侧残留的 Closed 是历史双写留下的第二把锁：现在冻结只认 stopPolicy，
+			// 这边只报出来，不跟着它把队列判成冻结（否则页面会显示冻结但 Kueue 照样发配额）。
+			if queueFrozen(sh.State) && cq.StopPolicy != "Hold" {
 				s.Problems = append(s.Problems, fmt.Sprintf(
-					"队列 %s 的 Volcano capability=%d 小于 Kueue nominalQuota=%d：落地层会比准入层更早挡住作业，建议移除 capability",
-					q.Name, q.Capability, cq.Nominal))
+					"Volcano Queue %s 仍是 Closed，但 %s 的 stopPolicy=%q：冻结只认 Kueue，建议把影子队列置回 Open",
+					name, cq.Name, cq.StopPolicy))
 			}
-			q.Capability = cq.Nominal
-			q.QuotaReserved = cq.Reserved
-			q.QuotaBorrowed = cq.Borrowed
-			q.Admitted = cq.Admitted
-			q.AdmitPending = cq.Pending
+		} else {
+			// 影子缺失不阻断调度（Volcano 对不存在的 queue 只打一行 "does not exist, ignore it" 就跳过），
+			// 但会让调度器日志持续刷告警，所以显式提示。
+			s.Problems = append(s.Problems, fmt.Sprintf(
+				"%s 没有同名 Volcano Queue（影子对象）：PodGroup 的 queue 会被调度器忽略并刷日志，补齐见 deploy/queues.yaml",
+				cq.Name))
 		}
 		s.Queues = append(s.Queues, q)
+	}
+
+	// 反向孤儿：有 Volcano Queue 却没有 CQ，说明它不在准入体系里，不展示也不治理。
+	for name := range shadows {
+		if matched[name] || name == "root" || name == "default" {
+			continue
+		}
+		s.Problems = append(s.Problems, fmt.Sprintf(
+			"Volcano Queue %s 没有对应的 ClusterQueue：不受 Kueue 治理，也不进队列列表（如需纳管，用控制台新建同名队列）", name))
 	}
 	sort.Slice(s.Queues, func(i, j int) bool { return s.Queues[i].Name < s.Queues[j].Name })
 }

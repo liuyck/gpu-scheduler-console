@@ -841,12 +841,34 @@ func (a *App) handleEvict(w http.ResponseWriter, r *http.Request) {
 // liveQueue 直接向 apiserver 读一个队列，不走 2 秒快照缓存。
 // 写操作（冻结、改配额、提交作业）必须用实时值判定，否则刚建的队列会被报成 404，
 // 刚解冻的队列还会被判成「冻结中」。
+// liveQueue 读队列本体=Kueue ClusterQueue（冻结、配额、部门都在它身上）。
+// Volcano 影子队列只在存在时补充 weight/reclaimable 两个调度层参数。
 func (a *App) liveQueue(ctx context.Context, name string) (queueInfo, error) {
-	item, err := a.cluster.dyn.Resource(gvrQueue).Get(ctx, name, metav1.GetOptions{})
+	cqObjName := name
+	if !strings.HasPrefix(cqObjName, "cq-") {
+		cqObjName = cqName(name)
+	}
+	item, err := a.cluster.dyn.Resource(gvrClusterQueue).Get(ctx, cqObjName, metav1.GetOptions{})
 	if err != nil {
 		return queueInfo{}, err
 	}
-	return parseQueue(item), nil
+	cq := parseClusterQueue(item)
+	q := queueInfo{
+		Name: cq.Display, Dept: cq.Dept, Capability: cq.Nominal, Allocated: cq.Usage,
+		QuotaReserved: cq.Reserved, QuotaBorrowed: cq.Borrowed,
+		Admitted: cq.Admitted, AdmitPending: cq.Pending,
+		State: "Open", Weight: 1, Reclaimable: true,
+	}
+	if cq.StopPolicy == "Hold" {
+		q.State = "Closed"
+	}
+	if sh, err := a.cluster.dyn.Resource(gvrQueue).Get(ctx, q.Name, metav1.GetOptions{}); err == nil {
+		p := parseQueue(sh)
+		q.Weight = p.Weight
+		q.Reclaimable = p.Reclaimable
+		q.Shadow = true
+	}
+	return q, nil
 }
 
 // 冻结 / 解冻队列
@@ -880,30 +902,26 @@ func (a *App) handleQueueState(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	// Volcano v1.12 把队列状态搬到了 status 子资源（spec.state 已从 CRD 里删掉，
-	// 直接 patch spec.state 会被 apiserver 当 unknown field 静默丢弃，看起来"操作成功但没生效"）。
-	// 所以这里走 status 子资源，并在关闭时给出真实反馈。
-	_, err := a.cluster.dyn.Resource(gvrQueue).Patch(ctx, name, types.MergePatchType,
-		[]byte(fmt.Sprintf(`{"status":{"state":%q}}`, state)), metav1.PatchOptions{}, "status")
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("queue %q not found", name)})
-			return
-		}
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	// 真正拦得住的是准入层：Kueue 的 ClusterQueue.spec.stopPolicy=Hold 会停止给新作业发配额。
-	// 只冻结 Volcano 的 status.state 是不够的——batch Job 上没有 Volcano 队列字段，
-	// Volcano 的 admission webhook 根本看不到它，作业照样会被准入、Pod 照样会创建。
+	// 冻结只写一处：Kueue 的 ClusterQueue.spec.stopPolicy=Hold 会停止给新作业发配额。
+	// 这是唯一的开关——之前还顺手把 Volcano 的 status.state 写成 Closed，结果两把锁不同步时
+	// 页面显示冻结、Kueue 照样发配额（或反过来），现在明确以 CQ 为准。
 	stopPolicy := "None"
 	if state != "Open" {
 		stopPolicy = "Hold"
 	}
 	if _, err := a.cluster.dyn.Resource(gvrClusterQueue).Patch(ctx, cqName(name), types.MergePatchType,
-		[]byte(fmt.Sprintf(`{"spec":{"stopPolicy":%q}}`, stopPolicy)), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "同步 Kueue stopPolicy 失败: " + err.Error()})
+		[]byte(fmt.Sprintf(`{"spec":{"stopPolicy":%q}}`, stopPolicy)), metav1.PatchOptions{}); err != nil {
+		if apierrors.IsNotFound(err) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("clusterqueue %q not found", cqName(name))})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "写入 Kueue stopPolicy 失败: " + err.Error()})
 		return
+	}
+	// 解冻时顺手把影子队列上历史遗留的 Closed 抹平（旧版本双写留下的），否则调度器日志会一直抱怨。
+	if state == "Open" {
+		_, _ = a.cluster.dyn.Resource(gvrQueue).Patch(ctx, name, types.MergePatchType,
+			[]byte(`{"status":{"state":"Open"}}`), metav1.PatchOptions{}, "status")
 	}
 	lv := "warn"
 	msg := fmt.Sprintf("队列 <b>%s</b> 状态 Open → %s（冻结：Kueue %s 停止发放配额，新作业挂在准入前、不会创建 Pod；已运行的 Pod 不受影响）",
@@ -914,7 +932,7 @@ func (a *App) handleQueueState(w http.ResponseWriter, r *http.Request) {
 	}
 	a.events.add(Event{Time: time.Now(), Level: lv, Kind: "action", Subject: name,
 		Message: msg,
-		Meta:    "操作来源：控制台；目标：Queue." + name + ".status.state", Source: "console-action"})
+		Meta:    "操作来源：控制台；目标：ClusterQueue." + cqName(name) + ".spec.stopPolicy", Source: "console-action"})
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "state": state})
 }
 
@@ -982,18 +1000,20 @@ func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if _, err := a.cluster.dyn.Resource(gvrQueue).Create(ctx, &unstructured.Unstructured{Object: obj}, metav1.CreateOptions{}); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("queue %q 已存在", body.Name)})
-			return
-		}
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	// 队列本体是 ClusterQueue：先建它，它才是「这个队列存在」的定义。
+	// 已有同名 CQ 也算冲突，避免控制台「新建」把别人的配额悄悄改掉。
+	if _, err := a.cluster.dyn.Resource(gvrClusterQueue).Get(ctx, cqName(body.Name), metav1.GetOptions{}); err == nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("queue %q 已存在（%s）", body.Name, cqName(body.Name))})
 		return
 	}
 	if err := a.ensureClusterQueue(ctx, body.Name, body.Dept, body.Capability, reclaimable); err != nil {
-		// Volcano 侧已经建好了，回滚掉，避免出现「半条队列」——这种残留最难排查。
-		_ = a.cluster.dyn.Resource(gvrQueue).Delete(ctx, body.Name, metav1.DeleteOptions{})
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "创建 ClusterQueue 失败: " + err.Error()})
+		return
+	}
+	// 影子对象：只为让 PodGroup 的 queue 名有地方挂，不设任何配额；已存在就沿用。
+	if _, err := a.cluster.dyn.Resource(gvrQueue).Create(ctx, &unstructured.Unstructured{Object: obj}, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		_ = a.cluster.dyn.Resource(gvrClusterQueue).Delete(ctx, cqName(body.Name), metav1.DeleteOptions{})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "创建 Volcano 影子队列失败: " + err.Error()})
 		return
 	}
 	if err := a.ensureLocalQueue(ctx, body.Namespace, body.Name); err != nil {
@@ -1003,9 +1023,9 @@ func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.events.add(Event{Time: time.Now(), Level: "info", Kind: "action", Subject: body.Name,
-		Message: fmt.Sprintf("新建队列 <b>%s</b>：配额 %d 张（Kueue %s.nominalQuota），Volcano Queue 只做落地、不设上限，reclaimable=%v",
-			body.Name, body.Capability, cqName(body.Name), reclaimable),
-		Meta:   fmt.Sprintf("操作来源：控制台；准入对象 %s + %s/%s，落地对象 Volcano Queue", cqName(body.Name), body.Namespace, lqName(body.Name)),
+		Message: fmt.Sprintf("新建队列 <b>%s</b>：配额 %d 张（Kueue %s.nominalQuota 是唯一配额来源），Volcano Queue 只做落地影子、不设上限",
+			body.Name, body.Capability, cqName(body.Name)),
+		Meta:   fmt.Sprintf("操作来源：控制台；队列本体 %s + 命名空间入口 %s/%s，影子对象 Volcano Queue %s", cqName(body.Name), body.Namespace, lqName(body.Name), body.Name),
 		Source: "console-action"})
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "name": body.Name,
 		"clusterQueue": cqName(body.Name), "localQueue": lqName(body.Name)})

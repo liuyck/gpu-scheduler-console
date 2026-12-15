@@ -267,12 +267,19 @@ kubectl -n gpu-pool get pods -l job-name=kueue-infer-4p                    # 4 �
 | 层 | 对象 | 命名 | 归属 |
 |---|---|---|---|
 | 准入 | `ClusterQueue` / `LocalQueue` | `cq-dept-a` / `lq-dept-a`（`cq-<queue>` / `lq-<queue>`） | Kueue |
-| 放置 | `Queue`（`scheduling.volcano.sh/v1beta1`） | 只用 `dept-a/b/c/d`；Volcano 自带的 `default`/`root` 不参与业务 | Volcano |
+| 放置 | `Queue`（`scheduling.volcano.sh/v1beta1`） | 影子对象 `dept-a/b/c/d`，**只提供 weight/reclaimable**；Volcano 自带的 `default`/`root` 不参与业务 | Volcano |
 
 映射关系是很直白的一一对应：作业上写 `kueue.x-k8s.io/queue-name=lq-dept-a` 进 Kueue，
 PodGroup 上写 `spec.queue=dept-a` 进 Volcano；两者由控制台在提交时一起写入，所以不存在"同名撞上"的猜测。
-**一个部门队列 = 一个 LocalQueue + 一个 ClusterQueue + 一个 Volcano Queue**，三者的名字都由
-`lq-<queue>` / `cq-<queue>` / `<queue>` 三条固定规则生成，集群侧 `kubectl get lq,cq,queue` 能一眼对账。
+**一个部门队列 = 一个 LocalQueue + 一个 ClusterQueue（队列本体）+ 一个 Volcano Queue（影子对象）**，
+三者的名字都由 `lq-<queue>` / `cq-<queue>` / `<queue>` 三条固定规则生成，集群侧 `kubectl get lq,cq,queue` 能一眼对账。
+
+队列的**页面口径只认 ClusterQueue**：名称与部门取 CQ 注解 `console.queue` / `console.department`，
+配额取 `spec.resourceGroups[].flavors[].resources[].nominalQuota`，已用取 `status.flavorsUsage`，
+借入取 `status.flavorsUsage[].resources[].borrowed`，冻结取 `spec.stopPolicy=Hold`。
+Volcano 影子队列不设 `capability`，也**不参与**上述任何读数；它缺失时调度器只会打一行
+`The Queue <dept-a> of Job <...> does not exist, ignore it.` 然后照常落地，控制台会报一条「缺影子对象」告警。
+反过来，只有 Volcano Queue 而没有 CQ 的孤儿队列不进队列列表，也会单独告警。
 
 **优先级**：这是真正会打架的地方。两套系统各有一套：
 

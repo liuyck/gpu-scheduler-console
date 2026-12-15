@@ -562,12 +562,26 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 		if v, ok := fixtureQuota[name]; ok {
 			quota = v
 		}
+		// 队列本体是 ClusterQueue：部门名、展示名都挂在 CQ 的注解上（和 ensureClusterQueue 一致）。
+		// 夹具里 Volcano Queue 只是影子对象，故把它的部门名搬到 CQ。
+		dept := q.GetAnnotations()["console.department"]
+		stopPolicy := "None"
+		if frozen[name] {
+			stopPolicy = "Hold"
+		}
 		cq := &unstructured.Unstructured{Object: map[string]interface{}{
 			"apiVersion": "kueue.x-k8s.io/v1beta2",
 			"kind":       "ClusterQueue",
-			"metadata":   map[string]interface{}{"name": cqName(name)},
+			"metadata": map[string]interface{}{
+				"name": cqName(name),
+				"annotations": map[string]interface{}{
+					"console.department": dept,
+					"console.queue":      name,
+				},
+			},
 			"spec": map[string]interface{}{
 				"cohortName": "gpu-cohort",
+				"stopPolicy": stopPolicy,
 				"resourceGroups": []interface{}{map[string]interface{}{
 					"coveredResources": []interface{}{gpuResource},
 					"flavors": []interface{}{map[string]interface{}{
@@ -581,6 +595,13 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 			},
 			"status": map[string]interface{}{
 				"flavorsReservation": []interface{}{map[string]interface{}{
+					"name": "gpu-flavor",
+					"resources": []interface{}{map[string]interface{}{
+						"name": gpuResource, "total": fmt.Sprintf("%d", alloc[name]), "borrowed": "0",
+					}},
+				}},
+				// flavorsUsage 是页面「已用」的来源（准入层实际占用）。
+				"flavorsUsage": []interface{}{map[string]interface{}{
 					"name": "gpu-flavor",
 					"resources": []interface{}{map[string]interface{}{
 						"name": gpuResource, "total": fmt.Sprintf("%d", alloc[name]), "borrowed": "0",
@@ -1302,6 +1323,83 @@ func TestLocalHTTPEndpoints(t *testing.T) {
 			len(overview.Queues), len(overview.Jobs), overview.Totals.QueuedJobs, overview.Scheduler.Version)
 		_ = os.WriteFile(filepath.Join(dir, "report.txt"), []byte(report), 0o644)
 		t.Logf("\n%s", report)
+	}
+}
+
+// 队列本体是 ClusterQueue：即使落地层没有同名 Volcano Queue，队列也要照常展示（并告警），
+// 因为「这个队列存在」和「它的配额」由 Kueue 定义，和 Volcano 有没有影子对象无关。
+func TestQueueBodyIsClusterQueue(t *testing.T) {
+	w := newWorld(t)
+	c := w.build(t)
+	// 杀掉 dept-c 的影子队列，再塞一个只有 Volcano Queue、没有 CQ 的孤儿队列
+	if err := c.dyn.Resource(gvrQueue).Delete(context.Background(), "dept-c", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	orphan := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "scheduling.volcano.sh/v1beta1",
+		"kind":       "Queue",
+		"metadata":   map[string]interface{}{"name": "legacy-q"},
+		"spec":       map[string]interface{}{"weight": int64(1)},
+	}}
+	if _, err := c.dyn.Resource(gvrQueue).Create(context.Background(), orphan, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	a := newApp(c)
+	s := mustSnapshot(t, a)
+
+	qc, ok := findQueue(s, "dept-c")
+	if !ok {
+		t.Fatalf("dept-c 有 ClusterQueue 却没出现在队列列表里（不应依赖 Volcano 影子对象）")
+	}
+	if qc.Capability != 6 {
+		t.Fatalf("dept-c 配额应取 CQ nominalQuota=6，实际 %d", qc.Capability)
+	}
+	if qc.Shadow {
+		t.Fatalf("dept-c 的影子队列已删除，Shadow 应为 false")
+	}
+	for _, q := range s.Queues {
+		if q.Name == "legacy-q" {
+			t.Fatalf("没有 ClusterQueue 的 Volcano Queue 不该出现在队列列表里")
+		}
+	}
+	var missing, orphaned bool
+	for _, p := range s.Problems {
+		if strings.Contains(p, "cq-dept-c") && strings.Contains(p, "Volcano Queue") {
+			missing = true
+		}
+		if strings.Contains(p, "legacy-q") && strings.Contains(p, "ClusterQueue") {
+			orphaned = true
+		}
+	}
+	if !missing || !orphaned {
+		t.Fatalf("缺影子 / 孤儿队列都应进告警，实际：%v", s.Problems)
+	}
+}
+
+// 冻结只认 Kueue：Volcano 影子队列上残留的 Closed 是历史双写，不能把队列判成冻结，
+// 否则页面显示「冻结」而 Kueue 照样发配额。这种情况只报一条告警。
+func TestFrozenComesFromStopPolicyOnly(t *testing.T) {
+	w := newWorld(t)
+	c := w.build(t)
+	// dept-b：CQ stopPolicy=None，但影子队列被写成 Closed（旧版本留下）
+	if _, err := c.dyn.Resource(gvrQueue).Patch(context.Background(), "dept-b", types.MergePatchType,
+		[]byte(`{"status":{"state":"Closed"}}`), metav1.PatchOptions{}, "status"); err != nil {
+		t.Fatal(err)
+	}
+	a := newApp(c)
+	s := mustSnapshot(t, a)
+	qb, _ := findQueue(s, "dept-b")
+	if queueFrozen(qb.State) {
+		t.Fatalf("dept-b 的 CQ stopPolicy=None，不该被判成冻结（state=%q）", qb.State)
+	}
+	var warned bool
+	for _, p := range s.Problems {
+		if strings.Contains(p, "dept-b") && strings.Contains(p, "Closed") && strings.Contains(p, "stopPolicy") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatalf("影子队列残留 Closed 应给出告警，实际：%v", s.Problems)
 	}
 }
 

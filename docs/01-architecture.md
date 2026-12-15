@@ -94,7 +94,8 @@
 k8s API ──(每 2s)──► kube.go: snapshot()
                       ├─ nodes           : allocatable/used 卡数、labels（zone/net/revocable）
                       ├─ pods            : schedulerName、nodeName、GPU request、owner
-                      ├─ volcano Queue   : spec(weight/reclaimable) + status(allocated/state)
+                      ├─ kueue ClusterQueue: 队列本体 = 配额(nominalQuota)/已用(flavorsUsage)/借入(borrowed)/冻结(stopPolicy)
+                      ├─ volcano Queue   : 影子对象，只取 spec(weight/reclaimable) 两个调度层参数
                       ├─ VolcanoJob      : tasks/minAvailable/priorityClassName/queue
                       ├─ batch/v1 Job    : Kueue 准入的那类作业（suspend → Pending）
                       ├─ PodGroup        : minMember、phase、conditions，按 ownerReferences 归并到宿主 Job

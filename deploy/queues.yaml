@@ -1,5 +1,13 @@
-# 4 个部门队列：Volcano 侧的「落地桶」，**只负责落地，不设额度上限**。
-# 配额的真身只有一个：Kueue 的 ClusterQueue.nominalQuota（deploy/kueue/*.yaml）。
+# 4 个部门队列在 Volcano 侧的**影子对象**：只因为 PodGroup 要挂一个 queue 名而存在，
+# 不设任何额度，也不参与页面的「配额 / 已用 / 借用」口径。
+#
+# 队列本体是 Kueue 的 ClusterQueue（deploy/kueue/*.yaml）：
+#   名称/部门 → CQ 注解 console.queue / console.department
+#   配额     → CQ spec.resourceGroups[].flavors[].resources[].nominalQuota
+#   已用/借入 → CQ status.flavorsUsage
+#   冻结     → CQ spec.stopPolicy=Hold（控制台只写这一处）
+# 删掉这些影子对象也不会阻断调度（Volcano 只会打 "queue does not exist, ignore it" 然后照常调度），
+# 但调度器日志会按作业持续刷告警，控制台也会报「缺影子对象」——所以保留它们。
 #
 # 为什么不在这里写 capability：Volcano 的队列额度检查是**第二道闸门**，它只认「本队列已分配 + 新请求
 # 是否超过 capability」，不知道 Kueue 已经批准了 cohort 借用。实测现场：dept-a nominalQuota=8，
