@@ -132,15 +132,18 @@ spec:
           resources:
             - name: cpu
               nominalQuota: "32"
+              borrowingLimit: "32"          # 借入上限 = 配额，见 §5.1
             - name: memory
               nominalQuota: 128Gi
+              borrowingLimit: 128Gi
             - name: nvidia.com/gpu
               nominalQuota: "8"
+              borrowingLimit: "8"
   queueingStrategy: BestEffortFIFO
   preemption:
-    reclaimWithinCohort: LowerPriority   # 跨队列回收也按优先级，理由见 §5.1
+    reclaimWithinCohort: Any               # 别人的份额必须能收回来，配 borrowingLimit 用，见 §5.1
     borrowWithinCohort:
-      policy: LowerPriority              # 只允许高优先级抢低优先级的借用
+      policy: LowerPriority                # 借出去时仍按优先级排队
 ---
 # 3. LocalQueue：用户侧的队列入口（命名空间 + 名字 = 作业 label 里的 lq-dept-a）
 apiVersion: kueue.x-k8s.io/v1beta2
@@ -294,16 +297,17 @@ Volcano 影子队列不设 `capability`，也**不参与**上述任何读数；�
    时会自动继承 Pod 优先级，Volcano 读同一个字段 —— 两边天然一致，不需要维护两份数字。
 2. **队列权重只在一处配**：公平性交给 Kueue 的 cohort（或 Volcano 的 `weight`），**不要两边都配**，
    否则同一份"公平"被算两遍。
-3. **抢占只在一处裁决**：本项目给每个 ClusterQueue 开了 `preemption.withinClusterQueue=LowerPriority`，
-   `reclaimWithinCohort=LowerPriority`（跨队列回收同样按优先级，见 §5.1 的实测与取舍），
-   `borrowWithinCohort.policy=LowerPriority`——**准入侧的
+3. **抢占只在一处裁决**：本项目给每个 ClusterQueue 开了 `preemption.withinClusterQueue=LowerPriority`
+   （队列内部仍按优先级挤人）、`reclaimWithinCohort=Any` + 每个资源的 `borrowingLimit`
+   （跨队列回收不看优先级、但借入有硬顶，见 §5.1 的实测与取舍）、`borrowWithinCohort.policy=LowerPriority`
+   ——**准入侧的
    抢占由 Kueue 判**（确定该不该把额度从别的 Workload 手里要回来）；Volcano 侧不再额外开 `preempt` 去抢
    同队列同优先级的 Pod（v1.12 的 `preempt` 没有优先级资格门槛，实测会同优先级互抢，把 4 跑 4 卡的作业拖死）。
    换言之：**"谁该让出配额"由 Kueue 决定，"让出后 Pod 落哪张卡"由 Volcano 决定**。
 4. **冲突可观测**：控制台把 `Workload.Priority` 与 `PodGroup.priority` 并列展示，两者不一致时直接标红——
    这类不一致是配置错误，不应该被"平均"掉。
 
-### 5.1 跨队列回收：`LowerPriority` vs `Any`（两版都上过机）
+### 5.1 跨队列回收：`LowerPriority` / `Any` / `Any` + `borrowingLimit`（三版都上过机）
 
 现场（2026-12-15）：dept-a 借满 `24/24`（`borrowed=16`），dept-b 自己 `nominalQuota=4` 且用量 0，
 作业 `trrain-test-b`（priority 0、4 卡）却一直
@@ -315,7 +319,7 @@ Volcano 影子队列不设 `capability`，也**不参与**上述任何读数；�
 available(cq-dept-b) = min(nominal 4 − used 0, cohort 24 − cohortUsed 24) = 0
 ```
 
-`nominalQuota` 是"份额"，不是预留的卡。dept-a 的 `borrowingLimit` 没设（不限），把整个 cohort 借空了。
+`nominalQuota` 是"份额"，不是预留的卡。dept-a 当时 `borrowingLimit` 没设（不限，后已设为 8），把整个 cohort 借空了。
 
 `LowerPriority` 的回收需要**严格更低优先级**的受害者：抢方 priority=0，dept-a 在跑的是 0/0/1/2，
 没有更低的 → 回收永不成立，日志里只有 `WaitingForQuota`。这是规则的**正确表现**，不是 bug：
@@ -336,15 +340,44 @@ cq-dept-a GPU 24→16 borrowed 16→8；cq-dept-b GPU 0→4
 谁被挤回去，长期驻留任务会被反复重启。`Any` 关掉的是"优先级门槛"这一层语义，而这一层恰恰是 Kueue
 准入模型里最该保住的东西。
 
-**最终决定：回到 `LowerPriority`**。理由是"配额是保障"这个诉求不该靠取消门槛来实现：
+**最终决定：`Any` + `borrowingLimit` 一起用**。单独哪个都不够：
 
-| 想要的效果 | 正确的工具 | 说明 |
+| 只用 `LowerPriority` | 只用 `Any` |
+|---|---|
+| 同优先级永远回收不到（`trrain-test-b` 排 12766 秒） | 同优先级来回互挤（24/16 之间横跳） |
+
+配上 `borrowingLimit` 之后两个毛病同时消失：回收照样能发生（`Any`），但**借入有上限**（`borrowingLimit`），
+没有任何队列能把 cohort 借空，也就不会被无限度地抢回去。
+
+| 想要的效果 | 工具 | 本项目取值 |
 |---|---|---|
-| 不让一个队列借空 cohort | `borrowingLimit`（按资源设） | 从源头限住借入上限，cohort 里常留份额给别的部门 |
-| 让新作业能挤掉低优先级老作业 | `Workload.spec.priority` / 置顶（max+1） | 优先级已经是真开关，实测立即触发 |
-| 同优先级互挤 | **不要**用 `Any` 换 | 会把常驻任务拖成反复重启 |
+| 别人的份额必须能要回来 | `reclaimWithinCohort: Any` | 四个 CQ 全开（不看优先级） |
+| 不让一个队列借空 cohort | `borrowingLimit`（按资源设） | = 各自的 `nominalQuota`，即**上限 = 2 × 配额**：gpu `a8 / b4 / c8 / d4`，cpu `32/16/32/16`，memory `128Gi/64Gi/128Gi/64Gi` |
+| 队列内部挤人 | `withinClusterQueue: LowerPriority` | 保留（同队列里高优先级仍能挤低优先级） |
+| 显式提升优先级 | `Workload.spec.priority`（置顶 = max+1） | 保留 |
 
-也就是说，剩下的解法方向是 `borrowingLimit`（这次没做，仍在待定清单里），而不是放宽回收门槛。
+上机验证（2026-12-15，dept-a 当时借满 24）：
+
+```
+patch 四个 CQ：reclaimWithinCohort=Any + 每个 resource 加 borrowingLimit
+kubectl get cq → a 8+limit 8 / b 4+limit 4 / c 8+limit 8 / d 4+limit 4，reclaim=Any
+
+① 借入上限在拦：提交 dept-a 8 卡（limit-probe-a）
+   → WaitingForQuota: insufficient unused quota ... 8 more needed，clusterQueue=<none>
+   （a 已占 24，超过了 8+8=16 的上限，自己都进不来）
+
+② 回收照常成立：提交 dept-b 4 卡（limit-probe-b）
+   → QuotaReserved / clusterQueue=cq-dept-b，4 个 Pod 起来
+   cq-dept-a GPU 24→16 borrowed 16→8；cq-dept-b GPU 0→4
+```
+
+**代价要说清**：`borrowingLimit` 是硬顶，**队列自己的容量也被它限死**。上例中 dept-a 到 16 就是天花板，
+它自己的 8 卡作业 `trrain-test-2` 会一直 `WaitingForQuota`——即使集群还有 8 张空闲卡，因为这 8 张是
+b/c/d 的份额。这正是"`nominalQuota` 是保障不是预留"的另一面：要么留份额给别的部门，要么接受自己的
+作业排队。想更保守就把 `borrowingLimit` 调小（例如 dept-a 只给 4，永远留 8 张给 b/d）。
+
+`borrowingLimit` **不追溯**：已经准入超限的用量不会因为它被踢出去，只拦新作业。上线时 dept-a 的
+24/16 是靠作业自然结束（或人工驱逐）收敛回 16/8 的。
 
 ## 6. 队列冻结只拦准入，不拦提交
 
