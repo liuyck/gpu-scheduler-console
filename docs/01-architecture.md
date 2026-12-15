@@ -400,15 +400,27 @@ Volcano 没有事件流 API，时间线由多路合并（每条带 `source`，�
 
 | source | 来源 | 例子 |
 |---|---|---|
-| `console-diff` | 每轮快照与上一轮 diff | "train-llm-01 从 Pending 变为 Running"、"dept-c 已分配 6 → 3 张卡" |
-| `k8s-event` | 原生 `events.k8s.io`（限定 namespace + involvedObject） | "FailedScheduling: 0/3 nodes are available…" |
+| `console-diff` | 每轮快照与上一轮 diff（只 diff 作业） | "train-llm-01 从 Pending 变为 Running"、"train-b gang 无法满足：缺 4 张" |
+| `k8s-event` | 原生 `events.k8s.io`（Job / PodGroup 相关） | "作业被 Volcano 抢占：驱逐 8 个 Pod，释放 8 张卡" |
 | `volcano-condition` | PodGroup condition 变化 | "Unschedulable: queue resource not enough" |
-| `kueue-status` | Workload 准入状态变化 | "Workload job-kueue-infer-4p-… Admitted" |
 
-**为什么必须多路合并、而不是只放 k8s Event**：三类信息在三个地方，缺一类就讲不清因果——
-k8s Event 会说 `FailedScheduling`（为什么没起来），PodGroup condition 会说 `Unschedulable: 配额不够`
-（调度器自己的判断），`console-diff` 才能抓到**没有 Event 的变化**（例如队列 allocated 从 6 掉到 3、
-Kueue Workload 从 admitted 变回 pending）。
+**只留任务事件（后续收敛）**：事件页原先还混着节点卡位变化（`节点 gpu-node-01 卡位占用 7→8`）、
+逐 Pod 的调度流水（`Successfully assigned … to …`）、队列 allocated 数字跳动、Kueue Workload 名字变更。
+这些都不回答"这个作业为什么没跑起来"，只负责把真正有用的几条挤到第二屏。
+现在 `eventStore.add()` 入口只放行两类 `kind`：
+
+| 保留 | 说明 |
+|---|---|
+| `job` | 作业阶段变化、被抢占/回收（按受害作业聚合）、Job 对象的 k8s 事件 |
+| `podgroup` | 这个作业的 gang 无法满足（Volcano 的 Unschedulable 结论，已翻译成"缺几张卡"） |
+
+节点、Pod、队列、Workload 一律不进：节点看「节点与卡位」页，队列的动作看「操作记录」，Pod 级流水属于
+`kubectl describe`。过滤放在 `add()` 而不是展示层，环形缓冲里也不再存这些，翻页与计数不会被稀释。
+
+**为什么必须多路合并、而不是只放 k8s Event**：信息在两个地方，缺一类就讲不清因果——
+k8s Event 会说"被抢占、驱逐了几个 Pod"，PodGroup condition 会说 `Unschedulable: 配额不够`
+（调度器自己的判断），`console-diff` 才能抓到**没有 Event 的变化**（例如作业从 Pending 直接变 Running、
+或者 Pod 还没创建就已经在排队）。
 
 **为什么每条都带 source、为什么按时间倒序**：source 是为了让用户分清"这是集群说的（可信）"和
 "这是控制台推出来的（可能不准）"，不把推断伪装成事实；倒序是因为运维看时间线永远只关心最近发生了什么，
@@ -425,9 +437,9 @@ Kueue Workload 从 admitted 变回 pending）。
 
 | | 调度事件（`/api/events`、原型「调度事件」页） | 操作记录（`/api/audit`、`/audit.html`） |
 |---|---|---|
-| 回答 | 集群发生了**什么**、为什么 | **谁**在控制台上做了什么 |
-| 来源 | `console-diff` / `k8s-event` / `volcano-condition` / `kueue-status` | 写接口自己记（`audit.go`） |
-| 一次冻结 | 1 条（状态 Open → Closed） | 1 条（谁点的、目标 `queue/dept-a`、结果 ok） |
+| 回答 | 任务（作业）发生了**什么**、为什么 | **谁**在控制台上做了什么 |
+| 来源 | `console-diff`（作业）/ `k8s-event`（Job、PodGroup）/ `volcano-condition` | 写接口自己记（`audit.go`） |
+| 一次冻结 | **0 条**（队列变化不属于任务事件） | 1 条（谁点的、目标 `queue/dept-a`、结果 ok） |
 | 存储 | 内存环形缓冲 400 条 | 内存环形缓冲 500 条 + `/var/log/gpu-console-audit.log`（JSON Lines） |
 
 操作记录用 JSON Lines 落盘是刻意的：一行一条，`tail`、`grep`、`jq`、`logrotate` 都不用额外适配；

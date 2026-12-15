@@ -53,16 +53,17 @@ func TestFreezeWritesAuditNotEvent(t *testing.T) {
 		t.Fatalf("操作记录应为纯文本且含对象名，实际 %q", e.Detail)
 	}
 
-	// 下一轮快照：diff 补上真正的那条调度事件，并且只补一条
+	// 下一轮快照：队列/节点的 diff 已经不进事件流了（只留任务事件），
+	// 所以「冻结」这件事在调度事件页里应该一条都不剩——它只属于操作记录。
 	mustSnapshot(t, a)
-	var diffEvents []Event
+	var queueEvents []Event
 	for _, ev := range a.events.list(0) {
-		if ev.Subject == "dept-a" {
-			diffEvents = append(diffEvents, ev)
+		if ev.Kind == "queue" || ev.Subject == "dept-a" {
+			queueEvents = append(queueEvents, ev)
 		}
 	}
-	if len(diffEvents) != 1 {
-		t.Fatalf("一次冻结应只留下 1 条队列事件，实际 %d：%+v", len(diffEvents), diffEvents)
+	if len(queueEvents) != 0 {
+		t.Fatalf("队列状态变化不该进调度事件（只留任务事件），实际 %d 条：%+v", len(queueEvents), queueEvents)
 	}
 	if len(a.audit.list(0)) != 1 {
 		t.Fatalf("快照不该往操作记录里写东西，实际 %d 条", len(a.audit.list(0)))

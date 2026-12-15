@@ -36,7 +36,30 @@ func newEventStore() *eventStore {
 	return &eventStore{seen: map[string]bool{}, state: map[string]string{}}
 }
 
+// jobScoped 决定一条事件要不要进时间线：**只留任务（作业）自己的事件**。
+//
+// 起因：事件页被节点卡位变化、逐 Pod 的调度流水（Successfully assigned ... to ...）、
+// 队列 allocated 数字跳动塞满，真正要看的"这个作业为什么没跑起来/为什么被踢"反而翻不到。
+// 现在只保留两类：
+//
+//	job       —— 作业本身的阶段变化、被抢占/回收、Job 对象的 k8s 事件
+//	podgroup  —— 这个作业的 gang 无法满足（Volcano 的 Unschedulable 结论）
+//
+// 节点、Pod、队列、Workload 的事件一律不进：节点的卡位看「节点与卡位」页，队列的动作看
+// 「操作记录」，Pod 级流水属于 kubectl describe 的事，逐 Pod 事件反而把因果拆碎。
+// 过滤放在 add() 入口而不是展示层，环形缓冲里也不再存这些，翻页/计数不会被稀释。
+func jobScoped(kind string) bool {
+	switch kind {
+	case "job", "podgroup":
+		return true
+	}
+	return false
+}
+
 func (e *eventStore) add(ev Event) {
+	if !jobScoped(ev.Kind) {
+		return
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if ev.Time.IsZero() {
@@ -184,68 +207,11 @@ func (a *App) diff(s *snapshot) {
 		}
 	}
 
-	for _, q := range s.Queues {
-		// 第三轮 D12：`root` 是 Volcano 内部的聚合队列，界面上早已隐藏，事件里却整条漏出来
-		// （「队列 root 已分配 14 → 18 张卡」），普通用户看不懂也不需要看。这里一并过滤。
-		if q.Name == "root" {
-			continue
-		}
-		key := "queue/" + q.Name
-		sig := fmt.Sprintf("%s|%d", q.State, q.Allocated)
-		old, ok := a.events.setState(key, sig)
-		if !ok || old == sig {
-			continue
-		}
-		// 早期版本把整个 "state|allocated" 签名直接塞进「分配量 %s」，
-		// 于是事件流里出现「队列 dept-c 分配量 Bogus|0」这种把状态当数量打印的怪句。
-		// 现在把两种变化分开成两句话：状态变化与分配量变化。
-		oldState, oldAlloc := splitQueueSig(old)
-		var msg string
-		lv := "info"
-		switch {
-		case oldState != q.State && q.State != "":
-			msg = fmt.Sprintf("队列 <b>%s</b> 状态 %s → %s", q.Name, orDash(oldState), q.State)
-			if q.State != "Open" {
-				lv = "warn"
-				msg += "（冻结：暂停发配额，新作业仍可提交但会停在准入前；已在跑的 Pod 不受影响）"
-			} else {
-				lv = "ok"
-				msg += "（解冻，恢复接收新作业）"
-			}
-		default:
-			msg = fmt.Sprintf("队列 <b>%s</b> 已分配 %s → %d 张卡", q.Name, orDash(oldAlloc), q.Allocated)
-		}
-		a.events.add(Event{Time: time.Now(), Level: lv, Kind: "queue", Subject: q.Name, Message: msg,
-			Meta: fmt.Sprintf("capability=%d deserved=%d allocated=%d", q.Capability, q.Deserved, q.Allocated), Source: "console-diff"})
-	}
-
-	for _, n := range s.Nodes {
-		key := "node/" + n.Name
-		sig := fmt.Sprintf("%d/%d", n.UsedGPU, n.GPU)
-		old, ok := a.events.setState(key, sig)
-		if !ok || old == sig {
-			continue
-		}
-		a.events.add(Event{Time: time.Now(), Level: "info", Kind: "node", Subject: n.Name,
-			Message: fmt.Sprintf("节点 <b>%s</b> 卡位占用 %s → %s", n.Name, old, sig),
-			Meta:    fmt.Sprintf("zone=%s network.class=%s", n.Zone, n.Network), Source: "console-diff"})
-	}
-
-	for _, w := range s.Workloads {
-		key := "wl/" + w.Namespace + "/" + w.Name
-		sig := fmt.Sprintf("admitted=%v,quota=%v,clusterQueue=%s", w.Admitted, w.QuotaRes, w.ClusterQ)
-		old, ok := a.events.setState(key, sig)
-		if !ok || old == sig {
-			continue
-		}
-		lv := "info"
-		if w.Admitted {
-			lv = "ok"
-		}
-		a.events.add(Event{Time: time.Now(), Level: lv, Kind: "workload", Subject: w.Name,
-			Message: fmt.Sprintf("Kueue Workload <b>%s</b> %s", w.Name, sig),
-			Meta:    "localQueue=" + w.Queue, Source: "kueue-status"})
-	}
+	// 队列 / 节点 / Workload 的 diff 不再写事件（只留任务事件）：
+	//   队列状态与分配量 → 「操作记录」记人做了什么，队列页看当前值；
+	//   节点卡位 8→7     → 「节点与卡位」页本来就是给这个用的；
+	//   Workload 准入    → 作业行已有 reason + 「任务详情」里的 evidence。
+	// 留着它们的 setState 只会白算一遍，所以整段删掉；setState 仍被上面的 job/podgroup 用着。
 }
 
 // ingestKubeEvents 把 volcano / podgroup 相关的原生事件并入时间线。
@@ -569,16 +535,4 @@ func eventTime(ev corev1.Event) time.Time {
 	return time.Now()
 }
 
-func splitQueueSig(sig string) (state, allocated string) {
-	if i := strings.LastIndex(sig, "|"); i >= 0 {
-		return sig[:i], sig[i+1:]
-	}
-	return sig, ""
-}
-
-func orDash(s string) string {
-	if s == "" {
-		return "—"
-	}
-	return s
-}
+// splitQueueSig / orDash 是队列 diff 时代的解析工具，队列事件已不再进时间线，随之删掉。

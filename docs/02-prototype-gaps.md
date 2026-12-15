@@ -102,7 +102,7 @@
 | 节点页 卡位图例 | 原型有 4 态 | 运行时隐藏「预留（gang 待满足）」 | Pod 绑定结果 | `07` P2-5；K8s 没有 `reserved` 卡位状态，留着就是编状态 |
 | 事件「绑定至 gpu-node-01 卡位 #7」 | 可追溯到具体卡位 | 逻辑序号 | Pod 绑定 + 顺序占位 | 序号是**逻辑**序号，界面已标注 |
 | 事件页 导出 JSON | 原型有按钮 | `live.js` 接管 → `exportEvents()` | 前端已拉取的 `EVENTS` 数组 | 导出 `{t, level, message, meta}`；不脱敏（含 namespace / Pod 名），可用于复盘与贴给评审 |
-| 事件页 来源区分 | 能看出是谁说的 | 每条 `meta` 尾部「来源 X」 | `k8s-event` / `volcano-condition` / `kueue-status` / `console-diff` / `console-action` | `01` §7；合并多条时标「合并 N 条」 |
+| 事件页 来源区分 | 能看出是谁说的 | 每条 `meta` 尾部「来源 X」 | `k8s-event` / `volcano-condition` / `console-diff`（仅任务；`kueue-status` 与 `console-action` 已移除，见 `01` §7） | `01` §7；合并多条时标「合并 N 条」 |
 
 两个口径补充，避免评审追问时答不上：
 
