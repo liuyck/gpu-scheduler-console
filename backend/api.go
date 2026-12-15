@@ -36,6 +36,9 @@ func normalizeQueueState(v string) string {
 type App struct {
 	cluster *cluster
 	events  *eventStore
+	// audit 是「操作记录」：人点了什么。它**不**进 events，避免和调度事件重复
+	// （一次冻结会同时被动作和快照 diff 各记一条，页面看着像点了两下）。
+	audit *auditLog
 
 	// docsRoot 是 README.md 与 docs/ 所在的仓库根目录（-docs 指定）。
 	// 807 上至少能点开文档，评审不用再看 404。
@@ -48,7 +51,24 @@ type App struct {
 }
 
 func newApp(c *cluster) *App {
-	return &App{cluster: c, events: newEventStore(), reasons: map[string]reasonResult{}, docsRoot: "."}
+	return &App{cluster: c, events: newEventStore(), audit: newAuditLog(""), reasons: map[string]reasonResult{}, docsRoot: "."}
+}
+
+// handleAudit 操作记录页的数据源。和 /api/events 分开：这里只回答「谁干了什么」。
+func (a *App) handleAudit(w http.ResponseWriter, r *http.Request) {
+	limit := 200
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= auditRingCap {
+			limit = n
+		}
+	}
+	entries := a.audit.list(limit)
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":      true,
+		"entries": entries,
+		"path":    a.audit.path,
+		"total":   len(entries),
+	})
 }
 
 func (a *App) run(ctx context.Context, interval time.Duration) {
@@ -829,8 +849,10 @@ func (a *App) handlePriority(w http.ResponseWriter, r *http.Request) {
 	}
 	msg += "；" + fmt.Sprint(diag["effect"])
 
-	a.events.add(Event{Time: time.Now(), Level: "warn", Kind: "action", Subject: name,
-		Message: msg, Meta: "操作来源：控制台；写 Kueue Workload.spec.priority（+ Volcano PodGroup），下一轮准入生效", Source: "console-action"})
+	// 置顶是「人做的事」，进操作记录；集群随后会自己产生调度事件（驱逐/准入），
+	// 那些才是时间线上的事实，两者不再混在一处。
+	a.audit.add(AuditEntry{Action: "priority", Target: "job/" + ns + "/" + name, Result: "ok",
+		Detail: msg, Note: "写 Kueue Workload.spec.priority（+PodGroup class）；applied=" + strings.Join(actions, ", ")})
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "applied": actions, "note": pending, "diagnosis": diag})
 }
 
@@ -952,9 +974,9 @@ func (a *App) handleEvict(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	a.events.add(Event{Time: time.Now(), Level: "err", Kind: "action", Subject: name,
-		Message: fmt.Sprintf("<b>%s</b>（%s）被手动驱逐，删除 %d 个 Pod", name, job.Kind, deleted),
-		Meta:    "操作来源：控制台；batch Job 已置 suspend，配额随 Workload 退出准入一并释放，恢复要重新放行", Source: "console-action"})
+	a.audit.add(AuditEntry{Action: "evict", Target: "job/" + ns + "/" + name, Result: "ok",
+		Detail: fmt.Sprintf("%s（%s）被手动驱逐，删除 %d 个 Pod", name, job.Kind, deleted),
+		Note:   "batch Job 已置 suspend，配额随 Workload 退出准入一并释放，恢复要重新放行"})
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "deleted": deleted})
 }
 
@@ -1043,16 +1065,17 @@ func (a *App) handleQueueState(w http.ResponseWriter, r *http.Request) {
 		_, _ = a.cluster.dyn.Resource(gvrQueue).Patch(ctx, name, types.MergePatchType,
 			[]byte(`{"status":{"state":"Open"}}`), metav1.PatchOptions{}, "status")
 	}
-	lv := "warn"
-	msg := fmt.Sprintf("队列 <b>%s</b> 状态 Open → %s（冻结：Kueue %s 停止发放配额，新作业挂在准入前、不会创建 Pod；已运行的 Pod 不受影响）",
+	msg := fmt.Sprintf("队列 %s 状态 Open → %s（冻结：Kueue %s 停止发放配额，新作业挂在准入前、不会创建 Pod；已运行的 Pod 不受影响）",
 		name, state, cqName(name))
 	if state == "Open" {
-		lv = "ok"
-		msg = fmt.Sprintf("队列 <b>%s</b> 解冻（Kueue stopPolicy 恢复 None），恢复接收新作业", name)
+		msg = fmt.Sprintf("队列 %s 解冻（Kueue stopPolicy 恢复 None），恢复接收新作业", name)
 	}
-	a.events.add(Event{Time: time.Now(), Level: lv, Kind: "action", Subject: name,
-		Message: msg,
-		Meta:    "操作来源：控制台；目标：ClusterQueue." + cqName(name) + ".spec.stopPolicy", Source: "console-action"})
+	action := "freeze"
+	if state == "Open" {
+		action = "unfreeze"
+	}
+	a.audit.add(AuditEntry{Action: action, Target: "queue/" + name, Result: "ok",
+		Detail: msg, Note: "目标：ClusterQueue." + cqName(name) + ".spec.stopPolicy"})
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "state": state})
 }
 
@@ -1142,11 +1165,10 @@ func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "创建 LocalQueue 失败: " + err.Error()})
 		return
 	}
-	a.events.add(Event{Time: time.Now(), Level: "info", Kind: "action", Subject: body.Name,
-		Message: fmt.Sprintf("新建队列 <b>%s</b>：配额 %d 张（Kueue %s.nominalQuota 是唯一配额来源），Volcano Queue 只做落地影子、不设上限",
+	a.audit.add(AuditEntry{Action: "queue-create", Target: "queue/" + body.Name, Result: "ok",
+		Detail: fmt.Sprintf("新建队列 %s：配额 %d 张（Kueue %s.nominalQuota 是唯一配额来源），Volcano Queue 只做落地影子、不设上限",
 			body.Name, body.Capability, cqName(body.Name)),
-		Meta:   fmt.Sprintf("操作来源：控制台；队列本体 %s + 命名空间入口 %s/%s，影子对象 Volcano Queue %s", cqName(body.Name), body.Namespace, lqName(body.Name), body.Name),
-		Source: "console-action"})
+		Note: fmt.Sprintf("队列本体 %s + 命名空间入口 %s/%s，影子对象 Volcano Queue %s", cqName(body.Name), body.Namespace, lqName(body.Name), body.Name)})
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "name": body.Name,
 		"clusterQueue": cqName(body.Name), "localQueue": lqName(body.Name)})
 }
@@ -1278,8 +1300,8 @@ func (a *App) handleQueueCapability(w http.ResponseWriter, r *http.Request) {
 	}
 	msg := fmt.Sprintf("队列 <b>%s</b> 配额已修改：%d → %d 张（只改 Kueue %s.nominalQuota，Volcano 侧不设上限）",
 		name, cur.Capability, *body.Capability, cqName(name))
-	a.events.add(Event{Time: time.Now(), Level: "warn", Kind: "action", Subject: name,
-		Message: msg, Meta: "操作来源：控制台；准入边界立即生效（新作业进不来），已在跑的 Pod 不会被驱逐", Source: "console-action"})
+	a.audit.add(AuditEntry{Action: "quota", Target: "queue/" + name, Result: "ok",
+		Detail: msg, Note: "准入边界立即生效（新作业进不来），已在跑的 Pod 不会被驱逐"})
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
 }
 
@@ -1628,22 +1650,21 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 			Patch(ctx, body.Name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
 	}
 
-	a.events.add(Event{Time: time.Now(), Level: "info", Kind: "action", Subject: body.Name,
-		Message: fmt.Sprintf("提交作业 <b>%s</b>：队列 %s，%d Pod × %d 卡（minAvailable=%d，%s，执行 %d 秒）；作业以 suspend 状态交给 Kueue %s 排队准入",
-			body.Name, body.Queue, body.Replicas, body.GPUPerPod, body.MinAvailable, priorityLabel(body.PriorityCls), body.Duration, lqName(body.Queue)),
-		Meta: "操作来源：控制台；准入由 Kueue 决定，拿到配额后 Pod 交给 Volcano 做 gang 与 zone 决策", Source: "console-action"})
+	submitDetail := fmt.Sprintf("提交作业 %s：队列 %s，%d Pod × %d 卡（minAvailable=%d，%s，执行 %d 秒）",
+		body.Name, body.Queue, body.Replicas, body.GPUPerPod, body.MinAvailable, priorityLabel(body.PriorityCls), body.Duration)
+	submitResult := "ok"
+	var submitNotes []string
+	submitNotes = append(submitNotes, "作业以 suspend 状态交给 Kueue "+lqName(body.Queue)+" 排队准入")
 	if quotaNote != "" {
-		a.events.add(Event{Time: time.Now(), Level: "warn", Kind: "action", Subject: body.Name,
-			Message: fmt.Sprintf("<b>%s</b> 提交时已超出队列配额：%s", body.Name, quotaNote),
-			Meta:    fmt.Sprintf("queue=%s · capability=%d · quotaReserved=%d", q.Name, q.Capability, q.QuotaReserved),
-			Source:  "console-action"})
+		submitResult = "warn"
+		submitNotes = append(submitNotes, "已超出队列配额："+quotaNote)
 	}
 	if frozenNote != "" {
-		a.events.add(Event{Time: time.Now(), Level: "warn", Kind: "action", Subject: body.Name,
-			Message: fmt.Sprintf("<b>%s</b> 提交到已冻结队列 %s：作业已创建，等待解冻后准入（不会创建 Pod）", body.Name, q.Name),
-			Meta:    fmt.Sprintf("queue=%s · stopPolicy=Hold · 解冻后自动准入", q.Name),
-			Source:  "console-action"})
+		submitResult = "warn"
+		submitNotes = append(submitNotes, "提交到已冻结队列，等待解冻后准入："+frozenNote)
 	}
+	a.audit.add(AuditEntry{Action: "submit", Target: "job/" + body.Namespace + "/" + body.Name, Result: submitResult,
+		Detail: submitDetail, Note: strings.Join(submitNotes, "；")})
 	out := map[string]interface{}{"ok": true, "name": body.Name, "namespace": body.Namespace}
 	if quotaNote != "" {
 		out["warning"] = quotaNote

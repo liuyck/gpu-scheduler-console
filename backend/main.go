@@ -20,6 +20,7 @@ func main() {
 		kubeconfig = flag.String("kubeconfig", env("KUBECONFIG", ""), "kubeconfig 路径，留空则使用 in-cluster 配置")
 		interval   = flag.Duration("interval", 2*time.Second, "快照刷新周期")
 		docs       = flag.String("docs", env("DOCS_DIR", "."), "README.md 与 docs/ 所在的仓库根目录")
+		auditPath  = flag.String("audit-log", env("AUDIT_LOG", ""), "操作记录审计日志路径（JSON Lines），留空则只保留在内存")
 	)
 	flag.Parse()
 
@@ -29,6 +30,10 @@ func main() {
 	}
 	app := newApp(c)
 	app.docsRoot = *docs
+	if *auditPath != "" {
+		app.audit = newAuditLog(*auditPath)
+		defer app.audit.close()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go app.run(ctx, *interval)
@@ -59,6 +64,7 @@ func routes(app *App) (*http.ServeMux, error) {
 	mux.HandleFunc("GET /api/jobs", app.handleJobs)
 	mux.HandleFunc("GET /api/nodes", app.handleNodes)
 	mux.HandleFunc("GET /api/events", app.handleEvents)
+	mux.HandleFunc("GET /api/audit", app.handleAudit)
 	mux.HandleFunc("GET /api/meta", app.handleMeta)
 	mux.HandleFunc("GET /api/web", app.handleWeb)
 	mux.HandleFunc("GET /api/workloads", app.handleWorkloads)

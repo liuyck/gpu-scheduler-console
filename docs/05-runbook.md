@@ -67,8 +67,15 @@ Windows 也行，是新环境「先确认代码没问题」的第一道关口。
   （它只认本队列已分配、不理解 cohort 借用，实测会把已准入的作业永久挡在 `Inqueue`）。
   改完 `kubectl apply`，Kueue 立即按新额度判准入，已在跑的作业不会被立刻驱逐。
   控制台「改配额」同样只写 Kueue，并顺手抹掉队列上历史遗留的 `capability` / `guarantee`。
-- **临时冻结队列**：控制台按钮会把 Volcano `Queue` 置 Closed，同时把对应 ClusterQueue 的
-  `spec.stopPolicy` 置 `Hold`（解除冻结回 `None`）——只动一层等于只关了一半的门。
+- **临时冻结队列**：只写一处——`ClusterQueue.spec.stopPolicy=Hold`（解冻回 `None`）。别再顺手改 Volcano
+  `Queue.status.state`：两把锁不同步时会出现"页面显示冻结、Kueue 照样发配额"（或反过来）。冻结下作业
+  仍然可以提交，只是停在准入前、不创建 Pod。
+- **看操作记录**：控制台侧栏「操作记录」（`/audit.html`，接口 `GET /api/audit?limit=`）。
+  前端动作不再进「调度事件」，所以一次冻结在事件页只留一条 `console-diff`，不会出现两条。
+  落盘文件由 `-audit-log` 指定，线上是 `/var/log/gpu-console-audit.log`（JSON Lines，一行一条）：
+  `tail -f /var/log/gpu-console-audit.log`、`jq -c 'select(.action=="freeze")' …` 都能直接用。
+  轮转交给 logrotate（`logrotate` 只管按大小切割，程序每次都是 append 打开句柄，切完需
+  `systemctl restart gpu-console` 或配 `copytruncate`）。
 - **改插件权重**：`deploy/volcano/scheduler-configmap.yaml` 的 `zoneaware.zoneWeight/networkWeight`，
   改完 `kubectl -n volcano-system rollout restart deploy/volcano-scheduler`。
 - **改 TDM 时间窗**：同上的 tdm 段（`HH:MM-HH:MM`），改完需重启 scheduler；`scripts/tdm.sh` 里的
@@ -109,7 +116,8 @@ Windows 也行，是新环境「先确认代码没问题」的第一道关口。
 | `backend/reason.go` | 八类原因的判定顺序与 evidence 的出处；`candidateNodes` 目前**只判 `nodeSelector`**（`nodeAffinity`/taints 未解析，属已知限制，见 `01` §5） |
 | `backend/api.go` | 视图模型如何把 Volcano 的 `allocated/deserved` 映射成 borrowed/lendable（推导值）；三个写接口的安全边界 |
 | `backend/kube.go` | 快照采集的字段与错误处理；卡数解析（`quantityGPU`）对 `nvidia.com/gpu` 的处理 |
-| `backend/events.go` | 三源事件的合并、去重、环形缓冲 |
+| `backend/events.go` | 四源事件的合并、去重、环形缓冲；队列签名 diff 的口径 |
+| `backend/audit.go` | 操作记录与调度事件为什么分开；`plainText()` 去标签、JSON Lines 落盘、环形缓冲 500 条 |
 | `deploy/fake-gpu/main.go` | device plugin 协议实现（Register / ListAndWatch / Allocate） |
 | `scripts/up.sh` | 幂等性、失败时的提示质量 |
 | `docs/02-prototype-gaps.md` | 诊断是否“有据可依”（每条都要能 `kubectl` 验证） |

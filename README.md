@@ -42,9 +42,11 @@ backend/                    Go 后端（单二进制，内嵌前端）
   api.go                    视图模型 + HTTP handler（置顶/驱逐/冻结 + 新建队列/改配额/提交作业；提交=PodGroup+batch Job）
   reason.go                 九类排队原因分类器（带证据链，含 Kueue 准入/落地区分）
   events.go                 事件时间线（快照 diff + 原生 Event 归并）
+  audit.go                  操作记录（人做了什么）：环形缓冲 + JSON Lines 落盘 → GET /api/audit
   webapi.go                 GET /api/web：把快照翻译成原型页面的字段形状
   static.go                 静态服务：页面与 live.js 原样出去（已并入 main.go）
   web/index.html            原型页面（结构与注释原样，仅 <title> 去掉了「· 原型」）
+  web/audit.html            操作记录页（独立页面，不入原型五页；侧栏入口由 live.js append）
   web/live.js               数据层：轮询 /api/web → 覆盖原型数组 → 调原型 render* 重画
 deploy/
   kind/cluster.yaml         1 control-plane + 3 worker，打 topology.zone / network.class 标签
@@ -103,6 +105,11 @@ Scheduler/                  原始作业包（index.html + README.md），只读
 `renderBars/renderQueues/renderJobs/renderNodes/renderTimeline` 重画，并把原型里 `alert('原型示意：…')`
 的占位按钮接到真实接口上。后端 `webapi.go` 负责把集群快照翻译成原型自己的字段形状，页面不需要知道
 K8s 对象长什么样。细节见 `docs/01-architecture.md` §9。
+
+**操作记录是另一条线**：原型「调度事件」只放集群的事实（diff / 原生 Event / PodGroup / Kueue 状态）。
+控制台上的动作（冻结、改配额、提交、置顶、驱逐）不进事件流，改记到 `audit.go`，由独立页面
+`/audit.html`（接口 `GET /api/audit`）查看，同时以 JSON Lines 追加到 `-audit-log` 指定的文件。
+分开的直接原因：一次冻结原来会出现两条事件（动作一条、下一轮快照 diff 一条），看着像点了两下。
 
 ---
 

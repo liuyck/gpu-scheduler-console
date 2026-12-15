@@ -128,7 +128,7 @@ ssh -i key.pem root@180.184.175.138 "
 
 ```ini
 [Service]
-ExecStart=/opt/gpu-console/bin/console -addr 0.0.0.0:8080 -kubeconfig /etc/gpu-console/kubeconfig -interval 2s
+ExecStart=/opt/gpu-console/bin/console -addr 0.0.0.0:8080 -kubeconfig /etc/gpu-console/kubeconfig -interval 2s -audit-log /var/log/gpu-console-audit.log
 Restart=always
 RestartSec=3
 StandardOutput=append:/var/log/gpu-console.log

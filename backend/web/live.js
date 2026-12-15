@@ -482,6 +482,24 @@
     $$('#page-queues thead th').forEach(function (th) {
       if (th.textContent.trim() === '借出') th.textContent = '可借出';
     });
+    injectAuditNav();
+  }
+
+  // 「操作记录」是独立页面（/audit.html），不在原型五页里，所以入口在运行时补一个菜单项：
+  // 原型 index.html 一个字都不动，这里只是往已有 .sidebar-menu 末尾 append。
+  function injectAuditNav() {
+    if ($('#navAudit')) return;
+    var menu = $('.sidebar-menu');
+    if (!menu) return;
+    var el = document.createElement('div');
+    el.className = 'menu-item';
+    el.id = 'navAudit';
+    el.title = '谁在控制台上做了什么（审计日志）';
+    el.innerHTML = '<svg class="ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">' +
+      '<path d="M3 2.5h10v11H3z"/><path d="M5.5 5.5h5M5.5 8h5M5.5 10.5h3"/></svg>' +
+      '<span>操作记录</span>';
+    el.addEventListener('click', function () { location.href = '/audit.html'; });
+    menu.appendChild(el);
   }
 
   // 启动自检：本文件靠原型的四个 var 数组 + 五个 render* 函数 + 几个挂载点工作。

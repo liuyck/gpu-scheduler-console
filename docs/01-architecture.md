@@ -104,12 +104,14 @@ k8s API ──(每 2s)──► kube.go: snapshot()
                               │
                               ├─► reason.go: explain(job)   → 八类原因 + 证据（见 §5）
                               ├─► events.go: diff(prev,cur) → 变化事件（倒序，环形缓冲 400 条）
+                              ├─► audit.go: 写接口记操作（环形缓冲 500 条 + JSON Lines 落盘）→ /api/audit
                               ├─► api.go: 视图模型（queue/job/node/workload 四层）→ JSON
                               └─► webapi.go: 原型字段形状（kpi/queues/jobs/nodes/events/warnings）→ JSON
                                                              │
                   原型 index.html（结构原样）◄─────────────────┘ 3s 轮询 /api/web
                         └─ 自带 <script src="/live.js"> → live.js 覆盖 NODES/QUEUES/JOBS/EVENTS
                                                           → 调原型 render* 重画（见 §9）
+                                                          并在侧栏 append「操作记录」入口 → /audit.html
 ```
 
 **任务的身份以「宿主 Job」为准**，这是实机踩过坑之后定下来的规则：
@@ -397,17 +399,35 @@ Volcano 没有事件流 API，时间线由多路合并（每条带 `source`，�
 | `k8s-event` | 原生 `events.k8s.io`（限定 namespace + involvedObject） | "FailedScheduling: 0/3 nodes are available…" |
 | `volcano-condition` | PodGroup condition 变化 | "Unschedulable: queue resource not enough" |
 | `kueue-status` | Workload 准入状态变化 | "Workload job-kueue-infer-4p-… Admitted" |
-| `console-action` | 本控制台发起的写操作 | "被手动置顶，优先级提升到 gpu-urgent（100000）" |
 
 **为什么必须多路合并、而不是只放 k8s Event**：三类信息在三个地方，缺一类就讲不清因果——
 k8s Event 会说 `FailedScheduling`（为什么没起来），PodGroup condition 会说 `Unschedulable: 配额不够`
 （调度器自己的判断），`console-diff` 才能抓到**没有 Event 的变化**（例如队列 allocated 从 6 掉到 3、
-Kueue Workload 从 admitted 变回 pending）。而 `console-action` 是唯一能回答"这次置顶是谁干的"的来源：
-不标出来，用户会以为是集群自己变化的。
+Kueue Workload 从 admitted 变回 pending）。
 
 **为什么每条都带 source、为什么按时间倒序**：source 是为了让用户分清"这是集群说的（可信）"和
 "这是控制台推出来的（可能不准）"，不把推断伪装成事实；倒序是因为运维看时间线永远只关心最近发生了什么，
 最早的记录价值最低。早期版本用头插，结果 16:15 排在 17:36 前面，等于把因果讲反了。
+
+### 7.1 操作记录不在这条时间线上（后续修正）
+
+早期还有一个 `console-action` 源，把控制台的写操作也塞进事件流。结果是**一次冻结出现两条事件**：
+`handleQueueState` patch 完 `stopPolicy` 当场记一条 `console-action`，下一轮快照 `diff` 又看到
+`state` 从 `Open` 变 `Closed`，再记一条 `console-diff`——相差一个刷新周期，页面上看着像点了两下，
+或者像"解冻又冻回去"。
+
+现在的划分：
+
+| | 调度事件（`/api/events`、原型「调度事件」页） | 操作记录（`/api/audit`、`/audit.html`） |
+|---|---|---|
+| 回答 | 集群发生了**什么**、为什么 | **谁**在控制台上做了什么 |
+| 来源 | `console-diff` / `k8s-event` / `volcano-condition` / `kueue-status` | 写接口自己记（`audit.go`） |
+| 一次冻结 | 1 条（状态 Open → Closed） | 1 条（谁点的、目标 `queue/dept-a`、结果 ok） |
+| 存储 | 内存环形缓冲 400 条 | 内存环形缓冲 500 条 + `/var/log/gpu-console-audit.log`（JSON Lines） |
+
+操作记录用 JSON Lines 落盘是刻意的：一行一条，`tail`、`grep`、`jq`、`logrotate` 都不用额外适配；
+详情字段是**纯文本**（`plainText()` 去掉 `<b>` 之类标签），因为事件流要渲染 HTML、审计日志不该带标签。
+入口在侧栏「操作记录」（由 `live.js` 运行时 append，`index.html` 一个字不改）。
 
 时间统一走 `eventTime()`：`lastTimestamp → firstTimestamp → eventTime → creationTimestamp` 依次取第一个
 非零值。早期版本直接格式化 `lastTimestamp`，k8s 里时有时无，于是时间线出现 `1/1/1 08:05:43` 这种
