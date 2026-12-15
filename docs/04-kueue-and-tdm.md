@@ -294,13 +294,46 @@ Volcano 影子队列不设 `capability`，也**不参与**上述任何读数；�
    时会自动继承 Pod 优先级，Volcano 读同一个字段 —— 两边天然一致，不需要维护两份数字。
 2. **队列权重只在一处配**：公平性交给 Kueue 的 cohort（或 Volcano 的 `weight`），**不要两边都配**，
    否则同一份"公平"被算两遍。
-3. **抢占只在一处裁决**：本项目给每个 ClusterQueue 开了 `preemption.withinClusterQueue=LowerPriority`
-   与 `borrowWithinCohort/reclaimWithinCohort=LowerPriority`——**准入侧的抢占由 Kueue 判**（确定该不该
-   把额度从低优先级 Workload 手里要回来）；Volcano 侧不再额外开 `preempt` 去抢同队列同优先级的 Pod
-   （v1.12 的 `preempt` 没有优先级资格门槛，实测会同优先级互抢，把 4 跑 4 卡的作业拖死）。
+3. **抢占只在一处裁决**：本项目给每个 ClusterQueue 开了 `preemption.withinClusterQueue=LowerPriority`，
+   `reclaimWithinCohort=Any`（跨队列回收，见 §5.1），`borrowWithinCohort.policy=LowerPriority`——**准入侧的
+   抢占由 Kueue 判**（确定该不该把额度从别的 Workload 手里要回来）；Volcano 侧不再额外开 `preempt` 去抢
+   同队列同优先级的 Pod（v1.12 的 `preempt` 没有优先级资格门槛，实测会同优先级互抢，把 4 跑 4 卡的作业拖死）。
    换言之：**"谁该让出配额"由 Kueue 决定，"让出后 Pod 落哪张卡"由 Volcano 决定**。
 4. **冲突可观测**：控制台把 `Workload.Priority` 与 `PodGroup.priority` 并列展示，两者不一致时直接标红——
    这类不一致是配置错误，不应该被"平均"掉。
+
+### 5.1 为什么 `reclaimWithinCohort` 是 `Any` 而不是 `LowerPriority`
+
+实测现场（2026-12-15）：dept-a 借满 `24/24`（`borrowed=16`），dept-b 自己 `nominalQuota=4` 且用量 0，
+但作业 `trrain-test-b`（priority 0、4 卡）一直 `WaitingForQuota: insufficient unused quota ... 4 more needed`。
+
+原因是准入的可用量按 **cohort 路径取最小值**，不是只看本队列：
+
+```
+available(cq-dept-b) = min(nominal 4 − used 0, cohort 24 − cohortUsed 24) = 0
+```
+
+`nominalQuota` 是"份额"，不是预留的卡。dept-a 的 `borrowingLimit` 没设（不限），把整个 cohort 借空了。
+
+而 `LowerPriority` 的回收需要**严格更低优先级**的受害者：抢方 priority=0，dept-a 在跑的是 0/0/1/2，
+没有更低的 → 回收永不成立，日志里只有 `WaitingForQuota`。
+
+改成 `Any` 之后同一实验（把 4 个 CQ 都改成 `Any`，等 6 秒）：
+
+```
+job-trrain-test-2 (dept-a, 8 卡) → REASON=WaitingForQuota   ← 被踢
+job-trrain-test-b (dept-b, 4 卡) → QuotaReserved → Admitted
+cq-dept-a GPU 24→16 borrowed 16→8；cq-dept-b GPU 0→4
+```
+
+Kueue 日志原文：`Preempted ... due to reclamation within the cohort; preemptor path: /gpu-cohort/cq-dept-b;
+preemptee path: /gpu-cohort/cq-dept-a`，随后 `Admitted by ClusterQueue cq-dept-b`（排队 12766s 后放行）。
+
+代价要讲清楚：`Any` 意味着**同优先级也会互相回收**——一个部门提交新作业，可能把另一部门正在跑的
+同优先级作业踢回队列（受害者会重新排队，`Job` 被 `Stopped`、Pod 全部删除）。所以它回答的是"配额是保障
+还是先到先得"这个业务问题；本项目选"保障"。如果不想这么激进，两条替代路线：给 borrower 设
+`borrowingLimit`（从根上不让一个队列借空 cohort），或给新建作业默认带一点优先级让 `LowerPriority`
+能立起来。
 
 ## 6. 队列冻结只拦准入，不拦提交
 

@@ -69,8 +69,9 @@
    （等卡，不是等配额），单列只会让状态机多一个语义重叠的分支；要让用户看出差别，靠 `evidence`
    里的「集群空闲 N 张 / 整组需要 M 张」这行字，而不是再加一个 code。
 4. 本项目不设第二层保底（`spec.guarantee`）：配额就是 Kueue `nominalQuota` 一个数字（Volcano 的
-   capability 与之同值，只作落地上限），`Σnominal = 22 ≤ 24` 已经保证平台始终有 2 卡可用，
-   回收侧由 `reclaimable: true` + cohort 的 `reclaimWithinCohort=LowerPriority` 兜住。
+   capability 与之同值，只作落地上限）。四个部门 8/4/8/4，`Σnominal = 24` 正好等于集群总卡，
+   **没有平台级余量**——所以"我 4 张配额却排不上队"只能靠 cohort 回收来解：`reclaimWithinCohort=Any`
+   （见 `docs/04` §5.1）。`reclaimable: true` 只影响 Volcano 落地侧的抢占，管不到准入。
    硬要再叠一层保底，只会多出"配额 4 保底 2 到底能跑几个"这类问题。
 
 ## 6. 原型元素 × 实现对照（页面级，评审可逐行打勾）

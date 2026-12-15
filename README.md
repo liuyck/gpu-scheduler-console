@@ -70,7 +70,7 @@ Scheduler/                  原始作业包（index.html + README.md），只读
 |---|---|---|---|
 | A | ≥2 工作节点、加速卡、任务真跑、数量不漂移 | kind 3 worker + `deploy/fake-gpu`（device plugin 注册 8 卡/节点） | `demo.sh a` |
 | B | 业务负载由 Volcano 而非默认调度器调度 | 所有作业 `schedulerName: volcano`，Pod 由 PodGroup 承载 gang | `demo.sh b` |
-| C | 4 队列 8/4/6/4，超额由 Kueue 准入拦（`nominalQuota`） | `deploy/kueue/10-resource-flavor-and-cq.yaml` + `deploy/queues.yaml` | `demo.sh c` |
+| C | 4 队列 8/4/8/4（Σ=24 顶满总卡），超额由 Kueue 准入拦（`nominalQuota`） | `deploy/kueue/10-resource-flavor-and-cq.yaml` + `deploy/queues.yaml` | `demo.sh c` |
 | D | 借用与回收完整往返 | `demo/06-d-borrow-base.yaml`（借满 24 卡）→ `demo/07-reclaim.yaml`（触发 reclaim） | `demo.sh d` |
 | E | minMember=4 仅 2 卡空闲时全 Pending | `demo/09-fill-22.yaml` + `demo/03-gang-pending.yaml` | `demo.sh e` |
 | F | 4 类排队原因区分 | `backend/reason.go` + 控制台任务「任务详情」弹窗（附证据） | `demo.sh f` |
