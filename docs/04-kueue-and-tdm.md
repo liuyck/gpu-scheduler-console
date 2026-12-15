@@ -342,10 +342,16 @@ Job 创建成功并保持 `Suspended`，Workload 立刻生成，`QuotaReserved` 
 | `Job.spec.template.spec.priorityClassName` | **不可变**。`batch/v1` 的 `spec.template` 被服务端锁死，patch 直接回 `field is immutable`，而且它只影响"以后新建的 Pod/Workload" |
 | `Workload.spec.priority` | ✅ **真正生效的那一层**。可 patch，改完同一轮准入就按新优先级比；提高排队作业的优先级会立刻触发 `withinClusterQueue=LowerPriority` 抢占 |
 
-所以现在的实现是两层：
+所以现在的实现分两种入口：
 
-1. `Workload.spec.priority`（数值，来自 `PriorityClass`）—— 决定准入顺序与抢占谁；
-2. `PodGroup.spec.priorityClassName` —— 留给 Volcano 自己的 gang 排序。
+- **「置顶」按钮**：只写 `Workload.spec.priority`，值 = **全集群所有任务里最大的优先级 + 1**（实时读，不用 2 秒快照）。
+  不是写死的 100000——固定一个大数，第二次置顶就没法表示"A 先置顶、B 后来居上"，而且一次置顶就把后面全压死。
+  实测连点两次：`0 + 1 = 1`，再点 `1 + 1 = 2`。
+  PodGroup 这一层**故意不动**：PodGroup 只认 `priorityClassName`，而 `PriorityClass.value` 是**不可变**的
+  （`value: Forbidden: may not be changed in an update`），没法用一个 class 承载会变的数字；
+  每次置顶新建 `gpu-top-N` 又会攒一堆垃圾 class。准入本来就是 Kueue 说了算，这层不参与。
+- **指定档位**（`priorityClass=gpu-high/low/normal`）：沿用 `PriorityClass` 的值，同时写 `Workload.spec.priority`
+  与 `PodGroup.spec.priorityClassName`（让 Volcano 的 gang 排序也一致）。
 
 置顶的副作用要说在前面：实测把 8 卡作业的 Workload 优先级从 0 提到 1000 之后，
 Kueue 在十几秒内就把同队列里 8 卡、优先级 0 的作业驱逐了（Pod Terminating → Job 回到 Suspended），

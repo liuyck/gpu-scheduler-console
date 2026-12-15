@@ -574,6 +574,10 @@ func (a *App) handlePriority(w http.ResponseWriter, r *http.Request) {
 	body := struct {
 		PriorityClass string `json:"priorityClass"`
 		Priority      int64  `json:"priority"`
+		// Mode=top 是「置顶」：不指定固定档位，而是取**全集群所有任务里最大的优先级 + 1**。
+		// 固定写 100000 太粗暴——一次置顶就把后面的所有置顶都压死，也没法表示
+		// 「A 置顶、B 后来居上」这种先后关系。
+		Mode string `json:"mode"`
 	}{}
 	// 只有真正解出字段时才套默认值：早期版本把默认值写在结构体初始化里，
 	// 客户端显式传 "priorityClass": "" 会把默认值覆盖成空串，事件里就出现
@@ -582,17 +586,41 @@ func (a *App) handlePriority(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体必须是 JSON"})
 		return
 	}
-	if body.PriorityClass == "" && body.Priority == 0 {
-		body.PriorityClass = "gpu-urgent"
+	if body.Mode == "" && body.PriorityClass == "" && body.Priority == 0 {
+		body.Mode = "top"
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
+	topBase := int64(-1) // 计算 max+1 时的基准（-1 表示这次没走 top 模式）
+	if body.Mode == "top" {
+		// 基准取「全集群所有 Workload 的优先级最大值」，不限队列、也不排除正在被改的这个作业：
+		// max 里排除它自己，重复置顶同一个作业就会原地不动（看起来像没生效）。
+		// 必须**实时读**而不是用快照：快照 2 秒一刷，连点两次置顶会读到同一个旧 max。
+		maxP, err := a.maxWorkloadPriority(ctx)
+		if err != nil {
+			// 读不到就退回快照口径，至少不会卡住整个操作
+			maxP = int64(0)
+			for _, wl := range s.Workloads {
+				if wl.Priority > maxP {
+					maxP = wl.Priority
+				}
+			}
+		}
+		topBase = maxP
+		body.Priority = maxP + 1
+		// 置顶只写 Workload 的数字优先级，**不动 PodGroup 的 class**。
+		// 原因：PodGroup 只认 priorityClassName，而 PriorityClass 的 value 是**不可变**的
+		// （实测 "value: Forbidden: may not be changed in an update"），
+		// 想用一个随 max 变化的 gpu-top 承载这个数字根本改不动；给每次置顶新建一个
+		// gpu-top-N 又会攒一堆垃圾 class。准入是 Kueue 说了算，PodGroup 这层不参与。
+	}
+
 	// 优先级必须以 **PriorityClass 的值** 为准，不能给 priority 填一个写死的默认值。
 	// 早前这里是「body.Priority == 0 就填 100000」，后果是降级请求（只传 gpu-normal）把 PodGroup
 	// 又打回 100000，界面上写着「已改回 gpu-normal」，实际生效的还是最高优先级——不可逆。
-	if body.PriorityClass != "" {
+	if body.Mode != "top" && body.PriorityClass != "" {
 		v, err := a.priorityClassValue(ctx, body.PriorityClass)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
@@ -667,7 +695,11 @@ func (a *App) handlePriority(w http.ResponseWriter, r *http.Request) {
 		// 字段被静默丢弃，读回永远是空，这也是早前「改了 PodGroup 却没反应」的一部分原因）。
 		// 所以这一层只写 priorityClassName，数值优先级由它引用的 PriorityClass 决定。
 		if body.PriorityClass == "" {
-			pending = "PodGroup 只认 priorityClassName，本次只传了数值优先级，PodGroup 这层没动"
+			if body.Mode == "top" {
+				pending = "置顶只改 Kueue 的 Workload 优先级；PodGroup 的 class 保持原样（PriorityClass 的 value 不可变，改不了成动态数字）"
+			} else {
+				pending = "PodGroup 只认 priorityClassName，本次只传了数值优先级，PodGroup 这层没动"
+			}
 		} else {
 			_, err := a.cluster.dyn.Resource(gvrPodGroup).Namespace(ns).Patch(ctx, job.PodGroup,
 				types.MergePatchType,
@@ -696,6 +728,11 @@ func (a *App) handlePriority(w http.ResponseWriter, r *http.Request) {
 	}
 
 	msg := fmt.Sprintf("<b>%s</b> 优先级改为 %s（%d）", name, body.PriorityClass, body.Priority)
+	if body.Mode == "top" {
+		// 置顶不是"改成一个固定大数"，是"比所有人高一点点"：把基准写清楚，
+		// 否则用户看到 1000 / 1001 这种数字会以为坏了。
+		msg = fmt.Sprintf("<b>%s</b> 置顶：优先级取全集群最高（%d）+ 1 = <b>%d</b>", name, topBase, body.Priority)
+	}
 	if body.PriorityClass == "" {
 		msg = fmt.Sprintf("<b>%s</b> 优先级改为 %d", name, body.Priority)
 	}
@@ -724,6 +761,12 @@ func (a *App) handlePriority(w http.ResponseWriter, r *http.Request) {
 	diag["freeCards"] = free
 	diag["gapCards"] = gap
 	diag["preemptableVictims"] = victims
+	if body.Mode == "top" {
+		diag["mode"] = "top"
+		diag["priorityBase"] = topBase
+		diag["priority"] = body.Priority
+		diag["priorityClass"] = body.PriorityClass
+	}
 	switch {
 	case job.Running >= minMember && minMember > 0:
 		diag["effect"] = "作业已在运行，置顶只影响后续同队列作业的排队顺序（已经在跑的 Pod 不会因为改优先级被踢）"
@@ -1240,6 +1283,22 @@ func (a *App) priorityClassValue(ctx context.Context, name string) (int64, error
 		return 0, err
 	}
 	return int64(pc.Value), nil
+}
+
+// maxWorkloadPriority 实时读全集群（所有 namespace、所有队列）Workload 的优先级最大值。
+// 「置顶 = 最高 + 1」要的是当下的真实值，读快照会读到 2 秒前的旧数。
+func (a *App) maxWorkloadPriority(ctx context.Context) (int64, error) {
+	list, err := a.cluster.dyn.Resource(gvrWorkloadCandidates[0]).Namespace("").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return 0, err
+	}
+	maxP := int64(0)
+	for _, item := range list.Items {
+		if p := nestedInt64(item.Object, "spec", "priority"); p > maxP {
+			maxP = p
+		}
+	}
+	return maxP, nil
 }
 
 // priorityLabel 给事件文案用：没指定优先级时说清"不设优先级（FIFO）"，

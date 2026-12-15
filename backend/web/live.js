@@ -349,11 +349,14 @@
   function bump(name) {
     var j = findJob(name);
     if (!j) return;
-    if (!confirm('把 ' + name + ' 的优先级提升到 gpu-urgent（100000）并允许抢占？')) return;
-    api('POST', '/api/jobs/' + encodeURIComponent(j.ns) + '/' + encodeURIComponent(name) + '/priority', { priorityClass: 'gpu-urgent' })
+    if (!confirm('把 ' + name + ' 置顶？\n优先级取「当前全集群最高 + 1」，高于所有队列里的任务，可触发抢占。')) return;
+    api('POST', '/api/jobs/' + encodeURIComponent(j.ns) + '/' + encodeURIComponent(name) + '/priority', { mode: 'top' })
       .then(function (r) {
-        var d = r && r.diagnosis;
-        window.alert(name + ' 已置顶。' + (d ? '\n缺口 ' + (d.gap || 0) + ' 张 · 同队列可抢占 ' + (d.preemptableSameQueue || 0) + ' 张 · 跨队列可回收 ' + (d.reclaimableOther || 0) + ' 张' : ''));
+        var d = (r && r.diagnosis) || {};
+        var head = name + ' 已置顶：优先级 ' + (d.priorityBase === undefined ? '?' : d.priorityBase) +
+          ' + 1 = ' + (d.priority === undefined ? '?' : d.priority);
+        window.alert(head + '\n缺口 ' + (d.gapCards || 0) + ' 张 · 同队列可抢占 ' + (d.preemptableCards || 0) +
+          ' 张 · 跨队列可回收 ' + (d.reclaimableCards || 0) + ' 张');
         refresh(true);
       })
       .catch(function (e) { fail(e.message); });

@@ -29,6 +29,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -1619,15 +1620,13 @@ func TestFrozenQueueStillAcceptsSubmit(t *testing.T) {
 // 置顶必须打到 Kueue 的 Workload.spec.priority（准入与抢占真正比较的值），
 // 并同步 Volcano PodGroup。只改 PodGroup 的话 Workload 仍是 0，
 // Kueue 照旧按 FIFO 排、也不触发抢占——实测就是这样「点了没反应」。
+//
+// 另外置顶的数值不是写死的 100000，而是「全集群当前最高优先级 + 1」：
+// 固定写一个大数，第二次置顶就没法表示"谁更靠前"，而且一置顶就把后面的全部压死。
 func TestPriorityPatchesWorkload(t *testing.T) {
 	w := newWorld(t)
 	w.addKueueJob(t)
 	c := w.build(t)
-	if _, err := c.cs.SchedulingV1().PriorityClasses().Create(context.Background(), &schedulingv1.PriorityClass{
-		ObjectMeta: metav1.ObjectMeta{Name: "gpu-urgent"}, Value: 100000,
-	}, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
 	// Job 模板不该被碰（batch/v1 的 spec.template 不可变，服务端会拒）。
 	// 这里放一份"旧值"模板，确认置顶之后它原样不动，而不是被静默改写。
 	if _, err := c.dyn.Resource(gvrBatchJob).Namespace("gpu-pool").Create(context.Background(),
@@ -1649,28 +1648,54 @@ func TestPriorityPatchesWorkload(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	resp, err := http.Post(srv.URL+"/api/jobs/gpu-pool/kueue-infer-4p/priority",
-		"application/json", strings.NewReader(`{"priorityClass":"gpu-urgent"}`))
-	if err != nil {
-		t.Fatalf("POST priority: %v", err)
+	top := func() (int, []string) {
+		resp, err := http.Post(srv.URL+"/api/jobs/gpu-pool/kueue-infer-4p/priority",
+			"application/json", strings.NewReader(`{"mode":"top"}`))
+		if err != nil {
+			t.Fatalf("POST priority: %v", err)
+		}
+		defer resp.Body.Close()
+		var out struct {
+			Applied []string `json:"applied"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out.Applied
 	}
-	defer resp.Body.Close()
-	var out struct {
-		Applied []string `json:"applied"`
-	}
-	_ = json.NewDecoder(resp.Body).Decode(&out)
-	if resp.StatusCode != 200 {
-		t.Fatalf("置顶应 200，实际 %d（%v）", resp.StatusCode, out)
+	wlPrio := func() int64 {
+		wl, err := c.dyn.Resource(gvrWorkloadCandidates[0]).Namespace("gpu-pool").
+			Get(context.Background(), "job-kueue-infer-4p-abc", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return nestedInt64(wl.Object, "spec", "priority")
 	}
 
-	// Workload 的优先级必须被改掉
-	wl, err := c.dyn.Resource(gvrWorkloadCandidates[0]).Namespace("gpu-pool").
-		Get(context.Background(), "job-kueue-infer-4p-abc", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
+	// 夹具里所有 Workload 优先级都是 0 → 第一次置顶应得 0 + 1 = 1
+	if code, applied := top(); code != 200 {
+		t.Fatalf("置顶应 200，实际 %d（%v）", code, applied)
 	}
-	if p := nestedInt64(wl.Object, "spec", "priority"); p != 100000 {
-		t.Fatalf("Workload.spec.priority 应为 100000（gpu-urgent），实际 %d；applied=%v", p, out.Applied)
+	if p := wlPrio(); p != 1 {
+		t.Fatalf("第一次置顶 Workload.spec.priority 应为 max(0)+1=1，实际 %d", p)
+	}
+	// 再置顶一次：此时全集群最高已经是 1，应得 2（而不是原地不动）
+	if code, applied := top(); code != 200 {
+		t.Fatalf("再次置顶应 200，实际 %d（%v）", code, applied)
+	}
+	if p := wlPrio(); p != 2 {
+		t.Fatalf("再次置顶 Workload.spec.priority 应为 2，实际 %d", p)
+	}
+	// 承载这个动态值的 PriorityClass 并不存在：置顶只写 Workload 的数字优先级，
+	// PodGroup 的 class 保持原样（PriorityClass.value 不可变，没法承载动态数字）。
+	if _, err := c.cs.SchedulingV1().PriorityClasses().Get(context.Background(), "gpu-top", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("不该创建 gpu-top PriorityClass，实际 err=%v", err)
+	}
+	pg, err := c.dyn.Resource(gvrPodGroup).Namespace("gpu-pool").Get(context.Background(), "kueue-infer-4p", metav1.GetOptions{})
+	if err == nil {
+		if cls, _, _ := unstructured.NestedString(pg.Object, "spec", "priorityClassName"); cls != "" {
+			t.Fatalf("置顶不该改 PodGroup 的 priorityClassName，实际 %q", cls)
+		}
+	} else if !apierrors.IsNotFound(err) {
+		t.Fatal(err)
 	}
 
 	// Job 模板不可变，置顶不该去动它（真集群会回 field is immutable）
@@ -1687,8 +1712,8 @@ func TestPriorityPatchesWorkload(t *testing.T) {
 	s := mustSnapshot(t, a)
 	views := a.jobViews(s, map[string]reasonResult{})
 	for _, v := range views {
-		if v.Name == "kueue-infer-4p" && v.Priority != 100000 {
-			t.Fatalf("页面优先级应为 100000，实际 %d", v.Priority)
+		if v.Name == "kueue-infer-4p" && v.Priority != 2 {
+			t.Fatalf("页面优先级应为 2，实际 %d", v.Priority)
 		}
 	}
 }
