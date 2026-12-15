@@ -66,6 +66,7 @@
     window.renderQueues();
     window.renderJobs();
     patchJobButtons();
+    paintJustSubmitted();
     window.renderNodes();
     window.renderTimeline('overviewTimeline', window.EVENTS, 8);
     window.renderTimeline('eventTimeline', window.EVENTS);
@@ -402,7 +403,16 @@
         // 超额不再拒绝、也不弹窗提示：作业照常创建，会排队与否由调度器决定，
         // 页面上队列条的 queued 和事件时间线里那条 warn 记录足够说明情况。
         window.closeModal();
+        // 后端在返回 200 之前已经重扫过快照，这一次 refresh 就该拿到新作业；
+        // 再兜一个 700ms 的短补刷（最多 4 次），避免快照还没跟上时用户以为「没刷新」。
+        markJustSubmitted(v.name);
+        revealSubmitted(v);
         refresh(true);
+        var tries = 0;
+        var timer = setInterval(function () {
+          if (jobRowExists(v.name) || ++tries > 4) { clearInterval(timer); return; }
+          refresh(true);
+        }, 700);
       }).catch(function (e) { btn.disabled = false; fail(e.message); });
     });
   }
@@ -417,6 +427,46 @@
     a.download = 'events-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json';
     a.click();
     URL.revokeObjectURL(a.href);
+  }
+
+  /* ---------- 4.5 提交后的「看得见」处理 ---------- */
+
+  // 刚提交的任务在任务列表里高亮几秒。行是每次轮询整体重画的，
+  // 所以高亮不能只加一次，得在 apply() 里按名字重贴（见 markJustSubmitted）。
+  var justSubmitted = { name: '', until: 0 };
+
+  function markJustSubmitted(name) {
+    justSubmitted.name = name;
+    justSubmitted.until = Date.now() + 10000;
+  }
+
+  function paintJustSubmitted() {
+    if (!justSubmitted.name || Date.now() > justSubmitted.until) return;
+    $$('#jobRows tr').forEach(function (tr) {
+      var td = tr.querySelector('td.name');
+      if (td && td.textContent.trim() === justSubmitted.name) {
+        tr.style.outline = '2px solid var(--primary)';
+        tr.style.outlineOffset = '-2px';
+        tr.style.background = 'var(--primary-light)';
+      }
+    });
+  }
+
+  function jobRowExists(name) {
+    return $$('#jobRows tr').some(function (tr) {
+      var td = tr.querySelector('td.name');
+      return td && td.textContent.trim() === name;
+    });
+  }
+
+  // 任务列表上有三个筛选（队列 / 状态 / 关键字）。提交完如果它们恰好把新任务挡住，
+  // 页面看起来就是「没刷新」——这里只清掉会挡住这一个任务的条件，不动其他情况。
+  function revealSubmitted(v) {
+    var fq = $('#fQueue'), fs = $('#fState'), fk = $('#fKw');
+    if (fq && fq.value && fq.value !== v.queue) fq.value = '';
+    // 新任务会先 Pending（等准入），选着「运行中」就看不见它
+    if (fs && fs.value && fs.value !== 'Pending') fs.value = '';
+    if (fk && fk.value && v.name.toLowerCase().indexOf(fk.value.trim().toLowerCase()) < 0) fk.value = '';
   }
 
   /* ---------- 5. 轮询 ---------- */

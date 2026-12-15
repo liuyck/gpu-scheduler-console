@@ -1999,3 +1999,53 @@ func TestFrozenReasonFromWorkloadCondition(t *testing.T) {
 		t.Fatalf("配额不足的 detail 应引用 Kueue 原文，实际 %q", res2.Detail)
 	}
 }
+
+// 提交任务之后，页面必须能马上看到它。
+// 老实现只依赖「每 interval 秒一次的后台快照 + 每 3 秒一次的页面轮询」，
+// 最坏要 5 秒才出现，用户以为页面没刷新、直接手动 reload。
+// 现在 handleSubmitJob 在返回 200 之前同步重扫一次，所以这里**不做任何额外快照**，
+// 紧接着 GET /api/web 就应该有新作业。
+func TestSubmitVisibleInWebSnapshotImmediately(t *testing.T) {
+	w := newWorld(t)
+	c := w.build(t)
+	a := newApp(c)
+	mustSnapshot(t, a)
+	mux, err := routes(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/api/jobs", "application/json",
+		strings.NewReader(`{"name":"refresh-now","queue":"dept-b","replicas":1,"gpuPerPod":1,"minAvailable":1,"duration":30}`))
+	if err != nil {
+		t.Fatalf("POST /api/jobs: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("提交应 200，实际 %d", resp.StatusCode)
+	}
+
+	// 注意：没有 mustSnapshot(t, a)——要验证的就是「提交自己会刷新」
+	web, err := http.Get(srv.URL + "/api/web")
+	if err != nil {
+		t.Fatalf("GET /api/web: %v", err)
+	}
+	defer web.Body.Close()
+	var body struct {
+		Jobs []struct {
+			Name  string `json:"name"`
+			Queue string `json:"queue"`
+		} `json:"jobs"`
+	}
+	if err := json.NewDecoder(web.Body).Decode(&body); err != nil {
+		t.Fatalf("解析 /api/web: %v", err)
+	}
+	for _, j := range body.Jobs {
+		if j.Name == "refresh-now" && j.Queue == "dept-b" {
+			return
+		}
+	}
+	t.Fatalf("提交后 /api/web 立刻读不到新作业 refresh-now（jobs=%d 条）", len(body.Jobs))
+}

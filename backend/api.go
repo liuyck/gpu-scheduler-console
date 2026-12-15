@@ -48,10 +48,31 @@ type App struct {
 	snap    *snapshot
 	reasons map[string]reasonResult
 	lastErr string
+
+	// kick 让写接口能在提交/冻结/置顶之后立刻触发一次重扫，而不是等下一个 tick。
+	// 不这么做的话，最坏要等「快照间隔 + 页面轮询间隔」才在页面上看见新任务（实测可达 5 秒），
+	// 用户会以为页面没刷新、直接手动 reload。
+	kick chan struct{}
+
+	// refreshMu 把重扫串行化：后台 tick、kick、写接口里的同步重扫会撞在一起，
+	// 而 diff 是「跟上一次快照比」，并发跑会把同一个变化记成两条事件。
+	refreshMu sync.Mutex
 }
 
 func newApp(c *cluster) *App {
-	return &App{cluster: c, events: newEventStore(), audit: newAuditLog(""), reasons: map[string]reasonResult{}, docsRoot: "."}
+	return &App{
+		cluster: c, events: newEventStore(), audit: newAuditLog(""),
+		reasons: map[string]reasonResult{}, docsRoot: ".",
+		kick: make(chan struct{}, 1),
+	}
+}
+
+// kickSnapshot 请求后台立刻重扫一次。已有排队的请求就合并，不堆积。
+func (a *App) kickSnapshot() {
+	select {
+	case a.kick <- struct{}{}:
+	default:
+	}
 }
 
 // handleAudit 操作记录页的数据源。和 /api/events 分开：这里只回答「谁干了什么」。
@@ -81,11 +102,16 @@ func (a *App) run(ctx context.Context, interval time.Duration) {
 			return
 		case <-t.C:
 			a.refresh(ctx)
+		case <-a.kick:
+			a.refresh(ctx)
 		}
 	}
 }
 
 func (a *App) refresh(ctx context.Context) {
+	a.refreshMu.Lock()
+	defer a.refreshMu.Unlock()
+
 	s, err := a.cluster.snapshot(ctx)
 	if err != nil {
 		a.mu.Lock()
@@ -853,6 +879,7 @@ func (a *App) handlePriority(w http.ResponseWriter, r *http.Request) {
 	// 那些才是时间线上的事实，两者不再混在一处。
 	a.audit.add(AuditEntry{Action: "priority", Target: "job/" + ns + "/" + name, Result: "ok",
 		Detail: msg, Note: "写 Kueue Workload.spec.priority（+PodGroup class）；applied=" + strings.Join(actions, ", ")})
+	a.kickSnapshot()
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "applied": actions, "note": pending, "diagnosis": diag})
 }
 
@@ -977,6 +1004,7 @@ func (a *App) handleEvict(w http.ResponseWriter, r *http.Request) {
 	a.audit.add(AuditEntry{Action: "evict", Target: "job/" + ns + "/" + name, Result: "ok",
 		Detail: fmt.Sprintf("%s（%s）被手动驱逐，删除 %d 个 Pod", name, job.Kind, deleted),
 		Note:   "batch Job 已置 suspend，配额随 Workload 退出准入一并释放，恢复要重新放行"})
+	a.kickSnapshot()
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "deleted": deleted})
 }
 
@@ -1076,6 +1104,7 @@ func (a *App) handleQueueState(w http.ResponseWriter, r *http.Request) {
 	}
 	a.audit.add(AuditEntry{Action: action, Target: "queue/" + name, Result: "ok",
 		Detail: msg, Note: "目标：ClusterQueue." + cqName(name) + ".spec.stopPolicy"})
+	a.kickSnapshot()
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "state": state})
 }
 
@@ -1169,6 +1198,7 @@ func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 		Detail: fmt.Sprintf("新建队列 %s：配额 %d 张（Kueue %s.nominalQuota 是唯一配额来源），Volcano Queue 只做落地影子、不设上限",
 			body.Name, body.Capability, cqName(body.Name)),
 		Note: fmt.Sprintf("队列本体 %s + 命名空间入口 %s/%s，影子对象 Volcano Queue %s", cqName(body.Name), body.Namespace, lqName(body.Name), body.Name)})
+	a.kickSnapshot()
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "name": body.Name,
 		"clusterQueue": cqName(body.Name), "localQueue": lqName(body.Name)})
 }
@@ -1302,6 +1332,7 @@ func (a *App) handleQueueCapability(w http.ResponseWriter, r *http.Request) {
 		name, cur.Capability, *body.Capability, cqName(name))
 	a.audit.add(AuditEntry{Action: "quota", Target: "queue/" + name, Result: "ok",
 		Detail: msg, Note: "准入边界立即生效（新作业进不来），已在跑的 Pod 不会被驱逐"})
+	a.kickSnapshot()
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
 }
 
@@ -1666,6 +1697,9 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	a.audit.add(AuditEntry{Action: "submit", Target: "job/" + body.Namespace + "/" + body.Name, Result: submitResult,
 		Detail: submitDetail, Note: strings.Join(submitNotes, "；")})
 	out := map[string]interface{}{"ok": true, "name": body.Name, "namespace": body.Namespace}
+	// 先让后台重扫一次，再返回：前端拿到 200 紧接着 GET /api/web 就能看见这个作业，
+	// 不用等下一个快照 tick（否则页面看起来像「没刷新」）。
+	a.refresh(ctx)
 	if quotaNote != "" {
 		out["warning"] = quotaNote
 		out["queued"] = true
