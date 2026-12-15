@@ -79,6 +79,18 @@ type webEvent struct {
 	Meta string `json:"meta"`
 }
 
+// isDistroName 判断 instance-type 标签是不是发行版名字（k3s / kind / minikube / k3d），
+// 这类值只说明"用什么装的集群"，不是硬件型号，不能当机型显示。
+func isDistroName(v string) bool {
+	s := strings.ToLower(v)
+	for _, p := range []string{"k3s", "k3d", "kind", "minikube", "microk8s", "eks", "kubeadm"} {
+		if strings.Contains(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) handleWeb(w http.ResponseWriter, r *http.Request) {
 	s, reasons, errMsg := a.current()
 	if s == nil {
@@ -89,9 +101,23 @@ func (a *App) handleWeb(w http.ResponseWriter, r *http.Request) {
 	jobs := a.jobViews(s, reasons)
 	nodes := a.nodeViews(s)
 
-	var kpi webKPI
-	kpi.Nodes = len(nodes)
+	// 卡池只算 Ready 节点。换主机名、重装 k3s 之后，集群里会留下 NotReady 的**旧节点对象**
+	// （Node 名字不可改，重新注册就是新建一个对象，老的不会自己消失）。它们没有 kubelet、
+	// 永远不会有 Pod，但 capacity 里那 8 张卡还在——算进总量就会出现「3 台各 8 卡的集群
+	// 显示 48 张卡、6 台节点」，卡位页也跟着多出 3 张永远空着的卡片。
+	liveNodes := make([]apiNode, 0, len(nodes))
+	var notReady []string
 	for _, n := range nodes {
+		if n.Ready {
+			liveNodes = append(liveNodes, n)
+			continue
+		}
+		notReady = append(notReady, n.Name)
+	}
+
+	var kpi webKPI
+	kpi.Nodes = len(liveNodes)
+	for _, n := range liveNodes {
 		kpi.GPU += n.GPU
 		kpi.Used += n.Used
 		if int(n.GPU) > kpi.CardsPerNod {
@@ -149,19 +175,27 @@ func (a *App) handleWeb(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	outN := make([]webNode, 0, len(nodes))
-	for _, n := range nodes {
+	outN := make([]webNode, 0, len(liveNodes))
+	for _, n := range liveNodes {
 		// 节点型号：实例类型 + 卡型都来自真实节点 label。
 		// 不能再优先取 node.kubernetes.io/instance-type——在 k3s 上它是 "k3s"（系统类型），
 		// 会被当成机型显示成「k3s」，等于拿集群发行版冒充硬件型号。
 		model := n.Labels["instance-type"]
 		if model == "" {
-			model = n.Labels["node.kubernetes.io/instance-type"]
+			// node.kubernetes.io/instance-type 在 k3s/kind/minikube 上是**发行版**名字，
+			// 拿它当硬件型号会出现「机型 = k3s」。换主机名后节点重注册，标签只剩这一个，
+			// 这条分支就会把型号列刷成 k3s，所以发行版名字要跳过。
+			if inst := n.Labels["node.kubernetes.io/instance-type"]; inst != "" && !isDistroName(inst) {
+				model = inst
+			}
+		}
+		if model == "" {
+			model = n.Labels["gpu-type"]
 		}
 		if model == "" {
 			model = "GPU 节点"
 		}
-		if g := n.Labels["gpu-type"]; g != "" {
+		if g := n.Labels["gpu-type"]; g != "" && !strings.Contains(model, g) {
 			model += " · gpu-type=" + g
 		}
 		slots := make([]string, 0, len(n.Slots))
@@ -174,8 +208,17 @@ func (a *App) handleWeb(w http.ResponseWriter, r *http.Request) {
 			}
 			slots = append(slots, state)
 		}
+		// 空字符串在原型里会渲染成 "zone=  ·  net=" 这种半截样子（看着像页面坏了，其实是标签丢了），
+		// 所以显式给一个"未标注"，配合上面的告警一起说明。
+		zone, net := n.Zone, n.Network
+		if zone == "" {
+			zone = "未标注"
+		}
+		if net == "" {
+			net = "未标注"
+		}
 		outN = append(outN, webNode{
-			Name: n.Name, Model: model, Zone: n.Zone, Net: n.Network,
+			Name: n.Name, Model: model, Zone: zone, Net: net,
 			GPU: n.GPU, Used: n.Used, Free: n.Free, Ready: n.Ready, Slots: slots,
 		})
 	}
@@ -200,6 +243,24 @@ func (a *App) handleWeb(w http.ResponseWriter, r *http.Request) {
 	}
 
 	warnings := append([]string{}, s.Problems...)
+	if len(notReady) > 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"%d 台节点 NotReady（未计入卡池）：%s。换主机名或重装节点会留下旧节点对象，确认上面没有业务后 `kubectl delete node <名字>` 清掉，卡位页才会干净",
+			len(notReady), strings.Join(notReady, "、")))
+	}
+	// zone/net 列空着不是"没数据"，是标签真的丢了：换主机名后新节点对象是全新注册的，
+	// topology.zone / network.class 这些手打标签不会跟着过来，zoneaware 插件也就没法打分了。
+	var noZone []string
+	for _, n := range liveNodes {
+		if n.GPU > 0 && (n.Zone == "" || n.Network == "") {
+			noZone = append(noZone, n.Name)
+		}
+	}
+	if len(noZone) > 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"%s 缺少 topology.zone / network.class 标签：卡位页 zone/network 列为空，zoneaware 的亲和与打分也会失效（kubectl label node <名字> topology.zone=az1 network.class=rdma）",
+			strings.Join(noZone, "、")))
+	}
 	if kpi.Capability > kpi.GPU && kpi.GPU > 0 {
 		warnings = append(warnings, fmt.Sprintf(
 			"队列配额之和 %d 张 > 集群总卡数 %d 张：份额（deserved）会被按比例压缩，借用/配额读数不再代表真实余量",

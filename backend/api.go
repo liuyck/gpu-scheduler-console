@@ -357,8 +357,13 @@ func (a *App) handleOverview(w http.ResponseWriter, r *http.Request) {
 	jobs := a.jobViews(s, reasons)
 
 	var t totals
-	t.Nodes = len(s.Nodes)
+	// 只统计 Ready 节点：换主机名/重装之后遗留的 NotReady 旧节点对象仍然带着 capacity，
+	// 把它们的卡算进总量会让 KPI 凭空翻倍（3×8 卡的集群显示 48 张）。
 	for _, n := range s.Nodes {
+		if !n.Ready {
+			continue
+		}
+		t.Nodes++
 		t.GPU += n.GPU
 		t.Used += n.UsedGPU
 		if int(n.GPU) > t.CardsPerNod {

@@ -119,6 +119,8 @@ func stringifyQuantity(obj map[string]interface{}) {
 type simNode struct {
 	name, zone, net string
 	cap, used       int64
+	// notReady 复刻「换主机名/重装节点后遗留的旧节点对象」：卡还在 capacity 里，但节点不 Ready。
+	notReady bool
 }
 
 type jobSpec struct {
@@ -592,6 +594,10 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 	var k8sObjs []runtime.Object
 	k8sObjs = append(k8sObjs, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "gpu-pool"}})
 	for _, n := range w.nodes {
+		ready := corev1.ConditionTrue
+		if n.notReady {
+			ready = corev1.ConditionFalse
+		}
 		k8sObjs = append(k8sObjs, &corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{Name: n.name, Labels: map[string]string{
 				"topology.zone": n.zone, "network.class": n.net, "instance-type": "gpu-node-8x",
@@ -599,7 +605,7 @@ func (w *world) build(t *testing.T, frozenQueues ...string) *cluster {
 			Status: corev1.NodeStatus{
 				Capacity:    corev1.ResourceList{corev1.ResourceName(gpuResource): *resource.NewQuantity(n.cap, resource.DecimalSI)},
 				Allocatable: corev1.ResourceList{corev1.ResourceName(gpuResource): *resource.NewQuantity(n.cap, resource.DecimalSI)},
-				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: ready}},
 			},
 		})
 	}
@@ -1296,5 +1302,119 @@ func TestLocalHTTPEndpoints(t *testing.T) {
 			len(overview.Queues), len(overview.Jobs), overview.Totals.QueuedJobs, overview.Scheduler.Version)
 		_ = os.WriteFile(filepath.Join(dir, "report.txt"), []byte(report), 0o644)
 		t.Logf("\n%s", report)
+	}
+}
+
+// 换主机名 / 重装 k3s 会留下 NotReady 的旧节点对象：Node 名字不可改，重新注册就是新建对象，
+// 老的不会自己消失，capacity 里那 8 张卡还挂着。这些节点不能进卡池——否则 3×8 卡的集群
+// 会在页面上变成「6 台节点 / 48 张卡」，卡位页还多出三张永远空着的卡片。
+func TestUnreadyNodesExcludedFromCardPool(t *testing.T) {
+	w := newWorld(t)
+	// 老名字的节点对象还在，但 kubelet 已经没了
+	w.nodes = append(w.nodes,
+		&simNode{name: "k3s-server", zone: "az1", net: "rdma", cap: 8, notReady: true},
+		&simNode{name: "work01", zone: "az1", net: "tcp", cap: 8, notReady: true},
+	)
+	c := w.build(t)
+	a := newApp(c)
+	mustSnapshot(t, a)
+
+	mux, err := routes(a)
+	if err != nil {
+		t.Fatalf("路由: %v", err)
+	}
+	t.Setenv("APISERVER", "")
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	var web struct {
+		KPI struct {
+			GPU   int64 `json:"gpu"`
+			Nodes int   `json:"nodes"`
+			Used  int64 `json:"used"`
+		} `json:"kpi"`
+		Nodes    []webNode `json:"nodes"`
+		Warnings []string  `json:"warnings"`
+	}
+	resp, err := http.Get(srv.URL + "/api/web")
+	if err != nil {
+		t.Fatalf("GET /api/web: %v", err)
+	}
+	defer resp.Body.Close()
+	if err := json.NewDecoder(resp.Body).Decode(&web); err != nil {
+		t.Fatalf("解析 /api/web: %v", err)
+	}
+
+	if web.KPI.GPU != 24 {
+		t.Fatalf("卡池算进了 NotReady 旧节点：gpu=%d（应 24）", web.KPI.GPU)
+	}
+	// 夹具里另有一台 0 卡的控制面节点，同样算 Ready 节点，所以按「w.nodes + 控制面 - 2 台幽灵」比对
+	if want := len(w.nodes) - 2 + 1; web.KPI.Nodes != want || len(web.Nodes) != want {
+		t.Fatalf("节点数错：kpi.nodes=%d 卡位页=%d，应 %d", web.KPI.Nodes, len(web.Nodes), want)
+	}
+	for _, n := range web.Nodes {
+		if n.Name == "k3s-server" || n.Name == "work01" {
+			t.Fatalf("NotReady 节点 %s 不该出现在卡位页", n.Name)
+		}
+	}
+	var warned bool
+	for _, msg := range web.Warnings {
+		if strings.Contains(msg, "NotReady") && strings.Contains(msg, "k3s-server") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatalf("告警没提到 NotReady 旧节点，用户只会看到「卡少了」：%v", web.Warnings)
+	}
+}
+
+// 机型列不能显示成发行版名字：换主机名后节点重注册，instance-type 只剩 k3s，
+// 拿它当硬件型号就会出现「机型 = k3s」。
+func TestNodeModelIgnoresDistroName(t *testing.T) {
+	w := newWorld(t)
+	c := w.build(t)
+	// 把 gpu-node-03 的标签改造成「只剩 k3s + gpu-type」的重注册形态
+	node, err := c.cs.CoreV1().Nodes().Get(context.Background(), "gpu-node-03", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.Labels = map[string]string{
+		"topology.zone": "az2", "network.class": "rdma",
+		"node.kubernetes.io/instance-type": "k3s", "gpu-type": "t4",
+	}
+	if _, err := c.cs.CoreV1().Nodes().Update(context.Background(), node, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	a := newApp(c)
+	mustSnapshot(t, a)
+
+	mux, err := routes(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	var web struct {
+		Nodes []webNode `json:"nodes"`
+	}
+	resp, err := http.Get(srv.URL + "/api/web")
+	if err != nil {
+		t.Fatalf("GET /api/web: %v", err)
+	}
+	defer resp.Body.Close()
+	if err := json.NewDecoder(resp.Body).Decode(&web); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range web.Nodes {
+		if n.Name != "gpu-node-03" {
+			continue
+		}
+		if strings.Contains(n.Model, "k3s") {
+			t.Fatalf("机型被渲染成发行版名字：%q", n.Model)
+		}
+		if !strings.Contains(n.Model, "t4") {
+			t.Fatalf("机型应回退到 gpu-type，实际 %q", n.Model)
+		}
 	}
 }
