@@ -257,6 +257,12 @@ func (a *App) ingestKubeEvents(ctx context.Context) {
 			continue
 		}
 		lv := "info"
+		// 逐 Pod 的流水不是"任务事件"：Volcano 给每个 Pod 都发一条 SuccessfulCreate
+		// （"Created pod: trrain-test-2-clsw7"），8 个 Pod 就是 8 条，只说明"作业在被创建"，
+		// 不说明"为什么没跑起来"。同理 SuccessfulDelete / DeclaredFinished 也不进。
+		if perPodNoise(ev.Reason, ev.Message) {
+			continue
+		}
 		switch {
 		case strings.Contains(ev.Reason, "Unschedulable"):
 			lv = "warn"
@@ -270,6 +276,11 @@ func (a *App) ingestKubeEvents(ctx context.Context) {
 		if !ok {
 			// 没有把握翻译的就不硬翻，保留原文但仍然加上中文主语，避免整屏英文
 			msg = fmt.Sprintf("<b>%s</b> %s（%s）", ev.InvolvedObject.Name, ev.Message, ev.Reason)
+		}
+		// 时间线只显示 msg，不显示 subject：翻译后的句子必须自带作业名，
+		// 否则会看到「容器已启动（Admitted by clusterQueue cq-dept-b）」这种不知道在说谁的句子。
+		if !strings.Contains(msg, ev.InvolvedObject.Name) {
+			msg = fmt.Sprintf("<b>%s</b> %s", ev.InvolvedObject.Name, msg)
 		}
 		a.events.add(Event{
 			ID:      "k8s-" + string(ev.UID),
@@ -308,6 +319,25 @@ func (a *App) ingestKubeEvents(ctx context.Context) {
 	}
 }
 
+// perPodNoise 判断一条原生事件是不是"逐 Pod 的流水"，是就不进时间线。
+// 两类典型噪声：
+//   - Volcano 的 SuccessfulCreate/Delete：每个 Pod 一条（"Created pod: x-worker-3"）
+//   - Kueue 的 Workload 结束通知：作业状态 diff 已经会说"Completed"，这条只是重复
+func perPodNoise(reason, message string) bool {
+	switch reason {
+	case "SuccessfulCreate", "SuccessfulDelete":
+		return true
+	}
+	low := strings.ToLower(message)
+	if strings.Contains(low, "created pod:") || strings.Contains(low, "deleted pod:") {
+		return true
+	}
+	if strings.Contains(low, "is declared finished") || strings.Contains(low, "declared finished") {
+		return true
+	}
+	return false
+}
+
 // jobNameFromPod 从 Pod 名反推作业名：Volcano 的 Pod 名是 <job>-<task>-<idx>。
 // zhKubeEvent 把 k8s 原生事件的英文原文翻成中文结论。
 //
@@ -318,6 +348,12 @@ func (a *App) ingestKubeEvents(ctx context.Context) {
 func zhKubeEvent(kind, reason, message string) (string, bool) {
 	low := strings.ToLower(message)
 	switch {
+	case kind == "PodGroup":
+		// PodGroup 的事件是"这个作业的 gang 现在怎么样"，主语必须是作业，不能是 "Pod"。
+		// 原文形如 "PodGroup 未就绪, 8 minAvailable" / "8/8 tasks in gang unschedulable: ..."，
+		// 交给 zhScheduleWhy 做词表替换后拼成一句人话；作业名由调用方（Event.Subject）带上。
+		return "gang 状态：" + zhScheduleWhy(message), true
+
 	case strings.Contains(reason, "Scheduled") && strings.Contains(low, "successfully assigned"):
 		// "Successfully assigned gpu-pool/x-worker-0 to k3s-server"
 		if i := strings.LastIndex(message, " to "); i > 0 {
@@ -405,6 +441,13 @@ func zhScheduleWhy(message string) string {
 		{"Insufficient nvidia.com/gpu", "GPU 卡数不够"},
 		{"Insufficient cpu", "CPU 不够"},
 		{"Insufficient memory", "内存不够"},
+		// PodGroup condition 的原文（Volcano 自己写的英文短句），直接翻成人话：
+		{"pod group is ready", "整组已就绪"},
+		{"pod group is not ready", "整组还没凑齐"},
+		{"PodGroup 未就绪", "整组还没凑齐"},
+		{" minAvailable", " 个 Pod 需同时就绪"},
+		{"resource in cluster is overused", "集群资源已被占满"},
+		{"Releasing", "正在释放"},
 		{"node(s) didn't match Pod's node affinity/selector", "节点不满足 nodeSelector / 亲和规则"},
 		{"node(s) had untolerated taint", "节点带不可容忍的污点"},
 		{"node(s) were unschedulable", "节点被标记为不可调度"},
@@ -412,7 +455,6 @@ func zhScheduleWhy(message string) string {
 		{"nodes are available", "可用节点情况"},
 		{"once resource is released and minAvailable is satisfied", "等资源释放且 gang 满足即可"},
 		{"can possibly be assigned to", "有希望放到"},
-		{"pod group is not ready", "PodGroup 未就绪"},
 		{"in gang unschedulable", "个任务整组放不下"},
 		{"Pipelined", "流水线等待"},
 		{"Unschedulable", "放不下"},

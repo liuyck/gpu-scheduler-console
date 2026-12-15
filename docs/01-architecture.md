@@ -415,7 +415,14 @@ Volcano 没有事件流 API，时间线由多路合并（每条带 `source`，�
 | `podgroup` | 这个作业的 gang 无法满足（Volcano 的 Unschedulable 结论，已翻译成"缺几张卡"） |
 
 节点、Pod、队列、Workload 一律不进：节点看「节点与卡位」页，队列的动作看「操作记录」，Pod 级流水属于
-`kubectl describe`。过滤放在 `add()` 而不是展示层，环形缓冲里也不再存这些，翻页与计数不会被稀释。
+`kubectl describe`。同一作业内**逐 Pod 的流水也剔掉**（`perPodNoise()`）：Volcano 每个 Pod 发一条
+`SuccessfulCreate`（"Created pod: trrain-test-2-clsw7"），8 个 Pod 就是 8 条，只说明"作业在被创建"，
+不说明"为什么没跑起来"；Kueue 的 `declared finished` 同理会与作业状态 diff 重复。
+过滤放在 `add()` 而不是展示层，环形缓冲里也不再存这些，翻页与计数不会被稀释。
+
+**时间线只显示 `msg`，不显示 subject**：所以每条翻译后的句子都自带作业名（"trrain-test-2 gang 无法满足：
+缺 8 张"），PodGroup 的事件也统一写成"gang 状态：整组已就绪 / 整组还没凑齐"，不会出现
+"Pod 调度失败"这种不知道在说谁的句子。
 
 **为什么必须多路合并、而不是只放 k8s Event**：信息在两个地方，缺一类就讲不清因果——
 k8s Event 会说"被抢占、驱逐了几个 Pod"，PodGroup condition 会说 `Unschedulable: 配额不够`
