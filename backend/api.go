@@ -588,12 +588,8 @@ func (a *App) handleJobDetail(w http.ResponseWriter, r *http.Request) {
 		view := a.jobViews(&snapshot{Jobs: []jobInfo{j}, Queues: s.Queues, Nodes: s.Nodes, Pods: s.Pods}, map[string]reasonResult{ns + "/" + name: r2})[0]
 		view.Pods = j.Pods
 		cmds := []string{}
-		switch j.Kind {
-		case "VolcanoJob":
-			cmds = append(cmds,
-				fmt.Sprintf("kubectl -n %s get vcjob %s -o yaml", ns, name),
-				fmt.Sprintf("kubectl -n %s get pods -l volcano.sh/job-name=%s -o wide", ns, name))
-		case "Job":
+		// 作业对象只有 batch/v1 Job（vcjob 已停用，采集侧也删了），所以不再有 vcjob 分支。
+		if j.Kind == "Job" {
 			cmds = append(cmds,
 				fmt.Sprintf("kubectl -n %s get job %s -o yaml", ns, name),
 				fmt.Sprintf("kubectl -n %s get pods -l job-name=%s -o wide", ns, name))

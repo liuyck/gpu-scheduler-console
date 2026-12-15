@@ -285,8 +285,7 @@ func explainInner(job jobInfo, s *snapshot) reasonResult {
 			job.Running+job.Pending, job.MinMember)
 		res.Evidence = append(res.Evidence,
 			fmt.Sprintf("Workload 已 Admitted，batch Job suspend=%v", job.Suspended),
-			fmt.Sprintf("running=%d / pending=%d / minMember=%d", job.Running, job.Pending, job.MinMember),
-			"准入与落地是两层：Kueue 决定「能不能进」，Volcano 决定「落到哪张卡上」")
+			fmt.Sprintf("running=%d / pending=%d / minMember=%d", job.Running, job.Pending, job.MinMember))
 		return res
 	}
 

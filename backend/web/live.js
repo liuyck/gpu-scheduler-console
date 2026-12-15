@@ -248,9 +248,9 @@
           + '</ul>'
         : '')
       + '</div>'
-      + '<div class="code-box">$ kubectl -n ' + esc(j.ns) + ' get vcjob ' + esc(j.name) + ' -o yaml\n'
-      + '$ kubectl -n ' + esc(j.ns) + ' get pods -l volcano.sh/job-name=' + esc(j.name) + ' -o wide\n'
-      + '$ kubectl -n ' + esc(j.ns) + ' get podgroup -o yaml | grep -A20 "name: ' + esc(j.name) + '"</div>';
+      // 作业对象是 batch/v1 Job + PodGroup（vcjob 已不用），所以命令块只留定向的 podgroup 查询：
+      // 早期这里写死了 `get vcjob` 和 `pods -l volcano.sh/job-name=`，两个都指向已经不存在的东西。
+      + '<div class="code-box">$ kubectl -n ' + esc(j.ns) + ' get podgroup ' + esc(j.name) + ' -o yaml</div>';
 
     window.openModal('任务详情 · ' + j.name, html);
   };
