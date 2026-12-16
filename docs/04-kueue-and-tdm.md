@@ -32,51 +32,107 @@
 集群有 3 个可调度节点：az1 两台（16 卡）、az2 一台（8 卡）。把它们当成两块"专属业务的地盘"。
 （注意 k3s 环境里 `k3s-server` 也可调度，所以"节点"不等于"worker"；本段按标签分组，不按角色分组。）
 
-| zone | 专属业务 | 借给 K8s 的时间窗 | K8s 拿到的容量 |
-|---|---|---|---|
-| `gpu-infer-pool`（az1，16 卡） | 线上推理（白天高峰） | `20:00-08:00` | 16 卡 |
-| `gpu-train-pool`（az2，8 卡） | 训练平台（夜间跑批） | `08:00-20:00` | 8 卡 |
+分区按网络特性对齐：训练要跨机同步梯度，给 **rdma**（az1 的 01/02，16 卡）；推理是南北向小包、
+单机内走 HCCS/NVLink，给 **tcp**（az2 的 03，8 卡）就够。
 
-于是"潮汐"是这样的：
+| zone | 节点 / 网络 | 专属业务 | 借给 K8s 的时间窗 | K8s 拿到的容量 |
+|---|---|---|---|---|
+| `gpu-train-pool`（az1） | gpu-node-01/02 · rdma | 训练平台（夜间正式训练） | `08:00-20:00` | 16 卡 |
+| `gpu-infer-pool`（az2） | gpu-node-03 · tcp | 线上推理（白天高峰） | `20:00-08:00` | 8 卡 |
+
+注意时间窗标在**专属业务机器**上，"窗口内"= 那台机器借给 K8s 的时段，所以两块地的窗口是互补的：
 
 ```
 08:00 ────────────────────────────── 20:00 ────────────────────────────── 08:00
-  az1（16卡）: 推理业务独占，K8s 看不到      │  az1 借给 K8s：训练作业在这跑
-  az2（8卡） : 借给 K8s：日间推理扩容/批处理  │  az2 归还训练业务：K8s 看不到
-  → K8s 可用 8 卡                            → K8s 可用 16 卡
+  az1（16卡·rdma）: 训练业务白天空闲 → 借给 K8s  │  az1 收回：训练业务正式跑，K8s 看不到
+  az2（8卡·tcp）  : 推理业务独占，K8s 看不到     │  az2 借给 K8s：夜间训练在这跑
+  → K8s 可用 16 卡                              → K8s 可用 8 卡
 ```
 
-**白天推理优先**：推理业务独占 16 卡的 az1，SLO 不受 K8s 上的批处理影响；K8s 只剩训练池 8 卡，
-用来跑"可中断的推理扩容 / 数据预处理"。
-**夜间训练优先**：训练业务收回 az2 跑自己的正式训练；K8s 反而拿到 16 卡的 az1，用来跑
-"白天排队的、可以随时被打断的训练作业"。
+**白天推理优先**：推理业务独占 az2 的 8 卡，SLO 不受 K8s 批处理影响；K8s 拿到的是 az1 的 16 卡，
+用来跑"可中断的推理扩容 / 数据预处理"这类不在乎 RDMA 的活。
+**夜间训练优先**：训练业务收回 az1 的 16 卡跑正式训练；K8s 退到 az2 的 8 卡上跑夜间小训练。
 
-一个训练作业如果跨越 20:00 这个切换点，会发生什么，就是模块 I 要回答的问题。
+借用方的需求与借出机的网络特性不必对齐——借出去的时段本来就是"专属业务的低谷"，
+跑的都是可中断、规模小的活。真正要 RDMA 的大训练，本来就该落在专属训练时段。
+
+一个训练作业如果跨越 08:00 这个切换点，会发生什么，就是模块 I 要回答的问题。
 
 ## 3. 切换时正在运行的实例如何处理（模块 I 的正面回答）
 
-以 18:00 提交、需要 8 卡 gang 的训练作业（`minAvailable: 8`，落在 az2 的 8 卡上）为例，到 20:00：
+按 Pod 上的 `volcano.sh/preemptable` 语义分三类，越窗时命运完全不同：
 
-1. **20:00 整**，`gpu-train-pool` 的时间窗变成"已过期"。TDM 在下一次调度 session 的 `victimsFn` 里
-   把 az2 上所有 `Preemptable` 的 `Running` 任务列为 victim。
-2. **分批驱逐**，不是一刀切：默认每个 job 每轮最多 1 个 Pod（受 `maxUnavailable/minAvailable` 约束），
-   并且每 `tdm.evict.period`（1m）才驱动一轮。8 个 Pod 的作业大概需要 8 轮、约 8 分钟清空。
-   这个设计的好处是：给业务留出"保存 checkpoint / 优雅退出"的时间窗口。
-3. **重建与重排**：Pod 被删后由 VolcanoJob controller 重新创建 → 重新 enqueue。此时 az2 已不可调度，
-   az1（`gpu-infer-pool`，20:00 起窗口打开）有 16 卡可用 → 只要 gang 能凑齐，作业在新节点上继续跑。
-4. **凑不齐就等**：如果新窗口容量小于 `minAvailable`（比如作业要 20 卡，而夜间只有 16 卡），
-   作业会停在 Inqueue 直到下一个窗口。**这就是为什么训练作业的 `minAvailable` 必须按"最小窗口容量"
-   来设计**——这是把 TDM 用到生产最容易踩的坑。
-5. **线上业务零影响**：非 preemptable 的任务从来不会被放到 revocable 节点上（predicate 拒绝），
-   所以窗口切换不会误伤它们；反过来，preemptable 任务也不会抢占别人（`preemptableFn` 直接 Reject）。
+| 实例类型 | 越窗时会发生什么 | 谁在做 |
+|---|---|---|
+| `preemptable: true`（可让位） | 被分批删除 → Job 重建 → 新窗口有容量就继续跑，凑不齐就 Pending 等下一个窗口 | `tdm.victimsFn` 报候选 + `shuffle` action 执行 |
+| `preemptable: false`（不让位，本项目选型） | **不驱逐，Pod 跑完为止**；窗口外只是不再接受新 Pod | `victimsFn` 只挑 `Preemptable=true`，挑不到它 |
+| 非 preemptable 的普通任务 | 从来上不了 revocable 节点（窗口内也拒），所以切窗不会误伤 | predicate 直接 `UnschedulableAndUnresolvable` |
 
-演示脚本把这套动作压缩成三步（`scripts/tdm.sh on|close|off`）：`close` 的做法是把该 zone 的时间窗
-临时改成"已过期"并重启调度器，从而在几十秒内复现真实的窗口关闭行为；`on` 则按当前钟点自动选一个
-处于窗口内的 zone，把节点打上 `volcano.sh/revocable-zone` 标签。
+下面把前两类分别走一遍时间线。
 
-**TDM 不做的事**（要说清楚，避免过度承诺）：它不管理"专属业务"本身，只负责把节点在 K8s 与外部业务
-之间搬来搬去；节点的"归还"是通过时间窗 + 驱逐实现的，不存在真正的资源隔离（同一台机器上的进程
-仍可能相互影响）。要彻底隔离得靠物理分区或 MIG/vGPU。
+### 3.1 可让位实例：22:00 提交的 8 卡训练作业，跨到次日 08:00
+
+作业 `minAvailable: 8`，夜间落在 az2（`gpu-infer-pool`，8 卡，`20:00-08:00` 借出）。到 08:00：
+
+1. **08:00 整**，该 zone 的时间窗变成过期，`availableRevocableZone` 直接返回错误——注意这一步只是
+   "关闸"，它不会自己动手删任何东西。
+2. **挑 victim**：下一次调度 session 里，`victimsFn` 把该 zone 上所有 `Preemptable && Running` 的任务
+   列出来，按 job 预算决定每轮删几个（有 `maxUnavailable` 用它，否则 `minAvailable`，都没有则每 job
+   每轮 1 个），再用 `tdm.evict.period`（本项目 1m）节流。8 个 Pod 大约 8 轮、8 分钟清空。
+   **分批的意义**就是给业务留出存 checkpoint、优雅退出的时间，不是一次性拔电。
+3. **真正执行删除的是 `shuffle` action**（`ssn.VictimTasks()` → `ssn.Evict()` → `Pods.Delete`）。
+   actions 里没有 `shuffle` 的话，第 2 步挑出来的 victim 没有任何人处理，Pod 会一直 Running、
+   日志里一条驱逐记录都没有——这是配置只加一半的静默失效。
+4. **Job 重建**：Pod 被删后由 batch/v1 Job controller 重新建 Pod（我们的作业是 `batch/Job` +
+   `PodGroup`，不是 VolcanoJob）。Kueue 的 quota reservation 没释放，作业不需要重新准入。
+5. **落到哪**：此时 az2 已关闸，az1（`gpu-train-pool`，08:00 起窗口打开）有 16 卡——8 卡 gang
+   凑得齐，直接搬过去继续跑（占了 8 卡，不会因为节点有 16 卡就自动扩容，规模由 Job 的
+   `parallelism/completions` 决定）；凑不齐就停在 Pending 等下一个窗口。
+   实测事件原文（`gpu-node-03`，窗口设成 `06:00-07:00` 后越窗）：
+   `0/3 nodes are unavailable: 1 current time beyond revocable zone testrz:06:00-07:00,`
+   `2 node(s) didn't match Pod's node affinity/selector`
+6. **窗口重开**：Pod 不需要人工干预，下一次调度就自动恢复 Running（实测 C 段）。
+
+**这一步有个硬前提**：`backoffLimit` 不能是 0。驱逐是被删 Pod、Job controller 记一次失败，
+`backoffLimit: 0` 会直接判 `BackoffLimitExceeded`，之后窗口再开也没有 Pod 回来——实测 delete 后
+30 秒内就是 `BackoffLimitExceeded`。要保留"驱逐 + 自动恢复"，给 3（约 3 天）或 6（约一周，每天耗 1 次）。
+`podFailurePolicy` 在这里救不了场，根因见 `docs/10` 第 15 条。
+
+### 3.2 不让位实例：本项目选的是这条路
+
+给作业加 `volcano.sh/preemptable: "false"`（`victimsFn` 的门槛只有 `task.Preemptable` 一个条件），
+越窗时它根本不在候选池里：
+
+- Pod **继续跑，跑完为止**，不消耗任何重试额度，也不会被判 Failed；
+- 窗口外该节点对**新** Pod 依旧关闭（predicate 仍报 `current time beyond revocable zone`）；
+- 卡不会提前归还：白天推理业务要等这批作业自己结束，这是这个选择的代价，不是 bug。
+
+这不是"软让位"，准确的描述是**"跑完为止、不再进新活"**。适合长跑训练、不允许中途被打断的作业。
+
+要知道的副作用：标了 `false` 之后，演示里"越窗 → 驱逐 → Pending → 窗口重开自动恢复"那条链
+**不会出现**。要复现，得临时把注解去掉（或设回 `true`）。
+
+### 3.3 设计约束：`minAvailable` 要按最小窗口容量来定
+
+本项目两个窗口分别是 16 卡（az1，白天）和 8 卡（az2，夜间）。一个 `minAvailable: 16` 的 gang 在夜间
+窗口永远凑不齐，只能在白天窗口跑；如果某作业的最小可运行集比所有窗口都大，那就是永远等不到。
+**`minAvailable` ≤ 最小窗口容量**，是这套方案能不能全天候迁移的前提。
+
+### 3.4 演示与验证脚本
+
+- `scheduler-plugin/tdm/test-tdm.sh`：自包含 A→B→C（窗口内落地 / 越窗被驱逐并 Pending / 窗口重开
+  自动恢复），窗口按当前 CST ±5 分钟自动算，退出时 trap 还原节点标签与调度器配置。
+- `scripts/tdm.sh on|close|off`：`close` 把该 zone 的窗口临时改成"已过期"并重启调度器，几十秒内
+  复现真实关闭；`on` 按当前钟点选一个处于窗口内的 zone 给节点打标。
+
+**TDM 不做的事**（要说清楚，避免过度承诺）：
+
+- 不管理"专属业务"本身，只负责把节点在 K8s 与外部业务之间搬来搬去；
+- 它是**单向让位**：窗口外节点对整个 K8s 关闭，做不到"两类 K8s 作业在同一批卡上双向轮转"——
+  要实现轮转只能像上面那样配两组窗口互补的节点，代价是切换期另一组整段闲置；
+- 节点"归还"靠时间窗 + 驱逐，不存在真正的资源隔离（同一台机器上的进程仍可能相互影响），
+  要彻底隔离得靠物理分区或 MIG/vGPU；
+- 逐出的粒度是 Pod，不是 checkpoint。作业自己不做断点续跑，被驱逐后只能从头来过。
 
 ## 4. Kueue 与 Volcano 的角色划分
 
