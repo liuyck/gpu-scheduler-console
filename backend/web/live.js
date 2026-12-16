@@ -417,21 +417,16 @@
         hint: 'Volcano 的 gang 语义：凑不满这个数，整组都不启动；一般填 Pod 数量'
       },
       {
-        // 软偏好 = 只写注解，交给自研插件 zoneaware（AddNodeOrderFn）打分：命中 +70 分。
-        // 偏好区没卡时作业会退到别的区跑起来——这才是「偏好」，而不是「锁死」。
-        key: 'zonePreference', label: '可用区偏好（软 · zoneaware 打分，命中 +70）', value: '',
-        options: placeOptions('zone'),
-        hint: '只写注解 preferred-zone，不排除其他区；该区没空闲卡时会落到别的可用区照样跑起来'
-      },
-      {
-        key: 'networkPreference', label: '网络偏好（软 · zoneaware 打分，命中 +30）', value: '',
+        // 演示只留这一项偏好：网络面是唯一「三个节点被分成两拨」的维度
+        // （gpu-node-01/02=rdma，gpu-node-03=tcp），选 rdma 就能看到落点被拉走；
+        // 而且它天然是软的——rdma 没卡时任务照样落在 tcp 节点跑起来，正好用来讲「打分不是过滤」。
+        //
+        // 可用区偏好 / 可用区硬约束（zonePreference / zoneHard）接口仍然支持，
+        // 但页面上不暴露：三台机器里 az2 只有一台，选了几乎必然命中，看不出打分的作用；
+        // 硬约束更会直接把作业卡住，演示时是负资产。
+        key: 'networkPreference', label: '网络偏好（软 · zoneaware 打分）', value: '',
         options: placeOptions('net'),
-        hint: '只写注解 preferred-network；训练类任务偏好 rdma，推理类 tcp 也够用'
-      },
-      {
-        key: 'zoneHard', label: '可用区硬约束（nodeSelector · 不满足就排队）', value: '',
-        options: placeOptions('zone'),
-        hint: '写 nodeSelector topology.zone：只在指定区落地，卡不够就一直排队，永远不会退到其他区'
+        hint: '只写注解 preferred-network，命中 +30 分；rdma 没卡时会落到 tcp 节点照样跑起来，不是硬约束'
       },
       {
         // 容器是 sleep 出来的模拟负载，所以「跑多久」就是任务本身的参数，默认 2 分钟。
@@ -447,11 +442,9 @@
         gpuPerPod: parseInt(v.gpuPerPod, 10) || 1,
         replicas: replicas, minAvailable: minAvailable,
         duration: parseInt(v.duration, 10) || 120,
-        // 软偏好（注解，打分）和硬约束（nodeSelector）分开传：后端不再用同一个字段
-        // 同时干两件事，否则注解那 70 分还没算，候选就已经被锁成一个区了。
-        zonePreference: v.zonePreference || '',
-        networkPreference: v.networkPreference || '',
-        zoneHard: v.zoneHard || ''
+        // 页面只暴露网络偏好（软，只写注解）。zonePreference / zoneHard 后端仍支持，
+        // 需要时用 API 直接传，不占演示表单的位置。
+        networkPreference: v.networkPreference || ''
       }).then(function () {
         // 超额不再拒绝、也不弹窗提示：作业照常创建，会排队与否由调度器决定，
         // 页面上队列条的 queued 和事件时间线里那条 warn 记录足够说明情况。
