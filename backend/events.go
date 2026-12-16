@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -39,21 +38,18 @@ func newEventStore() *eventStore {
 // jobScoped 决定一条事件要不要进时间线：**只留任务（作业）自己的事件**。
 //
 // 起因：事件页被节点卡位变化、逐 Pod 的调度流水（Successfully assigned ... to ...）、
-// 队列 allocated 数字跳动塞满，真正要看的"这个作业为什么没跑起来/为什么被踢"反而翻不到。
-// 现在只保留两类：
+// Job 的 Completed/Failed、队列 allocated 数字跳动塞满，真正要看的"这个 PodGroup 为什么没落地"
+// 反而翻不到。现在只保留一类：
 //
-//	job       —— 作业本身的阶段变化、被抢占/回收、Job 对象的 k8s 事件
-//	podgroup  —— 这个作业的 gang 无法满足（Volcano 的 Unschedulable 结论）
+//	podgroup —— PodGroup 的相位变化（Inqueue/Running）、gang 无法满足（Volcano 的 Unschedulable）、
+//	            PodGroup 被抢占/回收、以及 PodGroup 对象自己的 k8s 事件
 //
-// 节点、Pod、队列、Workload 的事件一律不进：节点的卡位看「节点与卡位」页，队列的动作看
-// 「操作记录」，Pod 级流水属于 kubectl describe 的事，逐 Pod 事件反而把因果拆碎。
-// 过滤放在 add() 入口而不是展示层，环形缓冲里也不再存这些，翻页/计数不会被稀释。
+// Job 的状态变化（Created/Completed/Failed、suspend 翻转）和 Pod 的状态变化（绑定到节点、容器
+// 启停、被驱逐）一律不进：那是作业对象与 Pod 生命周期的事，作业行已有状态与原因，
+// 逐 Pod 流水属于 kubectl describe。过滤放在 add() 入口而不是展示层，环形缓冲里也不再存这些，
+// 翻页/计数不会被稀释。
 func jobScoped(kind string) bool {
-	switch kind {
-	case "job", "podgroup":
-		return true
-	}
-	return false
+	return kind == "podgroup"
 }
 
 func (e *eventStore) add(ev Event) {
@@ -133,39 +129,55 @@ func (e *eventStore) setState(key, val string) (string, bool) {
 // 背景：Volcano 并没有「事件流 API」，它只写对象 status 与少量 k8s Event，
 // 所以控制台必须自己做状态差分，这一点在 docs/02 里作为原型诊断结论写清楚。
 func (a *App) diff(s *snapshot) {
+	// 调度事件只围绕 PodGroup：读 PodGroup.status.phase 的相位变化。
+	//
+	// 为什么不看作业的 Phase：batch Job 的 Phase 是「作业对象状态」（suspend / Completed / Failed），
+	// 那是作业本身的生命周期，不是调度结论；把「作业已完成」当调度事件上报，等于把两层混在一起。
+	// PodGroup 才是调度层的账本：Inqueue = 等 gang，Running = 整组落地。
 	for _, j := range s.Jobs {
-		key := "job/" + j.Namespace + "/" + j.Name
-		phase := j.Phase
-		if phase == "" {
-			phase = "Pending"
+		if j.Orphan {
+			continue
 		}
-		old, ok := a.events.setState(key, phase)
-		if !ok || old == phase {
+		pg := j.PodGroupPhase
+		if pg == "" {
+			continue
+		}
+		pgName := j.PodGroup
+		if pgName == "" {
+			pgName = j.Name
+		}
+		key := "pgphase/" + j.Namespace + "/" + pgName
+		old, ok := a.events.setState(key, pg)
+		if !ok || old == pg {
 			continue
 		}
 		lv := "warn"
-		msg := fmt.Sprintf("<b>%s</b> 状态 %s → %s", j.Name, old, phase)
-		meta := fmt.Sprintf("queue=%s · minMember=%d · %d 卡/Pod", j.Queue, j.MinMember, j.GPUPerPod)
-		switch phase {
+		msg := fmt.Sprintf("<b>%s</b> PodGroup 相位 %s → %s", j.Name, old, pg)
+		meta := fmt.Sprintf("PodGroup %s · queue=%s · minMember=%d · %d 卡/Pod", pgName, j.Queue, j.MinMember, j.GPUPerPod)
+		switch pg {
 		case "Running":
 			lv = "ok"
-			msg = fmt.Sprintf("<b>%s</b> gang 满足，%d 个 Pod 全部调度", j.Name, j.Running)
+			msg = fmt.Sprintf("<b>%s</b> PodGroup 满足 gang，%d 个 Pod 全部落地", j.Name, j.Running)
 			if len(j.NodeNames) > 0 {
 				meta += " · 节点 " + strings.Join(j.NodeNames, ",")
 			}
-		case "Completed":
+		case "Inqueue":
+			msg = fmt.Sprintf("<b>%s</b> PodGroup 进入队列：等待 gang 满足、卡位空出", j.Name)
+		case "Completed", "Succeeded":
 			lv = "ok"
+			msg = fmt.Sprintf("<b>%s</b> PodGroup 整组结束，卡位释放", j.Name)
 		case "Failed", "Aborted":
 			lv = "err"
+			msg = fmt.Sprintf("<b>%s</b> PodGroup 以失败结束，卡位释放", j.Name)
 		}
-		a.events.add(Event{Time: time.Now(), Level: lv, Kind: "job", Subject: j.Name, Message: msg, Meta: meta, Source: "console-diff"})
+		a.events.add(Event{Time: time.Now(), Level: lv, Kind: "podgroup", Subject: j.Name, Message: msg, Meta: meta, Source: "podgroup-diff"})
 	}
 
-	// 抢占 / 回收也要进时间线。
+	// 抢占 / 回收也要进时间线，但落点是「PodGroup 被收回」，不是「某个 Pod 被删」。
 	//
 	// 这一段的来源是 Workload 的 Evicted/Preempted 条件，不是 k8s Event：
-	// k8s Event 一小时就过期，而「这个作业是被抢走的」是必须长期追得到的事实——
-	// 否则时间线上只剩「Pending → 等配额」，读者永远看不出它曾经在跑。
+	// k8s Event 一小时就过期，而「这个 PodGroup 是被抢走的」是必须长期追得到的事实——
+	// 否则时间线上只剩「等配额」，读者永远看不出它曾经在跑。
 	// 时间用条件里的 lastTransitionTime（真实的抢占时刻），不用「发现它的那一刻」。
 	for _, j := range s.Jobs {
 		if j.LastPreemptAt.IsZero() {
@@ -190,12 +202,12 @@ func (a *App) diff(s *snapshot) {
 		if j.GPUPerPod > 0 {
 			gpu *= j.GPUPerPod
 		}
-		msg := fmt.Sprintf("<b>%s</b> 被队列 <b>%s</b> 抢占（%s）：释放 %d 张卡，Pod 已全部删除、作业回到 suspend，重新排队等配额",
+		msg := fmt.Sprintf("<b>%s</b> 的 PodGroup 被队列 <b>%s</b> 抢占（%s）：释放 %d 张卡，PodGroup 回到 Inqueue，重新排队等配额",
 			j.Name, by, preemptKindCN(j.PreemptReason), gpu)
 		meta := fmt.Sprintf("来源：Workload condition Evicted=True · 原文：%s · preemptee=%s · 抢占时刻 %s",
 			oneLine(j.PreemptMsg), j.Queue, j.LastPreemptAt.Local().Format("2006-01-02 15:04:05"))
 		a.events.add(Event{
-			Time: j.LastPreemptAt, Level: "err", Kind: "job", Subject: j.Name,
+			Time: j.LastPreemptAt, Level: "err", Kind: "podgroup", Subject: j.Name,
 			Message: msg, Meta: meta, Source: "kueue-condition",
 		})
 	}
@@ -264,67 +276,30 @@ func (a *App) diff(s *snapshot) {
 	// 留着它们的 setState 只会白算一遍，所以整段删掉；setState 仍被上面的 job/podgroup 用着。
 }
 
-// ingestKubeEvents 把 volcano / podgroup 相关的原生事件并入时间线。
+// ingestKubeEvents 把 PodGroup 相关的原生事件并入时间线。
+//
+// 只收 InvolvedObject.Kind == PodGroup 的事件：Pod 的绑定/启停/驱逐、Job 的 Created/Completed、
+// VolcanoJob 的流水都不属于「调度事件」，它们要么在作业行里（状态 + 原因），要么是 kubectl describe
+// 的事。这里保留 PodGroup 原文是为了能拿去和 kubectl 对照（中文进正文、原文进 meta）。
 func (a *App) ingestKubeEvents(ctx context.Context) {
 	list, err := a.cluster.cs.CoreV1().Events("").List(ctx, metav1ListAll)
 	if err != nil {
 		return
 	}
 
-	// 第三轮 D11：抢占/回收在 k8s 里是**逐 Pod** 的（"Pod is evicted, because of preempt"），
-	// 8 条单点事件拼不出「谁抢谁、释放多少」。这里按「受害作业」聚合，释放卡数由受害 Pod 的
-	// GPU 请求求和（这部分是准确的），触发方只能按「同一时间窗 + 更高优先级 + 待调度」推断，必须标注。
-	snap, _, _ := a.current()
-	type victimGroup struct {
-		job    string
-		reason string
-		pods   map[string]bool
-		gpu    int64
-		first  time.Time
-	}
-	groups := map[string]*victimGroup{}
-
 	for _, ev := range list.Items {
 		kind := ev.InvolvedObject.Kind
 		comp := ev.Source.Component
-		if kind != "PodGroup" && kind != "Job" && kind != "Pod" && !strings.Contains(comp, "volcano") {
-			continue
-		}
-		if kind == "Pod" && (strings.Contains(ev.Message, "because of preempt") || strings.Contains(ev.Message, "because of reclaim")) {
-			mode := "preempt"
-			if strings.Contains(ev.Message, "because of reclaim") {
-				mode = "reclaim"
-			}
-			job := jobNameFromPod(ev.InvolvedObject.Name)
-			key := job + "|" + mode
-			g := groups[key]
-			if g == nil {
-				g = &victimGroup{job: job, reason: mode, pods: map[string]bool{}, first: eventTime(ev)}
-				groups[key] = g
-			}
-			g.pods[ev.InvolvedObject.Name] = true
-			g.gpu += gpuOfPod(snap, ev.InvolvedObject.Name, job)
+		if kind != "PodGroup" {
 			continue
 		}
 		lv := "info"
-		// 逐 Pod 的流水不是"任务事件"：Volcano 给每个 Pod 都发一条 SuccessfulCreate
-		// （"Created pod: trrain-test-2-clsw7"），8 个 Pod 就是 8 条，只说明"作业在被创建"，
-		// 不说明"为什么没跑起来"。同理 SuccessfulDelete / DeclaredFinished 也不进。
-		if perPodNoise(ev.Reason, ev.Message) {
-			continue
-		}
-		// Kueue 抢占作业时会给 Job 发一条 Stopped/Preempted（英文原文）。
-		// 同一次抢占已经由 Workload 条件派生的 kueue-condition 事件讲过一遍（中文、带 preemptor），
-		// 这里再留一条只会让时间线上出现「一遍中文一遍英文」的双份记录。
-		if ev.Reason == "Stopped" && strings.Contains(ev.Message, "Preempted to accommodate") {
-			continue
-		}
 		switch {
 		case strings.Contains(ev.Reason, "Unschedulable"):
 			lv = "warn"
 		case strings.Contains(ev.Reason, "Preempt"), strings.Contains(ev.Reason, "Evict"), strings.Contains(ev.Reason, "Failed"):
 			lv = "err"
-		case strings.Contains(ev.Reason, "Scheduled"), strings.Contains(ev.Reason, "Created"):
+		case strings.Contains(ev.Reason, "Scheduled"), strings.Contains(ev.Reason, "Ready"):
 			lv = "ok"
 		}
 		meta := fmt.Sprintf("%s/%s · reason=%s · source=%s · 原文：%s", kind, ev.InvolvedObject.Name, ev.Reason, comp, oneLine(ev.Message))
@@ -342,151 +317,28 @@ func (a *App) ingestKubeEvents(ctx context.Context) {
 			ID:      "k8s-" + string(ev.UID),
 			Time:    eventTime(ev),
 			Level:   lv,
-			Kind:    strings.ToLower(kind),
+			Kind:    "podgroup",
 			Subject: ev.InvolvedObject.Name,
 			Message: msg,
 			Meta:    meta,
 			Source:  "k8s-event",
 		})
 	}
-
-	now := time.Now()
-	for _, g := range groups {
-		verb := "抢占"
-		if g.reason == "reclaim" {
-			verb = "回收"
-		}
-		msg := fmt.Sprintf("<b>%s</b> 被 Volcano %s：驱逐 %d 个 Pod，释放 %d 张卡", g.job, verb, len(g.pods), g.gpu)
-		meta := fmt.Sprintf("mode=%s · 受害 Pod：%s · 释放卡数按 Pod 的 GPU 请求求和（准确）", g.reason, strings.Join(sortedKeys(g.pods), ","))
-		if by, how := preemptor(snap, g.job); by != "" {
-			msg += fmt.Sprintf("；触发方（推断）：%s", by)
-			meta += " · " + how
-		}
-		a.events.add(Event{
-			ID:      fmt.Sprintf("agg-%s-%s-%d", g.reason, g.job, g.first.Unix()),
-			Time:    now,
-			Level:   "err",
-			Kind:    "job",
-			Subject: g.job,
-			Message: msg,
-			Meta:    meta,
-			Source:  "k8s-event",
-		})
-	}
 }
 
-// perPodNoise 判断一条原生事件是不是"逐 Pod 的流水"，是就不进时间线。
-// 两类典型噪声：
-//   - Volcano 的 SuccessfulCreate/Delete：每个 Pod 一条（"Created pod: x-worker-3"）
-//   - Kueue 的 Workload 结束通知：作业状态 diff 已经会说"Completed"，这条只是重复
-func perPodNoise(reason, message string) bool {
-	switch reason {
-	case "SuccessfulCreate", "SuccessfulDelete":
-		return true
-	}
-	low := strings.ToLower(message)
-	if strings.Contains(low, "created pod:") || strings.Contains(low, "deleted pod:") {
-		return true
-	}
-	if strings.Contains(low, "is declared finished") || strings.Contains(low, "declared finished") {
-		return true
-	}
-	return false
-}
-
-// jobNameFromPod 从 Pod 名反推作业名：Volcano 的 Pod 名是 <job>-<task>-<idx>。
-// zhKubeEvent 把 k8s 原生事件的英文原文翻成中文结论。
+// zhKubeEvent 把 PodGroup 原生事件的英文原文翻成中文结论。
 //
-// 为什么要做这层：事件页 131 条里 101 条是 k8s 原文（"Successfully assigned ... to ..."、
-// "0/3 nodes are available: 3 Insufficient nvidia.com/gpu"），评审看两屏就放弃了。
-// 但这些原文也不能丢——它是现场唯一能拿去 kubectl 对照的东西，所以中文进正文、原文进 meta。
-// 只翻译有把握的那几类（调度、失败原因、容器生命周期），剩下的照旧保留原文并补一句中文语境。
+// 为什么只翻 PodGroup：调度事件只围绕 PodGroup 上报（Pod/Job 的状态变化不进时间线），
+// 所以这里只需要处理「整组现在怎么样」这一种语义。原文不丢——它是唯一能拿去 kubectl 对照的东西，
+// 中文进正文、原文进 meta。
 func zhKubeEvent(kind, reason, message string) (string, bool) {
-	low := strings.ToLower(message)
-	switch {
-	case kind == "PodGroup":
-		// PodGroup 的事件是"这个作业的 gang 现在怎么样"，主语必须是作业，不能是 "Pod"。
-		// 原文形如 "PodGroup 未就绪, 8 minAvailable" / "8/8 tasks in gang unschedulable: ..."，
-		// 交给 zhScheduleWhy 做词表替换后拼成一句人话；作业名由调用方（Event.Subject）带上。
-		return "gang 状态：" + zhScheduleWhy(message), true
-
-	case strings.Contains(reason, "Scheduled") && strings.Contains(low, "successfully assigned"):
-		// "Successfully assigned gpu-pool/x-worker-0 to k3s-server"
-		if i := strings.LastIndex(message, " to "); i > 0 {
-			target := strings.TrimSpace(message[i+4:])
-			return "<b>" + shortPod(message) + "</b> 已由调度器绑定到节点 <b>" + target + "</b>", true
-		}
-
-	case strings.Contains(reason, "FailedScheduling") || strings.Contains(reason, "Unschedulable"):
-		return "<b>" + shortPod(message) + "</b> 调度失败：" + zhScheduleWhy(message), true
-
-	case strings.Contains(reason, "Started"):
-		if c := containerOf(message); c != "" {
-			return "容器 <b>" + c + "</b> 已启动（Pod " + shortPod(message) + "）", true
-		}
-		return "容器已启动（" + strings.TrimSuffix(message, ".") + "）", true
-
-	case strings.Contains(reason, "Created"):
-		if c := containerOf(message); c != "" {
-			return "已创建容器 <b>" + c + "</b>（Pod " + shortPod(message) + "）", true
-		}
-
-	case strings.Contains(reason, "Pulled"):
-		return "镜像拉取完成：" + imageOf(message), true
-
-	case strings.Contains(reason, "Pulling"):
-		return "开始拉取镜像：" + imageOf(message), true
-
-	case strings.Contains(reason, "Killing"), strings.Contains(reason, "Preempting"):
-		return "<b>" + shortPod(message) + "</b> 收到停止指令：" + zhKillReason(message), true
-
-	case strings.Contains(reason, "BackOff"), strings.Contains(reason, "Failed"):
-		return "<b>" + shortPod(message) + "</b> 启动/运行失败：" + zhBackoff(message), true
+	if kind != "PodGroup" {
+		return "", false
 	}
-	return "", false
-}
-
-// shortPod 从 k8s 事件原文里抠出 Pod 名：原文多数形如 "Pod sandbox changed, ..." 或
-// "Successfully assigned <ns>/<pod> to <node>"，抠不出来就退回整句。
-func shortPod(message string) string {
-	if i := strings.Index(message, "assigned "); i >= 0 {
-		rest := message[i+len("assigned "):]
-		if j := strings.Index(rest, " to "); j > 0 {
-			s := rest[:j]
-			if k := strings.LastIndex(s, "/"); k >= 0 {
-				return s[k+1:]
-			}
-			return s
-		}
-	}
-	for _, p := range strings.Fields(message) {
-		if strings.Contains(p, "-") && (strings.Contains(p, "worker") || strings.Contains(p, "-0") || strings.HasSuffix(p, "-1")) {
-			return strings.Trim(p, ",.:;")
-		}
-	}
-	return "Pod"
-}
-
-// containerOf 从 "Created container worker" / "Started container worker" 里取容器名
-func containerOf(message string) string {
-	if i := strings.Index(message, "container "); i >= 0 {
-		s := message[i+len("container "):]
-		s = strings.TrimSuffix(strings.TrimSpace(s), ".")
-		if !strings.Contains(s, " ") {
-			return s
-		}
-	}
-	return ""
-}
-
-func imageOf(message string) string {
-	if i := strings.Index(message, `image "`); i >= 0 {
-		s := message[i+len(`image "`):]
-		if j := strings.Index(s, `"`); j > 0 {
-			return s[:j]
-		}
-	}
-	return "—"
+	// PodGroup 的事件是"这一组 Pod 能不能一起放"，主语必须是 PodGroup/作业，不能是单 Pod。
+	// 原文形如 "PodGroup 未就绪, 8 minAvailable" / "8/8 tasks in gang unschedulable: ..."，
+	// 交给 zhScheduleWhy 做词表替换后拼成一句人话；作业名由调用方（Event.Subject）带上。
+	return "gang 状态：" + zhScheduleWhy(message), true
 }
 
 // zhScheduleWhy 把 k8s 的调度失败原因（"0/3 nodes are available: 3 Insufficient nvidia.com/gpu,
@@ -525,83 +377,8 @@ func zhScheduleWhy(message string) string {
 	return strings.TrimSuffix(out, ".")
 }
 
-func zhKillReason(message string) string {
-	switch {
-	case strings.Contains(message, "because of preempt"):
-		return "被更高优先级的作业抢占"
-	case strings.Contains(message, "because of reclaim"):
-		return "出借队列要回收自己的配额"
-	case strings.Contains(message, "Container failed"):
-		return "容器异常退出后重建"
-	}
-	return "驱逐或重建"
-}
-
-func zhBackoff(message string) string {
-	if i := strings.LastIndex(message, ":"); i >= 0 {
-		return strings.TrimSpace(message[i+1:])
-	}
-	return strings.TrimSuffix(message, ".")
-}
-
 func oneLine(s string) string {
 	return strings.Join(strings.Fields(s), " ")
-}
-
-func jobNameFromPod(pod string) string {
-	if i := strings.LastIndex(pod, "-"); i > 0 {
-		return pod[:i]
-	}
-	return pod
-}
-
-// gpuOfPod 取一个 Pod 占几张卡：优先用快照里的实算值，其次用该作业的 gpuPerPod，取不到按 1 张算
-// （meta 里已说明「释放卡数按 Pod 的 GPU 请求求和」）。
-func gpuOfPod(s *snapshot, pod, job string) int64 {
-	if s == nil {
-		return 1
-	}
-	for _, p := range s.Pods {
-		if p.Name == pod && p.GPU > 0 {
-			return p.GPU
-		}
-	}
-	if j, ok := findJob(s, "gpu-pool", job); ok && j.GPUPerPod > 0 {
-		return j.GPUPerPod
-	}
-	return 1
-}
-
-// preemptor 推断「谁抢了谁」：取当前 Pending 且优先级最高的作业。
-// K8s/Volcano 都不记录 preemptor 与 victim 的对应关系，所以这里只能给出推断，返回的第二个值就是依据。
-func preemptor(s *snapshot, victim string) (string, string) {
-	if s == nil {
-		return "", ""
-	}
-	var best *jobInfo
-	for i := range s.Jobs {
-		j := &s.Jobs[i]
-		if j.Name == victim || j.Phase == "Running" {
-			continue
-		}
-		if j.Priority > 0 && (best == nil || j.Priority > best.Priority) {
-			best = j
-		}
-	}
-	if best == nil {
-		return "", ""
-	}
-	return fmt.Sprintf("%s（priority=%d，queue=%s）", best.Name, best.Priority, best.Queue),
-		"推断依据：该作业仍在排队且优先级高于受害方；Cluster 不记录 preemptor→victim 的对应字段"
-}
-
-func sortedKeys(m map[string]bool) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
 }
 
 func queueAllocated(s *snapshot, name string) int64 {

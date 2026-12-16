@@ -73,7 +73,7 @@ Windows 也行，是新环境「先确认代码没问题」的第一道关口。
   `Queue.status.state`：两把锁不同步时会出现"页面显示冻结、Kueue 照样发配额"（或反过来）。冻结下作业
   仍然可以提交，只是停在准入前、不创建 Pod。
 - **看操作记录**：控制台侧栏「操作记录」（`/audit.html`，接口 `GET /api/audit?limit=`）。
-  前端动作不再进「调度事件」；队列状态变化本身也不再进（只留任务事件），所以冻结在事件页是 0 条，
+  前端动作不再进「调度事件」；队列状态变化本身也不再进（事件只留 PodGroup 相关），所以冻结在事件页是 0 条，
   只看得到操作记录。作业因冻结卡在准入前的表现是「任务队列」页 Pending + 任务详情里的 `Suspended`。
   落盘文件由 `-audit-log` 指定，线上是 `/var/log/gpu-console-audit.log`（JSON Lines，一行一条）：
   `tail -f /var/log/gpu-console-audit.log`、`jq -c 'select(.action=="freeze")' …` 都能直接用。

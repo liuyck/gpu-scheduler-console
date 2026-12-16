@@ -334,4 +334,5 @@ for _, task := range node.Tasks {
 - `borrowingLimit` 用整份 `kubectl apply` 会把 `dept-c` 退回旧值，只能逐对象 `patch` / `replace`；
 - `borrowingLimit` 不追溯已准入作业；最终选择删掉它，以集群上限为准；
 - Volcano 的 `preempt` 在 v1.12 没有优先级门槛，抢占完全靠 Kueue 准入与优先级；
-- 事件面板别把节点/ Pod 事件混进来：调度事件只留任务事件，操作记录走日志（`/api/audit`）。
+- 事件面板别把节点/ Pod / Job 事件混进来：调度事件只围绕 **PodGroup**（相位变化、gang 结论、被抢占回收），
+  操作记录走日志（`/api/audit`）。

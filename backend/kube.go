@@ -134,23 +134,27 @@ type jobInfo struct {
 	WorkloadPriority int64
 	Orphan           bool   // Kind=PodGroup 且没有宿主 Job：字段无法反算，界面上必须显式标注
 	PodGroup         string // 归属的 PodGroup 名（真实集群里是 "<job>-<uid>" 或 "podgroup-<uid>"）
-	Priority         int64
-	PriorityCls      string
-	MinMember        int64
-	GPUPerPod        int64
-	Replicas         int64
-	GPUTotal         int64
-	Running          int64
-	Pending          int64
-	Succeeded        int64
-	CreatedAt        time.Time
-	NodeNames        []string
-	Pods             []string
-	Conditions       []conditionInfo
-	Selector         *metav1.LabelSelector
-	Taints           []corev1.Taint
-	Affinity         *corev1.Affinity
-	Annotations      map[string]string
+	// PodGroupPhase 是 PodGroup.status.phase 原值（Pending/Inqueue/Running/Unknown）。
+	// 与 Phase 分开存：Phase 是作业视角（batch Job 折算，含 Completed/Failed），
+	// 调度事件只认 PodGroup 这一层，不能拿作业的终态去冒充调度相位。
+	PodGroupPhase string
+	Priority      int64
+	PriorityCls   string
+	MinMember     int64
+	GPUPerPod     int64
+	Replicas      int64
+	GPUTotal      int64
+	Running       int64
+	Pending       int64
+	Succeeded     int64
+	CreatedAt     time.Time
+	NodeNames     []string
+	Pods          []string
+	Conditions    []conditionInfo
+	Selector      *metav1.LabelSelector
+	Taints        []corev1.Taint
+	Affinity      *corev1.Affinity
+	Annotations   map[string]string
 	// 抢占痕迹：「被谁抢、什么时候、什么原因」唯一权威的来源是 Kueue 写在 Workload 上的
 	// Evicted=True / Preempted=True 条件（k8s Event 一小时就过期，不能当账本）。
 	// 早期这里只有 LastPreemptAt 一个空字段，从未赋值——所以「被抢占」这件事在页面上根本不存在，
@@ -741,6 +745,7 @@ func (c *cluster) loadJobs(ctx context.Context, s *snapshot, allPods []corev1.Po
 				}
 				merged = true
 				s.Jobs[i].PodGroup = name
+				s.Jobs[i].PodGroupPhase, _, _ = unstructured.NestedString(item.Object, "status", "phase")
 				if s.Jobs[i].MinMember == 0 {
 					s.Jobs[i].MinMember = nestedInt64(item.Object, "spec", "minMember")
 				}
@@ -768,6 +773,7 @@ func (c *cluster) loadJobs(ctx context.Context, s *snapshot, allPods []corev1.Po
 			j.MinMember = nestedInt64(item.Object, "spec", "minMember")
 			j.Priority = nestedInt64(item.Object, "spec", "priority")
 			j.Phase, _, _ = unstructured.NestedString(item.Object, "status", "phase")
+			j.PodGroupPhase = j.Phase
 			j.Running = nestedInt64(item.Object, "status", "running")
 			j.Pending = j.MinMember - j.Running
 			if j.Pending < 0 {

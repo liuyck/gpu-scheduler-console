@@ -433,14 +433,15 @@ Running      │    —         —      —     —      —     已调度
 
 ## 7. 事件时间线
 
-Volcano 没有事件流 API，时间线由多路合并（每条带 `source`，前端用不同颜色区分），**按时间倒序插入**：
+Volcano 没有事件流 API，时间线由多路合并（每条带 `source`，前端用不同颜色区分），**按时间倒序插入**。
+**口径：事件只围绕 PodGroup**——PodGroup 的相位与 gang 结论是调度层的账本；Job 与 Pod 的状态变化不进这条线。
 
 | source | 来源 | 例子 |
 |---|---|---|
-| `console-diff` | 每轮快照与上一轮 diff（只 diff 作业） | "train-llm-01 从 Pending 变为 Running"、"train-b gang 无法满足：缺 4 张" |
-| `k8s-event` | 原生 `events.k8s.io`（Job / PodGroup 相关） | "作业被 Volcano 抢占：驱逐 8 个 Pod，释放 8 张卡" |
-| `volcano-condition` | PodGroup condition 变化 | "Unschedulable: queue resource not enough" |
-| `kueue-condition` | Workload 的 `Evicted` / `Preempted` 条件 | "trrain-test-2 被队列 dept-b 抢占（cohort 内回收）：释放 8 张卡…" |
+| `podgroup-diff` | 每轮快照里 `PodGroup.status.phase` 的变化 | "train-llm-01 PodGroup 进入队列：等待 gang 满足"、"PodGroup 满足 gang，4 个 Pod 全部落地" |
+| `volcano-condition` | PodGroup condition 变化（Unschedulable） | "train-b gang 无法满足：缺 4 张" |
+| `k8s-event` | 原生 `events.k8s.io` 中 **InvolvedObject.Kind=PodGroup** 的事件 | "gang 状态：整组还没凑齐" |
+| `kueue-condition` | Workload 的 `Evicted` / `Preempted` 条件（落点为「PodGroup 被收回」） | "trrain-test-2 的 PodGroup 被队列 dept-b 抢占（cohort 内回收）：释放 8 张卡…" |
 
 **被抢占为什么要单独一路（`kueue-condition`）**：k8s Event 一小时就过期，而"这个作业是被抢走的"
 是必须长期追得到的事实。只靠 Event 的话，时间线上很快只剩"Pending → 等配额"，读者看不出它曾经在跑，
@@ -451,34 +452,34 @@ Volcano 没有事件流 API，时间线由多路合并（每条带 `source`，�
 - 抢占方（`preemptor path: /gpu-cohort/cq-dept-b` → `dept-b`）从原文里抠出来，不用"按优先级猜"；
 - k8s 里那条英文 `Stopped … Preempted to accommodate …` 被显式跳过，同一次抢占只留一条中文记录。
 
-**只留任务事件（后续收敛）**：事件页原先还混着节点卡位变化（`节点 gpu-node-01 卡位占用 7→8`）、
-逐 Pod 的调度流水（`Successfully assigned … to …`）、队列 allocated 数字跳动、Kueue Workload 名字变更。
-这些都不回答"这个作业为什么没跑起来"，只负责把真正有用的几条挤到第二屏。
-现在 `eventStore.add()` 入口只放行两类 `kind`：
+**只留 PodGroup（2026-12-16 口径收敛）**：事件页原先还混着节点卡位变化（`节点 gpu-node-01 卡位占用 7→8`）、
+逐 Pod 的调度流水（`Successfully assigned … to …`）、Job 的 `Created/Completed/Failed`、队列 allocated 数字跳动、
+Kueue Workload 名字变更。这些都不回答"这个 PodGroup 为什么没落地"，只负责把真正有用的几条挤到第二屏。
+现在 `eventStore.add()` 入口只放行一个 `kind`：
 
 | 保留 | 说明 |
 |---|---|
-| `job` | 作业阶段变化、被抢占/回收（按受害作业聚合）、Job 对象的 k8s 事件 |
-| `podgroup` | 这个作业的 gang 无法满足（Volcano 的 Unschedulable 结论，已翻译成"缺几张卡"） |
+| `podgroup` | PodGroup 相位变化（Inqueue → Running）、gang 无法满足（Volcano 的 Unschedulable，已翻译成"缺几张卡"）、PodGroup 被抢占/回收、PodGroup 对象自己的 k8s 事件 |
 
-节点、Pod、队列、Workload 一律不进：节点看「节点与卡位」页，队列的动作看「操作记录」，Pod 级流水属于
-`kubectl describe`。同一作业内**逐 Pod 的流水也剔掉**（`perPodNoise()`）：Volcano 每个 Pod 发一条
-`SuccessfulCreate`（"Created pod: trrain-test-2-clsw7"），8 个 Pod 就是 8 条，只说明"作业在被创建"，
-不说明"为什么没跑起来"；Kueue 的 `declared finished` 同理会与作业状态 diff 重复。
+**Job 与 Pod 的状态变化一律不进**：`batch Job` 的 `Completed/Failed`、`spec.suspend` 翻转属于作业对象生命周期，
+作业行已有状态与原因；Pod 的绑定/启停/驱逐属于 `kubectl describe`。节点、队列、Workload 同理
+（节点看「节点与卡位」页，队列动作看「操作记录」）。
+落点上还有一条：抢占不再按"受害 Pod"聚合上报，而是写成"某个 PodGroup 被收回"——Pod 的增减只是它的结果。
 过滤放在 `add()` 而不是展示层，环形缓冲里也不再存这些，翻页与计数不会被稀释。
 
-`podgroup` 那类结论只对**还在排队**的作业成立：作业已 `Completed`/`Failed`，或已经有 Pod 跑起来时，
+`podgroup` 那类结论只对**还在排队**的 PodGroup 成立：宿主作业已 `Completed`/`Failed`，或已经有 Pod 跑起来时，
 PodGroup 上残留的 `Unschedulable` 是它当初排队留下的历史，再刷一条「整组放不下」等于把历史当现状
-（还会配上「集群空闲 16 张却放不下」这种自相矛盾的话），所以这两类作业直接跳过。
+（还会配上「集群空闲 16 张却放不下」这种自相矛盾的话），所以这两类直接跳过。
 
 **时间线只显示 `msg`，不显示 subject**：所以每条翻译后的句子都自带作业名（"trrain-test-2 gang 无法满足：
 缺 8 张"），PodGroup 的事件也统一写成"gang 状态：整组已就绪 / 整组还没凑齐"，不会出现
 "Pod 调度失败"这种不知道在说谁的句子。
 
 **为什么必须多路合并、而不是只放 k8s Event**：信息在两个地方，缺一类就讲不清因果——
-k8s Event 会说"被抢占、驱逐了几个 Pod"，PodGroup condition 会说 `Unschedulable: 配额不够`
-（调度器自己的判断），`console-diff` 才能抓到**没有 Event 的变化**（例如作业从 Pending 直接变 Running、
+k8s Event（PodGroup 那几条）说得短、一小时就过期，PodGroup condition 会说 `Unschedulable: 配额不够`
+（调度器自己的判断），`podgroup-diff` 才能抓到**没有 Event 的相位变化**（例如 PodGroup 从 Pending 直接进 Inqueue、
 或者 Pod 还没创建就已经在排队）。
+Workload 的 `Evicted/Preempted` 条件则是抢占的唯一长期账本（见上一段），它把结论落在"哪个 PodGroup 被收回"上。
 
 **为什么每条都带 source、为什么按时间倒序**：source 是为了让用户分清"这是集群说的（可信）"和
 "这是控制台推出来的（可能不准）"，不把推断伪装成事实；倒序是因为运维看时间线永远只关心最近发生了什么，
@@ -488,16 +489,16 @@ k8s Event 会说"被抢占、驱逐了几个 Pod"，PodGroup condition 会说 `U
 
 早期还有一个 `console-action` 源，把控制台的写操作也塞进事件流。结果是**一次冻结出现两条事件**：
 `handleQueueState` patch 完 `stopPolicy` 当场记一条 `console-action`，下一轮快照 `diff` 又看到
-`state` 从 `Open` 变 `Closed`，再记一条 `console-diff`——相差一个刷新周期，页面上看着像点了两下，
+`state` 从 `Open` 变 `Closed`，再记一条（当时还叫 `console-diff`）——相差一个刷新周期，页面上看着像点了两下，
 或者像"解冻又冻回去"。
 
 现在的划分：
 
 | | 调度事件（`/api/events`、原型「调度事件」页） | 操作记录（`/api/audit`、`/audit.html`） |
 |---|---|---|
-| 回答 | 任务（作业）发生了**什么**、为什么 | **谁**在控制台上做了什么 |
-| 来源 | `console-diff`（作业）/ `k8s-event`（Job、PodGroup）/ `volcano-condition` | 写接口自己记（`audit.go`） |
-| 一次冻结 | **0 条**（队列变化不属于任务事件） | 1 条（谁点的、目标 `queue/dept-a`、结果 ok） |
+| 回答 | PodGroup 在调度层发生了**什么**、为什么 | **谁**在控制台上做了什么 |
+| 来源 | `podgroup-diff` / `k8s-event`（仅 PodGroup）/ `volcano-condition` / `kueue-condition` | 写接口自己记（`audit.go`） |
+| 一次冻结 | **0 条**（队列变化不属于调度事件） | 1 条（谁点的、目标 `queue/dept-a`、结果 ok） |
 | 存储 | 内存环形缓冲 400 条 | 内存环形缓冲 500 条 + `/var/log/gpu-console-audit.log`（JSON Lines） |
 
 操作记录用 JSON Lines 落盘是刻意的：一行一条，`tail`、`grep`、`jq`、`logrotate` 都不用额外适配；

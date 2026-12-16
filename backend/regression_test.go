@@ -95,15 +95,16 @@ func TestPriorityClassValueIsUsedForDowngrade(t *testing.T) {
 }
 
 // 评审 D10：k8s 原生事件要有中文结论（原文留在 meta 里可追溯）。
+//
+// 口径变更（2026-12-16）：调度事件只围绕 PodGroup，Pod / Job 的原生事件不再进时间线，
+// 所以这里只验证 PodGroup 的翻译与非 PodGroup 的拒收。
 func TestKubeEventTranslated(t *testing.T) {
 	cases := []struct {
 		kind, reason, msg string
 		want              string
 	}{
-		{"Pod", "Scheduled", "Successfully assigned gpu-pool/tc-fill-a-worker-0 to k3s-server", "已由调度器绑定到节点"},
-		{"Pod", "FailedScheduling", "0/3 nodes are available: 3 Insufficient nvidia.com/gpu.", "GPU 卡数不够"},
-		{"Pod", "Started", "Started container worker", "已启动"},
-		{"Pod", "Killing", "Stopping container worker", "收到停止指令"},
+		{"PodGroup", "NotReady", "PodGroup 未就绪, 4 minAvailable", "整组还没凑齐"},
+		{"PodGroup", "Unschedulable", "8/8 tasks in gang unschedulable: 0/3 nodes are available: 3 Insufficient nvidia.com/gpu", "GPU 卡数不够"},
 	}
 	for _, c := range cases {
 		got, ok := zhKubeEvent(c.kind, c.reason, c.msg)
@@ -113,11 +114,20 @@ func TestKubeEventTranslated(t *testing.T) {
 		if !strings.Contains(got, c.want) {
 			t.Fatalf("%s/%s 译文缺少 %q：%s", c.kind, c.reason, c.want, got)
 		}
-		for _, ascii := range []string{"Successfully assigned", "nodes are available"} {
+		for _, ascii := range []string{"minAvailable", "nodes are available"} {
 			if strings.Contains(got, ascii) {
 				t.Fatalf("%s/%s 译文里还留着英文原文: %s", c.kind, c.reason, got)
 			}
 		}
+	}
+	// Pod / Job 的事件不属于调度事件：不翻译，调用方也不会入库（jobScoped 只放行 podgroup）。
+	for _, kind := range []string{"Pod", "Job", "VolcanoJob"} {
+		if _, ok := zhKubeEvent(kind, "Created", "Created pod: x-worker-0"); ok {
+			t.Fatalf("%s 的事件不该被当作调度事件翻译", kind)
+		}
+	}
+	if jobScoped("job") || jobScoped("pod") || !jobScoped("podgroup") {
+		t.Fatal("事件白名单必须只放行 podgroup（Job/Pod 的状态变化不上报）")
 	}
 }
 
