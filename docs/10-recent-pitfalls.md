@@ -509,7 +509,8 @@ patch 覆盖。凡是 patch 里带上的字段，都必须与清单、文档同�
 kubectl get clusterqueue cq-<queue> -o jsonpath='{.spec.preemption.reclaimWithinCohort}'
 ```
 
-期望 `Any`（`reclaimable=false` 的独占队列不写 preemption，只有自建 cohort）。
+期望 `Any`。四个部门 CQ 现在**一律**进 `gpu-cohort` 并写 `Any`（不再看 Volcano 的
+`Queue.spec.reclaimable`，见下一节）。
 
 
 ## 「回收 4 张卡却只显示 2 个卡位」：卡数取错分母
@@ -546,3 +547,46 @@ et5 整组仍在落地：已落地 4 张 / 共需 5 张，已确认卡位 gpu-no
 
 单测：`TestSlotWaitsAllPodsThenRecyclesFullSet`、`TestSlotExactUsesDeclaredPodCount`、
 `TestCompletedWithConfirmedSlots`、`TestCompletedWithoutFullSlotsUsesLanded`、`TestSlotTextCards`。
+
+## at12 为什么 Failed：Volcano 跨队列 reclaim 把 gang 作业拆了
+
+现象：`at12`（dept-a，`completions=8 parallelism=8`，`minMember=8`，`backoffLimit: 0`）跑着跑着整组 Failed，
+而 Kueue 侧没报任何配额问题。
+
+真因不在 Kueue，在**落地层**：`ct2`（dept-c）进缓存时，dept-c 名义配额 8、实际只用 4，
+Kueue 直接准入；但物理 24 张已被 at12(8)+bt1(8)+ct1(4)+dt1(4) 占满，三节点都
+`Insufficient nvidia.com/gpu`。Volcano 的 reclaim 插件看到别的队列「超额」，就按 Pod 抢：
+
+```
+Try to reclaim Task gpu-pool/at12-69jlf for Tasks gpu-pool/ct2-b4wrl
+Evicting pod at12-69jlf, because of reclaim
+```
+
+gang 是**全有或全无**：拿走 1 个 Pod，`minMember=8` 立刻不成立，剩余 7 个也退出；
+`backoffLimit: 0` 让 Job 一次触顶直接 `BackoffLimitExceeded → Failed`（同一轮 `bt1` 也被抢死）。
+
+为什么它敢抢：四个 Volcano Queue 的 `spec.capability` 全空（这是刻意的，见 `deploy/queues.yaml`），
+调度器算出 `deserved ... nvidia.com/gpu 8000`，认为「别的队列多占了」；加上全员 `priority=0`、
+无 `guarantee`，挑谁全看遍历顺序。根子是 `ΣnominalQuota=28 > 物理 24`，超额部分本该只排队。
+
+**处置（方案 2，已落地）**：关掉 Volcano 的跨队列 reclaim，跨队列回收只交给 Kueue
+（`reclaimWithinCohort: Any`，以整组 Workload 为单位驱逐，不会拆 gang）。
+
+```bash
+kubectl patch queue dept-a --type=merge -p '{"spec":{"reclaimable":false}}'   # b/c/d 同
+```
+
+配套三个改动：
+
+1. `deploy/queues.yaml` 四队列改 `reclaimable: false`，并在文件头写清两套同名概念的边界；
+2. `handleQueueCreate` 写 Volcano Queue 时**固定** `reclaimable: false`（不再跟随请求参数）；
+3. `ensureClusterQueue` 去掉 `reclaimable` 入参：Kueue 的 cohort 归属与 Volcano 的抢占开关彻底解耦。
+   之前两者共用一个参数，控制台改一次配额就把 `cq-dept-b` 从 cohort 里踢出去
+   （`reclaimWithinCohort` 变成 `Never`，借不到也收不回），这是同一个 bug 的另一半。
+
+**验证**（真集群）：裸 Pod `probe-reclaim`（6 卡、无节点放得下、`queue-name: dept-b`）保持
+`Pending <none>`；`at15/ct1/dt2` 全部原样 Running；调度器日志 90 秒内无 `Try to reclaim` / `Evicting`。
+改配额后复核：四 CQ 的 `reclaimWithinCohort` 均为 `Any`，`cq-dept-b` 配额回到 4。
+
+**教训**：Kueue 管准入、Volcano 管落地，两层**不能都做回收**。准入层的回收知道 gang 边界，
+落地层的 reclaim 只认 Pod —— 同一个集群里同时开两条回收路径，迟早拆掉一个整组作业。

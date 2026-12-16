@@ -334,7 +334,13 @@ kubectl -n gpu-pool get pods -l job-name=kueue-infer-4p                    # 4 �
 | 层 | 对象 | 命名 | 归属 |
 |---|---|---|---|
 | 准入 | `ClusterQueue` / `LocalQueue` | `cq-dept-a` / `lq-dept-a`（`cq-<queue>` / `lq-<queue>`） | Kueue |
-| 放置 | `Queue`（`scheduling.volcano.sh/v1beta1`） | 影子对象 `dept-a/b/c/d`，**只提供 weight/reclaimable**；Volcano 自带的 `default`/`root` 不参与业务 | Volcano |
+| 放置 | `Queue`（`scheduling.volcano.sh/v1beta1`） | 影子对象 `dept-a/b/c/d`，**只提供 weight**，`reclaimable` 恒为 `false`；Volcano 自带的 `default`/`root` 不参与业务 | Volcano |
+
+> **回收只在准入层做。** 跨队列回收由 Kueue 的 `reclaimWithinCohort: Any` 承担，以整组 Workload 为单位
+> 驱逐；Volcano 侧的 `Queue.spec.reclaimable` 固定 `false`，否则它的 reclaim 插件会按 Pod 抢人，
+> 把 `minMember=N` 的 gang 作业拆成半组、`backoffLimit: 0` 时直接 Failed（事故复盘见
+> `10-recent-pitfalls.md` 的「at12 为什么 Failed」）。注意两处同名但语义不同：
+> Volcano 的 `reclaimable` 是“落地层是否允许被抢”，Kueue 的 cohort 归属在 `ClusterQueue.cohortName`。
 
 映射关系是很直白的一一对应：作业上写 `kueue.x-k8s.io/queue-name=lq-dept-a` 进 Kueue，
 PodGroup 上写 `spec.queue=dept-a` 进 Volcano；两者由控制台在提交时一起写入，所以不存在"同名撞上"的猜测。

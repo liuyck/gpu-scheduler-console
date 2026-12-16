@@ -16,13 +16,22 @@
 # 既然准入只认 Kueue，落地层就不再设上界；这样 Kueue 批准的借用能真正落地。
 #
 # 语义速查：
-#   reclaimable —— 本队列占着空闲卡时，是否允许别的队列把卡要回去；true 才进共享 cohort
+#   reclaimable —— 本队列已发出的卡，是否允许**别的队列**在 Volcano 层把它要回去。
+#                  本项目固定 **false**：跨队列回收只由 Kueue 做（InCohortReclamation，
+#                  以 Workload 为单位整组驱逐），Volcano 再抢一遍是按 Pod 抢的，
+#                  会把 gang 作业拆成半组 —— at12 就是这样失败的（minMember=8，
+#                  被 Volcano reclaim 拿走 1 个 Pod → gang 断裂 → backoffLimit=0 → Job Failed）。
 #   deserved    —— proportion 插件算出的当前应得份额，写在 spec.deserved（不是 status！）
 #   weight      —— 集群空闲时按权重分账
 #   （capability 不设；页面上的「配额」一律读 Kueue nominalQuota）
 #
+# 注意 reclaimable 是**两套账**上的同名概念，不要混：
+#   Volcano Queue.spec.reclaimable  → 落地层是否允许被抢（本项目恒为 false）
+#   Kueue ClusterQueue.cohortName   → 准入层是否进共享 cohort（决定能否借用/被回收）
+# 借用与回收的演示语义仍然完整，只是由 Kueue 执行、以整组 Workload 为单位。
+#
 # 为什么不设 guarantee：配额只要一个数字就够用。准入配额负责隔离（谁也不能超），
-# ΣnominalQuota ≤ 集群总卡数负责平台侧永远有卡可用，reclaimable 负责把已发出的卡收得回来；
+# ΣnominalQuota ≤ 集群总卡数负责平台侧永远有卡可用，Kueue 的 cohort 回收负责把已发出的配额收得回来；
 # 再叠一层 guarantee 会变成「保底 + 借用」两套账，页面和运维都得同时理解两套规则。
 #
 # 真实集群上踩过的坑（v1.12 CRD 实测）：
@@ -40,7 +49,7 @@ metadata:
     console.department: 大模型应用部
 spec:
   weight: 1
-  reclaimable: true
+  reclaimable: false
 ---
 apiVersion: scheduling.volcano.sh/v1beta1
 kind: Queue
@@ -52,7 +61,7 @@ metadata:
     console.department: 智能计算平台部
 spec:
   weight: 1
-  reclaimable: true
+  reclaimable: false
 ---
 apiVersion: scheduling.volcano.sh/v1beta1
 kind: Queue
@@ -64,7 +73,7 @@ metadata:
     console.department: 视觉检索部
 spec:
   weight: 1
-  reclaimable: true
+  reclaimable: false
 ---
 apiVersion: scheduling.volcano.sh/v1beta1
 kind: Queue
@@ -76,4 +85,4 @@ metadata:
     console.department: 数据平台部
 spec:
   weight: 1
-  reclaimable: true
+  reclaimable: false

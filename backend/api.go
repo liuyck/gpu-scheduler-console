@@ -1185,7 +1185,7 @@ func (a *App) handleQueueState(w http.ResponseWriter, r *http.Request) {
 // 新建队列要同时写两个控制器：Kueue 决定「能不能进来」，Volcano 决定「进来后落在哪」。
 //
 //	Kueue:   ClusterQueue cq-<name>（nominalQuota = 配额，准入闸门）+ LocalQueue lq-<name>（命名空间入口）
-//	Volcano: Queue <name>（只写 weight / reclaimable，**不写 capability**）
+//	Volcano: Queue <name>（只写 weight，reclaimable 恒 false，**不写 capability**）
 //
 // 只建 Volcano Queue 而不建 ClusterQueue，作业会因为找不到 LocalQueue 永远挂起；
 // 只建 ClusterQueue 而没有 Volcano Queue，Pod 拿到配额后没有落地载体。两边是配套关系，不能只做一半。
@@ -1193,7 +1193,8 @@ func (a *App) handleQueueState(w http.ResponseWriter, r *http.Request) {
 // 把已准入的作业永久挡在 Inqueue（见 handleQueueCreate 实现处的注释）。
 //
 // 没有 spec.guarantee：配额只有一个数字（nominalQuota）。平台侧要有卡可用，靠的是
-// ΣnominalQuota ≤ 集群总卡数 + reclaimable 允许回收（reclaimable 的队列才进共享 cohort）。
+// ΣnominalQuota ≤ 集群总卡数 + Kueue 的 cohort 回收（四个 CQ 都在 gpu-cohort 里）。
+// 回收只做一层：Volcano Queue 的 reclaimable 固定 false，避免按 Pod 抢、拆掉 gang 作业。
 func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 	body := struct {
 		Name        string `json:"name"`
@@ -1221,10 +1222,6 @@ func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 	if body.Namespace == "" {
 		body.Namespace = "gpu-pool"
 	}
-	reclaimable := true
-	if body.Reclaimable != nil {
-		reclaimable = *body.Reclaimable
-	}
 	obj := map[string]interface{}{
 		"apiVersion": "scheduling.volcano.sh/v1beta1",
 		"kind":       "Queue",
@@ -1233,8 +1230,12 @@ func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 			"labels": map[string]interface{}{"console.department": body.Name},
 		},
 		"spec": map[string]interface{}{
-			"weight":      body.Weight,
-			"reclaimable": reclaimable,
+			"weight": body.Weight,
+			// 落地层固定 reclaimable: false —— 跨队列回收只由 Kueue 做（InCohortReclamation），
+			// Volcano 再抢一遍会把整组 gang 作业拆掉：at12 就因为被 Volcano `reclaim` 拿走 1 个 Pod，
+			// minMember=8 的 gang 断裂、backoffLimit=0 让 Job 直接 Failed（详见 docs/10）。
+			// 注意：这个字段与 Kueue 的 cohort 归属无关，借用/回收语义仍在 ClusterQueue 上。
+			"reclaimable": false,
 			// 故意不写 capability：Volcano 的队列额度是第二道闸门，会把 Kueue 放行（含 cohort 借用）
 			// 的作业重新挡回去。配额只在 Kueue 的 nominalQuota 里表达，落地层不再设上限。
 		},
@@ -1254,7 +1255,7 @@ func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("queue %q 已存在（%s）", body.Name, cqName(body.Name))})
 		return
 	}
-	if err := a.ensureClusterQueue(ctx, body.Name, body.Dept, body.Capability, reclaimable); err != nil {
+	if err := a.ensureClusterQueue(ctx, body.Name, body.Dept, body.Capability); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "创建 ClusterQueue 失败: " + err.Error()})
 		return
 	}
@@ -1280,12 +1281,17 @@ func (a *App) handleQueueCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 // ensureClusterQueue 建/改 Kueue 侧的配额对象。nominalQuota 就是「配额」本身。
-// reclaimable 决定它是否进共享 cohort：进了 cohort 才可能被别的队列借用、也才可能被收回来。
+//
+// 队列**一律**进共享 cohort gpu-cohort：借用与回收的演示语义全部由 Kueue 承担
+// （borrowWithinCohort / reclaimWithinCohort，以整组 Workload 为单位）。
+// 这里刻意不看 Volcano 的 Queue.spec.reclaimable —— 那个字段只控制「落地层允许不允许被 Volcano 抢」，
+// 本项目恒为 false。两者曾共用一个参数，结果改一次配额就把 CQ 从 cohort 里踢出去
+// （cq-dept-b 变成 reclaimWithinCohort=Never、借不到也收不回），这正是要避免的串味。
 //
 // 必须同时覆盖 cpu / memory：Kueue 给 Pod 找 flavor 时要求「PodSet 请求的资源全部有归属」，
 // 只写 nvidia.com/gpu 会得到 `resource memory unavailable in ClusterQueue`，作业永远进不来。
 // cpu/memory 的额度不做精确治理，按每卡 4 核 / 16Gi 折算，够放行即可。
-func (a *App) ensureClusterQueue(ctx context.Context, queue, dept string, quota int64, reclaimable bool) error {
+func (a *App) ensureClusterQueue(ctx context.Context, queue, dept string, quota int64) error {
 	labels := map[string]interface{}{"console.department": queue}
 	obj := map[string]interface{}{
 		"apiVersion": "kueue.x-k8s.io/v1beta2",
@@ -1315,14 +1321,9 @@ func (a *App) ensureClusterQueue(ctx context.Context, queue, dept string, quota 
 			}},
 		},
 	}
-	if reclaimable {
-		// 共享 cohort：空闲配额可被借走，需要时按优先级收回来。
-		obj["spec"].(map[string]interface{})["cohortName"] = "gpu-cohort"
-		obj["spec"].(map[string]interface{})["preemption"] = clusterQueuePreemption()
-	} else {
-		// 不可回收 = 独占队列：不参与 cohort，既借不到别人的，也不会被借走。
-		obj["spec"].(map[string]interface{})["cohortName"] = cqName(queue)
-	}
+	// 共享 cohort：空闲配额可被借走，需要时按优先级（整组）收回来。
+	obj["spec"].(map[string]interface{})["cohortName"] = "gpu-cohort"
+	obj["spec"].(map[string]interface{})["preemption"] = clusterQueuePreemption()
 	_, err := a.cluster.dyn.Resource(gvrClusterQueue).Create(ctx, &unstructured.Unstructured{Object: obj}, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
 		// 已存在就改成新配额：改配额与建队列走同一条路径，行为一致。
@@ -1399,7 +1400,7 @@ func (a *App) handleQueueCapability(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 先改准入层：配额收紧时，Kueue 会阻止新作业进来；已经在跑的不会被它赶走，这是预期行为。
-	if err := a.ensureClusterQueue(ctx, name, cur.Dept, *body.Capability, cur.Reclaimable); err != nil {
+	if err := a.ensureClusterQueue(ctx, name, cur.Dept, *body.Capability); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "更新 ClusterQueue 失败: " + err.Error()})
 		return
 	}
