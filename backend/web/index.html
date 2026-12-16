@@ -497,15 +497,22 @@ function stateTag(s){
 
 function renderBars(){
   var el=document.getElementById('overviewBars'), h='';
+  // 满刻度不再是写死的 12 张：每行按「本队列配额」画满，行宽按配额在最大配额中的占比，
+  // 否则 8/8 的队列也只能画到 66%，右边凭空多出一截「空闲」。
+  var maxScale=1;
+  QUEUES.forEach(function(q){ maxScale=Math.max(maxScale, q.cap||0, q.used||0); });
   QUEUES.forEach(function(q){
-    var total=q.cap, own=Math.min(q.used-q.borrow<0?0:q.used-q.borrow,total), borrow=Math.max(q.used-own,0);
-    var scale=12; // 满刻度显示 12 张
-    var wOwn=Math.min(own/scale*100,100), wBor=Math.min(borrow/scale*100,100-wOwn);
+    var cap=q.cap||0, own=Math.min(q.used,cap), borrow=Math.max(q.used-own,0);
+    var denom=Math.max(cap, q.used, 1);
+    var wOwn=own/denom*100, wBor=borrow/denom*100;
+    var wTrack=denom/maxScale*100;
     h+='<div class="bar-row">'
       +'<div class="nm">'+q.name+'</div>'
-      +'<div class="bar-track">'
-        +'<div class="bar-seg own" style="width:'+wOwn+'%"></div>'
-        +(wBor>0?'<div class="bar-seg borrow" style="width:'+wBor+'%"></div>':'')
+      +'<div style="width:'+wTrack+'%">'
+        +'<div class="bar-track">'
+          +'<div class="bar-seg own" style="width:'+wOwn+'%"></div>'
+          +(wBor>0?'<div class="bar-seg borrow" style="width:'+wBor+'%"></div>':'')
+        +'</div>'
       +'</div>'
       +'<div class="meta">'+q.used+' / '+q.cap+' 张'+(borrow>0?'（借用 '+borrow+'）':'')+'</div>'
     +'</div>';
