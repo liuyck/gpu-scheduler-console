@@ -110,7 +110,7 @@ K8s 对象长什么样。细节见 `docs/01-architecture.md` §9。
 **操作记录是另一条线**：原型「调度事件」只放 **PodGroup 层**的事实（PodGroup 相位变化 / PodGroup 被抢占回收 /
 PodGroup 的 k8s 原生 Event / gang 无法满足的结论）。Job 与 Pod 的状态变化（Completed、Failed、Pod 绑定到节点、
 容器启停）都不进这条时间线——作业行已有状态与原因，Pod 流水属于 `kubectl describe`。
-每条 PodGroup 事件都写清**落在哪几张卡位**并带卡数：`at6 绑定至 gpu-node-01 卡位 #1、#3-#4、gpu-node-02 卡位 #6，占用 4 张卡`；整组结束时用上一次的真实卡位写回收：`at7 整组结束，回收 2 张卡（原占 gpu-node-02 卡位 #1-#2）`。卡位号来自节点注解 `gpu-pool.fake/alloc` 里 kubelet 认账的 deviceID，与页面卡位图同源。
+每条 PodGroup 事件都写清**落在哪几张卡位**并带卡数：`at6 绑定至 gpu-node-01 卡位 #1、#3-#4、gpu-node-02 卡位 #6，占用 4 张卡`；整组结束时用上一次的真实卡位写回收：`at7 整组结束，回收 2 张卡（原占 gpu-node-02 卡位 #1-#2）`。卡位号来自节点注解 `gpu-pool.fake/alloc` 里 kubelet 认账的 deviceID，与页面卡位图同源。注解还没回写时**不猜格号**，先发一条只带节点和卡数的落地事件（`at11 绑定至 gpu-node-01、gpu-node-02，占用 2 张卡`），真值到齐后再补一条 `at11 卡位落定：gpu-node-01 卡位 #1、gpu-node-02 卡位 #6，占用 2 张卡`。
 节点卡位变化、队列数字跳动同样不进：节点看「节点与卡位」页，队列动作看「操作记录」。
 控制台上的动作（冻结、改配额、提交、置顶、驱逐）不进事件流，改记到 `audit.go`，由独立页面
 `/audit.html`（接口 `GET /api/audit`）查看，同时以 JSON Lines 追加到 `-audit-log` 指定的文件。
