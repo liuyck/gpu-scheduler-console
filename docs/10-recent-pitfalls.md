@@ -1,0 +1,190 @@
+# 10. 最近的坑与处理（2026-12-15 ~ 12-16）
+
+这段时间的问题集中在两类：**调度语义被误读**、**判断依据找错层**。每条都按「现象 → 根因 → 处理 → 怎么验证」记录，方便复现和交接。
+
+| # | 坑 | 一句话结论 |
+|---|---|---|
+| 1 | 断言「项目没有自研调度插件」 | 仓库里就有 `scheduler-plugin/zoneaware`，且线上正在跑 |
+| 2 | 页面找不到「偏好设置」 | 控制台把软偏好和硬约束写进同一个 `zone` 字段，`nodeSelector` 先砍候选 |
+| 3 | 探针一提交就 Pending | 探针带了 `PodGroup.minResources`，被 Volcano 的 proportion 判队列额度不足 |
+| 4 | `minResources` 里带 GPU 必卡 | proportion 把它当入队额度，跟 weight 份额比，和 Kueue 配额打架 |
+| 5 | 「钩子没生效」 | 日志轮转太快，事后 `--tail` 只能看到几分钟，得当场触发一次分配 |
+| 6 | `test-h.sh` 跑出来全错 | 脚本写死旧 kind 集群的节点名，拓扑早换了 |
+| 7 | 同一件事四处文档四个说法 | 状态标记必须带日期 + 证据位置，否则必然互相矛盾 |
+| 8 | 把 `minMember=1` 说成「整组 8 张必须同时落地」 | gang 规模读 `PodGroup.spec.minMember`，不是 `replicas` |
+| 9 | 把 `PodsReadyTimeout` 写成「被队列抢占」 | `Evicted=True` 不等于被抢占，要认 `preempt` / `reclamation` 语义 |
+| 10 | 队列显示 24、KPI 显示 16 | 两个口径：Kueue 准入即记账 vs 已绑定 Pod 实算 |
+
+---
+
+## 1. 「项目里没有自研调度插件」——错得最离谱的一条
+
+**现象**：讨论「偏好怎么验证」时，我先查了 volcano configmap 和调度器日志，看到 tiers 里有 `zoneaware` 却没去仓库翻代码，直接下了「项目没有自研插件，偏好只存在于 API 字段里」的结论。用户当场指出「代码里不是有一个自定义的打分钩子么」。
+
+**事实**：
+- `scheduler-plugin/zoneaware/zoneaware.go`：`ssn.AddNodeOrderFn(PluginName, ...)`，纯打分钩子；
+- 线上镜像 `172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware2`（不是官方镜像）；
+- configmap `zoneaware.zoneWeight=70 / networkWeight=30`，日志每轮 `zoneaware: session open, zoneWeight=70.0 networkWeight=30.0`；
+- 还有 `build.sh` / `rebuild-and-switch.sh` / `test-h.sh` 一整套构建与验证脚本。
+
+**根因**：判断「有没有某个能力」时只看运行时配置（configmap / 日志 / 镜像 tag 的一行），没看代码仓库。「配置里出现某个插件名」和「这个插件是本仓库自研的」是两件事。
+
+**处理**：以仓库为准复核，把 `docs/01`、`docs/03`、`docs/06`、`README`、`docs/09 §7` 五处口径统一为「✅ 真集群已验证」。
+
+**教训**：结论涉及「有没有实现」时，先 `Grep` 仓库目录，再看运行时；两者都看过才开口。
+
+---
+
+## 2. 页面找不到「偏好设置」，以及它背后的真因
+
+**现象**：用户在页面上找不到任何可用区/网络偏好的入口。查下来 `index.html` 里「偏好」只出现在两条示例文案中，提交表单（`live.js` 的 `formModal`）只有 name / queue / gpuPerPod / replicas / minAvailable / duration。
+
+**更重要的真因**：后端 `POST /api/jobs` 有 `zone` 字段，但它同时干了两件事：
+
+```go
+podAnn["scheduler.zoneaware.volcano.sh/preferred-zone"] = body.Zone  // 软，给插件打分
+nodeSelector = map[string]interface{}{"topology.zone": body.Zone}    // 硬过滤，先于打分
+```
+
+`nodeSelector` 是 kubelet 级硬约束，候选在打分之前就被砍成一个可用区，70 分权重没有任何第二个候选可比 —— **插件被调用也等于空转**。
+
+**实测证据**（2026-12-16）：
+
+| 探针 | 注解 | 落点 | 说明 |
+|---|---|---|---|
+| 偏好 az2 | ✓ | `gpu-node-03`（az2）| 命中 |
+| 偏好 `az9`（不存在的区）| ✓ | `gpu-node-02`（az1）| **照样调度成功** → 插件只打分不过滤 |
+| 无偏好 | – | `gpu-node-01` | 中性分 50，交给默认 nodeorder |
+
+**处理**（提交 `2593544`）：`POST /api/jobs` 拆成三个字段 —— `zonePreference` / `networkPreference`（软，只写注解）、`zoneHard`（硬，写 `nodeSelector`），老字段 `zone` 兼容为硬约束；两者指向不同区时告警并丢弃软偏好；表单加三个下拉（选项从真实节点推导），并把一直没暴露的 `preferred-network` 补上。`index.html` 未改，全部走 `live.js` 的 `formModal`。
+
+**教训**：一个字段同时表达「偏好」和「约束」时，弱的那层永远不起作用。调度类参数要么软要么硬，必须显式区分。
+
+---
+
+## 3. 探针一提交就 Pending：自己把探针做坏了
+
+**现象**：按控制台的形状写探针（PodGroup 带 `minResources` 含 `nvidia.com/gpu`），16 张空闲卡、1 卡作业，永远 Pending，PodGroup 事件只有 `queue resource quota insufficient`。
+
+**根因**：见第 4 条。控制台写的 `minResources` 会触发 Volcano 的额度判断，探针照抄后就复现了这个坑，而不是复现「打分」。
+
+**处理**：验证打分用的探针必须写成 **PodGroup（`minMember: 1`，不写 `minResources`）+ Pod（注解声明偏好）**，这样 Volcano 的 `JobEnqueueable` 里 `MinResources == nil` 分支直接 `Permit`，绕过额度判断。
+
+**教训**：验证某个机制时，探针要尽量只保留被测的那个变量；照抄生产对象的完整形状，很可能把别处的 bug 一起带进来。
+
+---
+
+## 4. `PodGroup.minResources` 里带 GPU ⇒ 永远「队列额度不足」
+
+**现象**：Kueue 已准入、Pod 已创建，就是不落地；调度器日志里连 `Try to allocate resource to N tasks of Job` 都没有 —— 它根本没进 allocate 阶段。
+
+**二分定位**（同一批探针，只有 PodGroup 不同）：
+
+| 探针 | `minResources` | 结果 |
+|---|---|---|
+| `iso-a` | 不写 | Running |
+| `iso-d` | 只有 `cpu / memory` | Running |
+| `iso-c` | 只有 `nvidia.com/gpu: "1"` | Pending |
+| `iso-b` | cpu + memory + gpu | Pending |
+| `iso-e` | `nvidia.com/gpu: "1000m"` | Pending（与写法无关）|
+
+**根因**：`pkg/scheduler/plugins/proportion/proportion.go` 的 `JobEnqueueable`：
+
+```go
+if job.PodGroup.Spec.MinResources == nil { return util.Permit }   // 没写就放行
+minReq := job.GetMinResources()
+r := minReq.Clone().Add(attr.allocated).Add(attr.inqueue).Sub(attr.elastic)
+if r.LessEqualWithDimension(attr.realCapability, minReq) { ... } else {
+    ssn.RecordPodGroupEvent(..., "queue resource quota insufficient")   // 就是这条
+    return util.Reject
+}
+```
+
+`attr.realCapability` 是队列按 `weight` 从集群分到的份额。四个部门队列 `weight` 都是 1，24 卡 ÷ 4 ≈ 6 卡/队列；`dept-a` 已分配 8 卡 —— 超过自己的份额，于是任何带 GPU 的 `minResources` 新作业都被 `8 + 1 > 6` 拒掉。CPU 那一维份额够大（32 核 ÷ 4 = 8 核），所以只写 cpu/memory 的探针不受影响。
+
+**这是「Volcano 报 overused 但集群明明有空卡」的同源问题**：Kueue 管配额之后，Volcano 侧还留着 overcommit / proportion 两层额度判断，两者会打架。
+
+**待定解法**（需要决策）：控制台不再往 `minResources` 写 GPU 项（gang 交给 `minMember`，节点级 GPU 交给 task requests，配额只由 Kueue 裁决）。另外两条（调大 weight、摘掉 proportion 插件）都是治标或副作用更大。
+
+**教训**：`minResources` 在 Volcano 里不只是「gang 最小资源」，同时是 overcommit / proportion 的**入队额度凭证**。在已有外部配额系统时，它等于给配额加了第二个判官。
+
+---
+
+## 5. 「钩子没生效」其实是日志被冲掉了
+
+**现象**：`kubectl -n volcano-system logs deploy/volcano-scheduler --tail=2000 | grep "zoneaware: task"` 返回 0 条，很容易下结论「插件没被调用」。
+
+**根因**：调度器每秒一轮 session，`Try to allocate ...` / `overused, ignore it` 刷得极快，`--tail=6000` 只覆盖两三分钟。3 小时前那次放置早被冲掉。
+
+**处理**：判断「钩子是否被调用」不能事后回溯，必须**当场触发一次分配**（起 1 卡探针），同一秒就能看到 `zoneaware.go:109] zoneaware: task ... placed on node ...`。
+
+**教训**：可观测性分两层 —— 「配置生效」看 `session open` 那行；「真的被调用」必须有一次真实放置。两者不能互相代替。
+
+---
+
+## 6. `test-h.sh` 跑出来全是错的：拓扑早换了
+
+**现象**：脚本头注释写着 `k3s-server=az1/rdma`、`work01=az1/tcp`、`work02=az2/rdma`，而当前集群是 `gpu-node-01/02 = az1·rdma`、`gpu-node-03 = az2·tcp`，三台机器上根本没有 `k3s-server`。
+
+**处理**：重写脚本 —— 按当前拓扑生成四用例（软偏好 az2 / 偏好不存在的 az9 / 偏好 rdma / `nodeSelector` 硬约束 az2），判据写成显式断言（`chk <pod> <期望节点>`），日志 grep 只认 `zoneaware: task`，跑完自动删 Pod + PodGroup（`KEEP=1` 可保留）。
+
+**实测**：四用例全过，日志四行打点齐全。
+
+**教训**：写死的节点名/可用区名是脚本腐化的头号原因。验证脚本最好从 `kubectl get nodes` 现读标签，或者至少在头部注明「拓扑变更后必须同步这里」。
+
+---
+
+## 7. 同一件事在四处文档里有四个说法
+
+**现象**：模块 H 同时存在 —— `README` 标「打分钩子生效」、`docs/01` 标「⚪ 仅设计」、`docs/03` 标题写「⚪ 仅设计」并附「照下面敲会得到 plugin not found」、`docs/06` 标「未实机验证」、`docs/09 §153` 写「已落 `k3s-server`/`work02`（旧集群节点名）」。读者无法判断哪个是真的。
+
+**处理**：统一为「✅ 真集群已验证 · 2026-12-16」，并写明验证脚本、四用例结果、日志判据；旧 kind 集群那次记录保留在 `docs/09 §7` 并标注「旧集群」。
+
+**教训**：状态标记必须自带 **日期 + 证据位置 + 环境**。只写「已验证/未验证」，换一次集群就会变成互相矛盾的断言。
+
+---
+
+## 8. 把 `minMember=1` 说成「整组 8 张必须同时落地」
+
+**现象**：作业 `trrain-test-c` 排队时，我给出的解释是「gang 需要 8 张卡同时落地」，用户反问「minMember 明明才 1」。
+
+**根因**：把 `replicas`（8 个 Pod）当成 gang 规模。gang 的规模是 `PodGroup.spec.minMember`，`replicas` 只决定总 Pod 数；`minMember=1` 时任何一个 Pod 落地就能跑。
+
+**处理**：原因文案改为「那一刻调度器视角没有可落地的卡」，并修掉三处同源缺陷：事件里拿 `minMember` 当整组规模、`free ≥ need` 时无证据断言「落不到节点/可用区」、页面「空闲卡」口径与 Volcano 可分配口径不一致。
+
+**教训**：调度类结论必须落到 CRD 的具体字段上（`minMember` / `minResources` / `nodeSelector`），不能拿「Pod 数」代替。
+
+---
+
+## 9. `Evicted=True` 被当成「被抢占」
+
+**现象**：页面把 `trrain-test-2` 写成「被队列 其他队列 抢占（PodsReadyTimeout）」。
+
+**根因**：`PodsReadyTimeout` 同样会写 `Evicted=True`，只看这个条件分不清「抢占/回收」和「Pod 启动超时」。
+
+**处理**：只认 `preempt` / `reclamation` 语义（含 `InCohortReclamation`）；cohort 回收时两条条件时间戳相同，取更具体的那条；preemptor 从 condition message 的 `/gpu-cohort/cq-dept-b` 抠成 `dept-b`；k8s 那条英文 `Stopped…Preempted to accommodate…` 显式跳过，改由 `kueue-condition` 来源按真实时刻写一条 err 级任务事件，同一次抢占不重复刷。
+
+**教训**：Kubernetes 的「条件为真」往往有多种原因，归因要读 `reason` / `message`，不能只看 `type + status`。
+
+---
+
+## 10. 队列 24、KPI 16：两个口径，不是 bug
+
+**现象**：队列页 `dept-a` 显示已用 24（借用 16），顶部 KPI 只显示 16。
+
+**根因**：队列页数字来自 Kueue `flavorsUsage` —— **准入即记账**（4 个 Workload 共 24 卡）；KPI 来自已绑定 Pod 实算（16 卡）。差额 8 卡 = 一个已准入但 8 个 Pod 全 Pending 的作业。
+
+**处理**：暂未改页面，口径差异已记录；要改的话建议标注为「配额占用 / 物理占用」两栏。
+
+**教训**：同一屏上的两个数字如果不是同一个来源，要么对齐来源，要么在 UI 上区分名字 —— 否则永远像 bug。
+
+---
+
+## 更早的死路（省得再走一遍）
+
+- `PodGroup.spec.priority` 不存在，`Job.spec.template` 不可变，`PriorityClass.value` 不可变；
+- Volcano `Queue.capability` 与 Kueue cohort 借用冲突，会挡死已准入作业 —— 本项目不往 Queue 写 `capability`；
+- `borrowingLimit` 用整份 `kubectl apply` 会把 `dept-c` 退回旧值，只能逐对象 `patch` / `replace`；
+- `borrowingLimit` 不追溯已准入作业；最终选择删掉它，以集群上限为准；
+- Volcano 的 `preempt` 在 v1.12 没有优先级门槛，抢占完全靠 Kueue 准入与优先级；
+- 事件面板别把节点/ Pod 事件混进来：调度事件只留任务事件，操作记录走日志（`/api/audit`）。

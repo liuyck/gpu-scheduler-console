@@ -156,7 +156,8 @@ gang 无法满足的结论）。节点卡位变化、逐 Pod 调度流水、队�
 pwsh -File deploy/server/deploy-to-server.ps1 -Server 180.184.175.138 -Key C:\Users\24410\Downloads\gpu.pem
 ```
 
-完整步骤、验证清单、运维命令见 **`docs/08-cloud-deploy-guide.md`**，踩坑记录见 **`docs/09-deploy-issues.md`**。
+完整步骤、验证清单、运维命令见 **`docs/08-cloud-deploy-guide.md`**，部署期踩坑记录见 **`docs/09-deploy-issues.md`**，
+调度语义与判断依据类踩坑（含「插件明明在跑却被判成不存在」「minResources 带 GPU 被 proportion 拦」）见 **`docs/10-recent-pitfalls.md`**。
 目标机的 docker / go / git / kind 已补齐（docker 29.10.2、go 1.23.4、kind 0.31.0，含 `FORWARD` 策略修复），
 细节见手册 §9，可以直接在服务器上编译后端或构建 `zoneaware` 调度器镜像。
 另有一个内网私有镜像仓库 `172.31.11.166:5000`（无鉴权 HTTP，三节点已信任，`deploy/server/push-image.sh` 一键推送），
