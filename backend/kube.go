@@ -328,6 +328,9 @@ func (c *cluster) snapshot(ctx context.Context) (*snapshot, error) {
 			ni.Taints = append(ni.Taints, t.Key+"="+t.Value+":"+string(t.Effect))
 		}
 		for _, p := range podsByNode[n.Name] {
+			if !podAlive(p) {
+				continue
+			}
 			ni.Pods = append(ni.Pods, p.Namespace+"/"+p.Name)
 			ni.UsedGPU += podGPU(p)
 			s.Pods = append(s.Pods, podSnapshot{
@@ -341,7 +344,7 @@ func (c *cluster) snapshot(ctx context.Context) (*snapshot, error) {
 
 	// 未绑定的 Pod 也要进快照，用于判断排队任务
 	for _, p := range podList.Items {
-		if p.Spec.NodeName != "" || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+		if p.Spec.NodeName != "" || !podAlive(p) {
 			continue
 		}
 		s.Pods = append(s.Pods, podSnapshot{
@@ -361,6 +364,16 @@ func (c *cluster) snapshot(ctx context.Context) (*snapshot, error) {
 	c.loadWorkloads(ctx, s)
 	c.loadSchedulerInfo(ctx, s)
 	return s, nil
+}
+
+// podAlive 判断这个 Pod 还「占着卡」：已经结束（Succeeded/Failed）或正在删除（被驱逐/缩容，
+// deletionTimestamp 非空）的 Pod 都不该再算进卡数。驱逐后 Job 会立刻重建同名一批 Pod，
+// 旧 Pod 在 Terminating 期间与新的 Pod 并存，若都算就会把 8 卡的作业报成 16 卡。
+func podAlive(p corev1.Pod) bool {
+	if p.DeletionTimestamp != nil {
+		return false
+	}
+	return p.Status.Phase != corev1.PodSucceeded && p.Status.Phase != corev1.PodFailed
 }
 
 // loadBatchJobs 采集非 Volcano 的普通 Job（最典型的是 Kueue 准入后的 batch/v1 Job）。
@@ -795,7 +808,7 @@ func (c *cluster) loadJobs(ctx context.Context, s *snapshot, allPods []corev1.Po
 	// 少走任何一条，任务详情就会出现「有 Pod 在跑但任务是 0 卡、绑定节点为空」。
 	podsByJob := map[string][]corev1.Pod{}
 	for _, p := range allPods {
-		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+		if !podAlive(p) {
 			continue
 		}
 		jobName := p.Labels["volcano.sh/job-name"]

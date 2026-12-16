@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -458,5 +459,28 @@ func TestSlotPendingEmitsFirmSetEvent(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("卡位落定只该补一次，实际 %d 条", n)
+	}
+}
+
+// 被驱逐/缩容中的 Pod（deletionTimestamp 非空）与结束的 Pod 都不能再算进卡数：
+// 驱逐后 Job 立刻重建同名一批 Pod，旧 Pod 在 Terminating 期间与新的并存，
+// 都算就会把 8 卡的作业报成「占用 16 张卡」。
+func TestPodAliveSkipsTerminating(t *testing.T) {
+	now := metav1.Now()
+	cases := []struct {
+		name string
+		pod  corev1.Pod
+		want bool
+	}{
+		{"Running", corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodRunning}}, true},
+		{"Pending", corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodPending}}, true},
+		{"Succeeded", corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodSucceeded}}, false},
+		{"Failed", corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodFailed}}, false},
+		{"Terminating", corev1.Pod{ObjectMeta: metav1.ObjectMeta{DeletionTimestamp: &now}, Status: corev1.PodStatus{Phase: corev1.PodRunning}}, false},
+	}
+	for _, c := range cases {
+		if got := podAlive(c.pod); got != c.want {
+			t.Fatalf("%s: podAlive=%v，期望 %v", c.name, got, c.want)
+		}
 	}
 }
