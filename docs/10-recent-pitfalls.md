@@ -401,6 +401,23 @@ kubelet 的 `allocatable` 还是 8，Volcano 照常把 Pod 分到"坏卡"上（`
 
 ---
 
+## 驱逐后 8 卡作业被报成「占用 16 张卡」（2026-12-16）
+
+**现象**：回归时对 `at12`（8 Pod × 1 卡）点「驱逐」，事件立刻变成
+`at12 绑定至 gpu-node-01、gpu-node-02、gpu-node-03，占用 16 张卡`。
+
+**根因**：驱逐是删 Pod，Job 控制器马上重建同名的一批新 Pod；旧 Pod 在 Terminating 期间
+（`deletionTimestamp` 非空但 `status.phase` 还是 `Running`）与新 Pod 同时留在 API 里，
+`loadJobs` 用「Pod 请求求和」算卡数，两边都算 → 8 + 8 = 16。
+
+**修法**：加 `kube.go: podAlive`——结束（Succeeded/Failed）和删除中（`deletionTimestamp != nil`）的 Pod
+一律不计；节点卡位、未绑定 Pod、Job 聚合三处统一走它。`TestPodAliveSkipsTerminating` 覆盖五种相位。
+
+**残留现象（正常）**：Pod 刚删的一二十秒内，节点注解 `gpu-pool.fake/alloc` 里可能还留着已删 Pod 的
+deviceID（fake-gpu 5s 一轮），页面会短暂出现「格子比 used 多一格」，下一轮自愈。
+
+---
+
 ## 网络偏好"选了 rdma 却落到 tcp"：权重被 nodeorder 压过（2026-12-16）
 
 **现象**：作业 `at1`／`at2` 都在提交时选了网络偏好 `rdma`，`at2` 的 8 个 Pod 却有 3 个落在 tcp 节点
