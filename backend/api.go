@@ -286,6 +286,10 @@ func (a *App) jobViews(s *snapshot, reasons map[string]reasonResult) []apiJob {
 				state = "Preempted"
 			}
 		}
+		// 已驱逐（暂停）必须盖过 Pending/Preempted：它不在队列里等，而是在等人工恢复。
+		if j.Paused {
+			state = "已驱逐"
+		}
 		minMember := j.MinMember
 		if minMember == 0 {
 			minMember = j.Replicas
@@ -1062,6 +1066,20 @@ func (a *App) handleEvict(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 只挂 suspend 是不够的：Kueue 会把被驱逐的 Workload 标成 Requeued 重新排队，
+	// 队列配额一空出来立刻再准入、Pod 被重建——用户看到的就是「刚驱逐又占回去」。
+	// 所以必须先把 Workload 停用（spec.active=false）：Kueue 的语义是「永不准入，并驱逐在跑的」。
+	paused := 0
+	for _, wl := range s.Workloads {
+		if wl.Namespace != ns || wl.OwnerName != name {
+			continue
+		}
+		if _, err := a.cluster.dyn.Resource(gvrWorkloadCandidates[0]).Namespace(ns).Patch(ctx, wl.Name,
+			types.MergePatchType, []byte(`{"spec":{"active":false}}`), metav1.PatchOptions{}); err == nil {
+			paused++
+		}
+	}
+
 	deleted := 0
 	for _, p := range pods {
 		if err := a.cluster.cs.CoreV1().Pods(ns).Delete(ctx, p.Name, metav1.DeleteOptions{}); err == nil {
@@ -1077,9 +1095,60 @@ func (a *App) handleEvict(w http.ResponseWriter, r *http.Request) {
 	}
 	a.audit.add(AuditEntry{Action: "evict", Target: "job/" + ns + "/" + name, Result: "ok",
 		Detail: fmt.Sprintf("%s（%s）被手动驱逐，删除 %d 个 Pod", name, job.Kind, deleted),
-		Note:   "batch Job 已置 suspend，配额随 Workload 退出准入一并释放，恢复要重新放行"})
+		Note: fmt.Sprintf("batch Job 已置 suspend、%d 个 Workload 已停用（active=false）："+
+			"配额随 Workload 退出准入一并释放，且不会再被自动准入；恢复要手动点「恢复」", paused)})
 	a.kickSnapshot()
-	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "deleted": deleted})
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "deleted": deleted, "pausedWorkloads": paused})
+}
+
+// handleResume 是手动驱逐的反向操作：把被停用的 Workload 重新启用、解除 Job 挂起。
+// 恢复 ≠ 立刻开跑：作业回到准入队列尾部，能不能落地仍由 Kueue 按配额决定。
+func (a *App) handleResume(w http.ResponseWriter, r *http.Request) {
+	ns, name := r.PathValue("ns"), r.PathValue("name")
+	s, _, _ := a.current()
+	if s == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "快照未就绪"})
+		return
+	}
+	job, found := findJob(s, ns, name)
+	if !found {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("job %s/%s not found", ns, name)})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	// 先启用 Workload，再放开 Job：反过来的话 Job 会先被准入、Pod 起来又因 Workload 停用被驱逐，
+	// 事件流里会多出一轮无意义的「占用 → 释放」。
+	resumed := 0
+	for _, wl := range s.Workloads {
+		if wl.Namespace != ns || wl.OwnerName != name {
+			continue
+		}
+		if _, err := a.cluster.dyn.Resource(gvrWorkloadCandidates[0]).Namespace(ns).Patch(ctx, wl.Name,
+			types.MergePatchType, []byte(`{"spec":{"active":true}}`), metav1.PatchOptions{}); err == nil {
+			resumed++
+		}
+	}
+	if job.Kind == "Job" {
+		if _, err := a.cluster.dyn.Resource(gvrBatchJob).Namespace(ns).Patch(ctx, name, types.MergePatchType,
+			[]byte(`{"spec":{"suspend":false}}`), metav1.PatchOptions{}); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "解除挂起失败: " + err.Error()})
+			return
+		}
+	}
+	if resumed == 0 && job.Kind == "Job" {
+		writeJSON(w, http.StatusConflict, map[string]interface{}{
+			"ok": false, "error": "该作业还没有 Workload（Kueue 尚未创建），无法恢复；稍等几秒再试",
+		})
+		return
+	}
+	a.audit.add(AuditEntry{Action: "resume", Target: "job/" + ns + "/" + name, Result: "ok",
+		Detail: fmt.Sprintf("%s 恢复调度，重新启用 %d 个 Workload", name, resumed),
+		Note:   "作业已回到准入队列，能否落地由 Kueue 按配额决定"})
+	a.kickSnapshot()
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "resumedWorkloads": resumed})
 }
 
 // liveQueue 直接向 apiserver 读一个队列，不走 2 秒快照缓存。

@@ -776,3 +776,28 @@ func TestPodAliveSkipsTerminating(t *testing.T) {
 		}
 	}
 }
+
+// 手动驱逐后作业必须显示成「已驱逐」，而不是继续显示 Pending。
+// 这条断言挡的是语义混淆：suspend 只说明「还没被准入」，Kueue 一有空配额就会把它拉起来；
+// 只有 Workload 也被停用（active=false）才算真的退出调度。
+func TestPausedJobShowsEvictedState(t *testing.T) {
+	a := newApp(nil)
+	s := &snapshot{Jobs: []jobInfo{{
+		Name: "paused-probe", Namespace: "gpu-pool", Kind: "Job", Phase: "Pending",
+		Suspended: true, Paused: true, Replicas: 2, TargetPods: 2, GPUPerPod: 1, GPUTotal: 2,
+	}}}
+
+	views := a.jobViews(s, map[string]reasonResult{})
+	if len(views) != 1 {
+		t.Fatalf("want 1 job view, got %d", len(views))
+	}
+	if views[0].State != "已驱逐" {
+		t.Fatalf("暂停作业的状态应为「已驱逐」，实际 %q（会把「退出调度」误显示成「排队等配额」）", views[0].State)
+	}
+
+	// 只挂 suspend、Workload 仍然 active：这是正常的排队态，不能被标成已驱逐。
+	s.Jobs[0].Paused = false
+	if got := a.jobViews(s, map[string]reasonResult{})[0].State; got != "Pending" {
+		t.Fatalf("仅 suspend 的作业应显示 Pending，实际 %q", got)
+	}
+}

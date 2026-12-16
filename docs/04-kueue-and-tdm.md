@@ -568,3 +568,10 @@ Kueue 在十几秒内就把同队列里 8 卡、优先级 0 的作业驱逐了�
 "新作业优先级 500 > 老作业 0"，于是每提交一个作业就会把已在跑的作业抢掉。
 现在不指定就是不带 `priorityClassName`（Workload 优先级 0），回到纯 FIFO：新建的排后面。
 要插队就显式传 `priorityClass`，或者事后再点置顶。
+
+### 手动驱逐 = 退出调度，不是「挂起一次」
+
+页面上的「驱逐」做两件事：`Job.spec.suspend=true` + 删 Pod，并把对应 Workload 置 `spec.active=false`。
+只做前者不够——Kueue 会给 Workload 打 `Requeued=True`，配额一空就把它重新准入，看起来像「驱逐被撤销」。
+被驱逐的作业在列表里显示「已驱逐」，动作列换成「恢复」（`POST /api/jobs/{ns}/{name}/resume`），
+恢复后回到准入队列尾部，不保留原卡位。

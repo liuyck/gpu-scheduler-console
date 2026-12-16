@@ -75,6 +75,7 @@ func routes(app *App) (*http.ServeMux, error) {
 	mux.HandleFunc("POST /api/jobs", app.handleSubmitJob)
 	mux.HandleFunc("POST /api/jobs/{ns}/{name}/priority", app.handlePriority)
 	mux.HandleFunc("POST /api/jobs/{ns}/{name}/evict", app.handleEvict)
+	mux.HandleFunc("POST /api/jobs/{ns}/{name}/resume", app.handleResume)
 	mux.HandleFunc("POST /api/queues", app.handleQueueCreate)
 	mux.HandleFunc("POST /api/queues/{name}/state", app.handleQueueState)
 	mux.HandleFunc("POST /api/queues/{name}/capability", app.handleQueueCapability)

@@ -619,3 +619,46 @@ kubectl patch queue dept-a --type=merge -p '{"spec":{"reclaimable":false}}'   # 
 
 **教训**：写操作按钮的对象名必须来自 DOM 结构（行首主键列），不要从展示文案里正则抠；
 `if (!x) return` 在交互路径上等于「假装成功」，一律换成显式报错。
+
+## 「驱逐完立刻又占回去」：suspend 不等于退出调度
+
+现象：在任务队列里点「驱逐」，4 张卡是立刻还回去了，但下一个快照周期（5 秒内）同样的 4 个卡位又被同一个作业占上——
+演示时看起来像按钮没生效。
+
+根因在 Kueue 的语义上，`handleEvict` 原来只做两件事：`spec.suspend=true` + 删 Pod。
+
+- `suspend=true` 只是「先别生成 Pod」，Kueue 仍会给 Workload 打
+  `Evicted=True / Preempted=True / **Requeued=True**`，把它重新放回待准入列表；
+- 配额一空出来，准入器立刻再准入一次（它认的是 Workload，不认 Job 的 suspend 字段），Pod 就重建了。
+
+现场三连（当时三个被驱逐作业）：
+
+```
+job-bt4-48157  QuotaReserved=False Admitted=False             ← 在排队
+job-ct4-06ba0  Evicted=True Preempted=True Requeued=True      ← 已被重新放回准入队列
+job-dt3-4a0ee  Evicted=True Preempted=True Requeued=True
+```
+
+修法（「手动驱逐 = 退出调度」）：在 `suspend=true` 之后、删 Pod 之前，把该作业的 Workload 打成
+`spec.active=false`（CRD 里 `v1beta2` 已 GA，无需 featureGate；语义是「永不准入，并驱逐在跑的」）。
+恢复走新增的 `POST /api/jobs/{ns}/{name}/resume`：先 `active=true` 再 `suspend=false`，作业回到准入队列尾部。
+
+- 后端：`kube.go` 的 `jobInfo.Paused = Suspended && !workload.Active`；`api.go` 的 `jobViews` 把 `Paused` 显示成
+  **已驱逐**（盖住 Pending/Preempted），`handleEvict` 返回 `pausedWorkloads`，新增 `handleResume`（无 Workload 时 409）；
+- 前端：`live.js` 给「已驱逐」行重建动作列（任务详情 / **恢复**），驱逐确认文案改成三条（卡立即归还 / 停用不再自动准入 / 恢复后回队列尾部）；
+- 测试：`TestPausedJobShowsEvictedState`（Paused → 已驱逐；仅 suspend → Pending）。
+
+真集群验证（拿 `ct5` 做，之后已恢复满负荷 24/24）：
+
+```
+驱逐前  suspend=false ready=4  active=true   pods=4  dept-c used=8
+驱逐    {"deleted":4,"ok":true,"pausedWorkloads":1}
+15s 后  suspend=true  ready=0  active=false  Evicted=True/Deactivated
+        dept-c used 8→4（ct5 让出的 4 张卡被 dept-d 借走，属正常借用）
+40s 后  pods=0                  ← 关键：没有被重新准入
+恢复    {"ok":true,"resumedWorkloads":1} → suspend=false active=true → 重新准入、4 个 Pod 起来
+```
+
+**教训**：Kueue 里「Job 被挂起」和「Workload 退出调度」是两件事，前者会被 `Requeued` 自动撤销。
+凡是要「人明确按下才算退出」的操作，必须落到 `Workload.spec.active`，并且同时提供一个显式的恢复入口——
+只做 suspend 的半套实现，会在下一轮准入里被默默回滚，现象就是「点了驱逐没用」。

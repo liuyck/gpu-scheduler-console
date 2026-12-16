@@ -120,7 +120,11 @@ type jobInfo struct {
 	Kind      string // VolcanoJob / Job / PodGroup
 	// Suspended 来自 batch Job 的 spec.suspend。Kueue 未准入时它为 true，Pod 根本不存在：
 	// 这是「排队」和「调度不上」的分界线，必须在模型里显式带上，不能靠「Pod 数为 0」猜。
-	Suspended     bool
+	Suspended bool
+	// Paused = 「已驱逐（暂停）」：Job 挂着 suspend，且它的 Workload 被置 active=false。
+	// 这个组合意味着作业既不会建 Pod、也不会再进准入队列——和「排队等配额」是两件事，
+	// 界面上必须分开显示，否则用户会以为驱逐没生效（其实是驱逐后又被立刻准入占回去了）。
+	Paused        bool
 	Admitted      bool   // Kueue Workload 已准入（QuotaReserved/Admitted 条件为 True）
 	AdmissionNote string // 未准入时 Workload condition 的原文，页面直接展示
 	// AdmissionCode 是 Workload 上 QuotaReserved 条件的 reason 原文，用来区分「为什么没准入」：
@@ -250,6 +254,10 @@ type workloadInfo struct {
 	Conditions []conditionInfo
 	CreatedAt  time.Time
 	Pods       []string
+	// Active 是 spec.active：Kueue 的「是否允许被准入」。false = 永不进入准入队列，
+	// 并且会把正在跑的作业驱逐掉（reason=Deactivated）。
+	// 手动驱逐把作业停在 active=false 上，否则它会立刻被重新准入、把刚腾出来的卡再占回去。
+	Active bool
 }
 
 type snapshot struct {
@@ -950,6 +958,11 @@ func (c *cluster) loadWorkloads(ctx context.Context, s *snapshot) {
 			w.OwnerName = ref.Name
 			break
 		}
+		// 缺省视为 true（CRD 默认就填 true），只有显式 false 才是「被停用」。
+		w.Active = true
+		if v, ok, _ := unstructured.NestedBool(item.Object, "spec", "active"); ok {
+			w.Active = v
+		}
 		s.Workloads = append(s.Workloads, w)
 	}
 	s.WorkloadAPIVer = usedGVR.Version
@@ -969,6 +982,9 @@ func (c *cluster) loadWorkloads(ctx context.Context, s *snapshot) {
 		j.Admitted = w.Admitted
 		j.AdmissionCode = w.QuotaReason
 		j.WorkloadPriority = w.Priority
+		// 手动驱逐后 Job 挂着 suspend、Workload 被 active=false 停用：这才是「已驱逐」。
+		// 只挂 suspend 不算——那只是还没被准入（Kueue 一到有空配额就会把它拉起来）。
+		j.Paused = j.Suspended && !w.Active
 		if !w.Admitted {
 			j.AdmissionNote = firstQuotaMessage(w)
 		}

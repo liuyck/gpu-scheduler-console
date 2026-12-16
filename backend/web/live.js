@@ -27,6 +27,19 @@
   function $(sel, root) { return (root || document).querySelector(sel); }
   function $$(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
 
+  // 原型 stateTag 只认识 Running/Pending/Preempted/正常/冻结，没有「已驱逐」这一态。
+  // 包一层补上它（用 preempted 的橙色，语义相近：不在跑，也没在排队等资源），index.html 不动。
+  (function patchStateTag() {
+    var protoStateTag = window.stateTag;
+    if (typeof protoStateTag !== 'function') return;
+    window.stateTag = function (s) {
+      if (s === '已驱逐') {
+        return '<span class="tag preempted"><span class="dot"></span>已驱逐</span>';
+      }
+      return protoStateTag(s);
+    };
+  })();
+
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
@@ -389,8 +402,21 @@
   function evict(name) {
     var j = findJob(name);
     if (!j) { fail('找不到作业 ' + (name || '(空)') + '，列表可能刚刷新，请重试'); return; }
-    if (!confirm('驱逐 ' + name + ' 的全部 Pod？')) return;
+    if (!confirm('驱逐 ' + name + ' 的全部 Pod？\n\n' +
+      '· 占用 ' + (j.gpu || 0) + ' 张卡会立即还给池子；\n' +
+      '· 作业会被停用（Workload active=false），不会再被自动准入，需要手动点「恢复」；\n' +
+      '· 恢复后回到准入队列尾部，能否落地仍看配额。')) return;
     api('POST', '/api/jobs/' + encodeURIComponent(j.ns) + '/' + encodeURIComponent(name) + '/evict', {})
+      .then(function () { refresh(true); })
+      .catch(function (e) { fail(e.message); });
+  }
+
+  // 手动驱逐的反向操作。恢复 ≠ 立刻开跑：作业只是重新有资格被准入。
+  function resumeJob(name) {
+    var j = findJob(name);
+    if (!j) { fail('找不到作业 ' + (name || '(空)') + '，列表可能刚刷新，请重试'); return; }
+    if (!confirm('恢复 ' + name + ' 的调度资格？\n\n作业会重新回到准入队列，配额够才会真正开跑。')) return;
+    api('POST', '/api/jobs/' + encodeURIComponent(j.ns) + '/' + encodeURIComponent(name) + '/resume', {})
       .then(function () { refresh(true); })
       .catch(function (e) { fail(e.message); });
   }
@@ -618,6 +644,28 @@
   function patchJobButtons() {
     $$('#jobRows button').forEach(function (b) {
       if (b.textContent.trim() === '排队原因') b.textContent = '任务详情';
+    });
+    // 「已驱逐（暂停）」的行：原型里只有 Running 才有动作按钮，没有「恢复」这一态。
+    // 在这里把动作列换成「任务详情 + 恢复」，index.html 一个字不动。
+    $$('#jobRows tr').forEach(function (tr) {
+      var nameCell = tr.querySelector('td.name');
+      if (!nameCell) return;
+      var tag = tr.querySelector('.tag');
+      if (!tag || tag.textContent.trim() !== '已驱逐') return;
+      var acts = tr.querySelector('.acts');
+      if (!acts) return;
+      var name = nameCell.textContent.trim();
+      acts.innerHTML = '';
+      var detail = document.createElement('button');
+      detail.className = 'btn sm';
+      detail.textContent = '任务详情';
+      detail.onclick = function () { window.showJob(name); };
+      var resume = document.createElement('button');
+      resume.className = 'btn sm primary';
+      resume.textContent = '恢复';
+      resume.onclick = function () { resumeJob(name); };
+      acts.appendChild(detail);
+      acts.appendChild(resume);
     });
   }
 
