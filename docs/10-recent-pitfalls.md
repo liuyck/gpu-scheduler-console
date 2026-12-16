@@ -455,3 +455,51 @@ GPU 按 1/8 步进，被占一半的节点再亏 18–19 分。
 
 **教训**：软偏好的权重不是"百分比"，是"跟别的插件比大小"。上游 `nodeorder` 是双 0–100 相加，
 任何想生效的偏好分都必须先对齐到这个量级。
+
+## `reclaimWithinCohort: Any` 被控制台自己改回 `LowerPriority`（2026-12-16）
+
+**现象**：`ct1`（dept-c，4 卡）提交后永远 `Suspended` / `Inqueue`，Workload 只有
+`QuotaReserved=False reason=WaitingForQuota`；`kubectl get events` 里一条 `Preempted` 都没有。
+四个 ClusterQueue 的 YAML 都写着 `reclaimWithinCohort: Any`，`cq-dept-c` 的
+`last-applied-configuration` 注解也是 `Any`——看着不该有问题。
+
+**真因**：live 值只有 `cq-dept-c` 是 `LowerPriority`，a/b/d 都是 `Any`。漂移来自
+`backend/api.go` 的 `ensureClusterQueue`：队列已存在时用 merge patch 把 `spec.preemption`
+**整块覆盖**，而覆盖进去的 `reclaimWithinCohort` 是代码里写死的 `LowerPriority`，跟
+`deploy/kueue/10-resource-flavor-and-cq.yaml` 和 docs 的口径不一致。dept-c 曾被控制台改过配额
+（队列 C 6 → 8），走了这条 patch，策略就被静默降级了。
+
+叠加第二层：集群里所有演示作业 `priority=0`（Job 不带 `priorityClassName`），`LowerPriority`
+只能抢严格更低的优先级 → 平级一个都抢不动 → 回收永远不成立。`last-applied` 注解停留在旧值，
+所以光看注解会被骗。
+
+**处理**：把这段抽成 `clusterQueuePreemption()`，`reclaimWithinCohort` 改回 `Any`，建队列与改配额
+共用同一份取值；`regression_test.go` 的 `TestQueueWritesReclaimAny` 断言改配额、建队列两条路径
+写出去的都是 `Any`；集群侧对 `cq-dept-c` 打一次 merge patch 修正现状。
+
+**验证**（真集群，2026-12-16 21:58）：patch 完成后数秒内 Kueue 把借用方 `bt1`（dept-b，8 卡）
+整组驱逐，`ct1` 随即 `QuotaReserved / Admitted` 并落到 `gpu-node-03`，事件链完整：
+
+```
+bt1 的 PodGroup 被队列 dept-c 抢占（cohort 内回收）：回收 8 张卡，PodGroup 回到 Inqueue
+ct1 绑定至 gpu-node-03，占用 4 张卡
+ct1 卡位落定：gpu-node-03 卡位 #1、#3-#4、#7，占用 4 张卡
+```
+
+随后用控制台 `POST /api/queues/dept-c/capability` 改一次配额，`spec.preemption` 仍为 `Any`。
+
+**教训**：配额只有一处（nominalQuota），但 `preemption` 这类"顺带写入"的字段同样会被改配额的
+patch 覆盖。凡是 patch 里带上的字段，都必须与清单、文档同源，否则一次改配额就能把策略改掉，
+而页面上完全看不出来。
+
+## 控制台改配额会把 `spec.preemption` 一起重写
+
+`ensureClusterQueue` 在"已存在"分支用 merge patch 覆盖 `resourceGroups / cohortName / preemption`
+三块。前三者是改配额的意图，`preemption` 只是顺带 —— 但它是调度语义的一部分，写错等于关掉回收。
+因此：改完配额要顺手核对一次
+
+```bash
+kubectl get clusterqueue cq-<queue> -o jsonpath='{.spec.preemption.reclaimWithinCohort}'
+```
+
+期望 `Any`（`reclaimable=false` 的独占队列不写 preemption，只有自建 cohort）。

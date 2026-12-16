@@ -1318,11 +1318,7 @@ func (a *App) ensureClusterQueue(ctx context.Context, queue, dept string, quota 
 	if reclaimable {
 		// 共享 cohort：空闲配额可被借走，需要时按优先级收回来。
 		obj["spec"].(map[string]interface{})["cohortName"] = "gpu-cohort"
-		obj["spec"].(map[string]interface{})["preemption"] = map[string]interface{}{
-			"withinClusterQueue":  "LowerPriority",
-			"reclaimWithinCohort": "LowerPriority",
-			"borrowWithinCohort":  map[string]interface{}{"policy": "LowerPriority"},
-		}
+		obj["spec"].(map[string]interface{})["preemption"] = clusterQueuePreemption()
 	} else {
 		// 不可回收 = 独占队列：不参与 cohort，既借不到别人的，也不会被借走。
 		obj["spec"].(map[string]interface{})["cohortName"] = cqName(queue)
@@ -1339,6 +1335,24 @@ func (a *App) ensureClusterQueue(ctx context.Context, queue, dept string, quota 
 		_, err = a.cluster.dyn.Resource(gvrClusterQueue).Patch(ctx, cqName(queue), types.MergePatchType, b, metav1.PatchOptions{})
 	}
 	return err
+}
+
+// clusterQueuePreemption 是控制台写 ClusterQueue.spec.preemption 的唯一来源。
+//
+// reclaimWithinCohort 必须是 Any，不能是 LowerPriority：集群里所有演示作业
+// priority 都是 0（Job 不带 priorityClassName），LowerPriority 只能抢严格更低的
+// 优先级，平级一个都抢不动——dept-c 提交 4 卡任务时，出借方 at12/at13 的占用
+// 永远不会被回收，任务就一直 WaitingForQuota。
+//
+// 这段以前是内联在 ensureClusterQueue 里的字面量，且写成 LowerPriority；结果是
+// "从控制台改一次配额"就会把 YAML 里建好的 Any 悄悄覆盖掉（cq-dept-c 就这么漂移的），
+// 所以抽成函数，让建队列和改配额共用同一份取值，并在测试里钉住。
+func clusterQueuePreemption() map[string]interface{} {
+	return map[string]interface{}{
+		"withinClusterQueue":  "LowerPriority",
+		"reclaimWithinCohort": "Any",
+		"borrowWithinCohort":  map[string]interface{}{"policy": "LowerPriority"},
+	}
 }
 
 // ensureLocalQueue 建命名空间入口。作业靠 label kueue.x-k8s.io/queue-name 指到它。

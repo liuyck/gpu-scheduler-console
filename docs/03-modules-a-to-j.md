@@ -104,14 +104,18 @@ kubectl --kubeconfig "$KC" -n gpu-pool get job train-multimodal -o jsonpath='{.s
 
 ---
 
-## D · 借用与回收的完整往返 【🟡 借用已实机 / 回收待复测】
+## D · 借用与回收的完整往返 【🟢 借用、回收均已实机】
 
 > 本节记录的是**改造前**（配额住在 Volcano `capability` 上）的实机往返，事实仍成立。
 > 改为「Kueue 管准入」之后，借用的**裁决权**移到了 cohort（`borrowWithinCohort=LowerPriority`），
 > 回收走 `reclaimWithinCohort=Any`（份额一要就收）；**第四版已删掉 `borrowingLimit`**，
 > 借入以集群上限为准（早期"借入封顶在配额"的结论已不适用，
-> 组合的实测见 `docs/04` §5.1）；`deploy/demo/06/07` 已转成 `PodGroup + batch Job`，
-> 但要按 cohort 口径重跑一遍才算新的实机证据。在那之前，本节按"借用已复现、回收待复测"记账。
+> 组合的实测见 `docs/04` §5.1）；`deploy/demo/06/07` 已转成 `PodGroup + batch Job`。
+>
+> **cohort 口径下的回收已补实机证据（2026-12-16 21:58）**：dept-c 提交 4 卡 `ct1` 后，
+> 借用方 `bt1`（dept-b，8 卡）被整组驱逐，`ct1` 随即准入并落到 `gpu-node-03`，
+> 事件里写明"回收 8 张卡 / 占用 4 张卡"。同一轮还查出 `Any` 曾被控制台改配额降级成
+> `LowerPriority`，修复与验证见 `docs/10`。
 
 **实现**（`deploy/demo/06-d-borrow-base.yaml` → `07-reclaim.yaml`）
 1. 铺满 24 卡：`d-a-train` 8（dept-a 满）+ `d-b-gang` 4（dept-b 满）+ `d-c-base` 2 + `d-c-borrow` 4（dept-c = 6，

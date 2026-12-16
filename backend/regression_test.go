@@ -462,6 +462,55 @@ func TestSlotPendingEmitsFirmSetEvent(t *testing.T) {
 	}
 }
 
+// 控制台改配额会把 ClusterQueue.spec.preemption 整块 merge patch 覆盖掉，
+// 之前覆盖进去的 reclaimWithinCohort 写死成 LowerPriority，把 YAML 里建好的 Any
+// 悄悄降级了（cq-dept-c 就这么漂移的）。全员 priority=0 时 LowerPriority 抢不动平级，
+// 回收永远不成立 → dept-c 的任务永久 WaitingForQuota。这条测试钉住 patch 走完之后
+// 仍然是 Any，建队列和改配额两条路径都要覆盖。
+func TestQueueWritesReclaimAny(t *testing.T) {
+	w := newWorld(t)
+	cl := w.build(t)
+	a := newApp(cl)
+	mustSnapshot(t, a)
+	mux, err := routes(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reclaimOf := func(cq string) string {
+		obj, err := cl.dyn.Resource(gvrClusterQueue).Get(context.Background(), cq, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("读 %s 失败: %v", cq, err)
+		}
+		got, _, _ := unstructured.NestedString(obj.Object, "spec", "preemption", "reclaimWithinCohort")
+		return got
+	}
+
+	// 改配额：dept-c 8 → 6，走的就是当年把 Any 覆盖成 LowerPriority 的那条 patch。
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/queues/dept-c/capability", strings.NewReader(`{"capability":6}`))
+	req.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("改配额应 200，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := reclaimOf("cq-dept-c"); got != "Any" {
+		t.Fatalf("改配额后 reclaimWithinCohort 应保持 Any，实际 %q（LowerPriority 会让回收永远不生效）", got)
+	}
+
+	// 新建队列：同一份取值，也必须是 Any。
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/queues", strings.NewReader(`{"name":"dept-f","dept":"新业务部","capability":2}`))
+	req.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("新建队列应 200，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := reclaimOf("cq-dept-f"); got != "Any" {
+		t.Fatalf("新建队列的 reclaimWithinCohort 应为 Any，实际 %q", got)
+	}
+}
+
 // 被驱逐/缩容中的 Pod（deletionTimestamp 非空）与结束的 Pod 都不能再算进卡数：
 // 驱逐后 Job 立刻重建同名一批 Pod，旧 Pod 在 Terminating 期间与新的并存，
 // 都算就会把 8 卡的作业报成「占用 16 张卡」。

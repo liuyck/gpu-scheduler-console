@@ -479,6 +479,30 @@ dept-a 独占 24 卡的画面——那是配置的必然结果，不是调度器
 "借入不设 per-queue 上限，上限是整个 cohort 的配额总和"，到 nominal 用满时提示"超出部分全靠借、
 随时可能被 reclaim 回去"。
 
+**第五版（2026-12-16）：`Any` 曾经被控制台改配额悄悄降级回 `LowerPriority`**。`cq-dept-c`
+的 live 值一度是 `LowerPriority`（a/b/d 都是 `Any`），导致 dept-c 的 4 卡任务永久 `WaitingForQuota`。
+根因是 `ensureClusterQueue` 在改配额时把 `spec.preemption` 整块 merge patch 覆盖，而里面
+`reclaimWithinCohort` 写死成 `LowerPriority`；同时集群里所有作业 `priority=0`，平级抢不动，
+于是一次回收都没发生。修法与验证见 `docs/10`。
+
+修完之后的两条操作约定：
+
+- **改配额后必须核对**：`kubectl get clusterqueue cq-<queue> -o jsonpath='{.spec.preemption.reclaimWithinCohort}'`
+  期望 `Any`。控制台建队列与改配额现在共用 `clusterQueuePreemption()`，单测
+  `TestQueueWritesReclaimAny` 钉住 patch body；
+- **回收粒度是整组**：Kueue 只按 Workload 回收，出借方的一个 8 卡作业会被整组 suspend，
+  不会只收它多占的 4 张。演示时看到"一个作业整块消失、又一个作业整块起来"是正常现象。
+
+实测（2026-12-16 21:58，dept-c 提交 4 卡 `ct1`）：
+
+```
+bt1 (dept-b, 8 卡，借了 4 张) → 被整组驱逐，Job Suspended / PodGroup Inqueue
+ct1 (dept-c, 4 卡)            → QuotaReserved → Admitted → 落到 gpu-node-03，4 Pod Running
+事件：bt1 被队列 dept-c 抢占（cohort 内回收）：回收 8 张卡
+      ct1 绑定至 gpu-node-03，占用 4 张卡
+      ct1 卡位落定：gpu-node-03 卡位 #1、#3-#4、#7，占用 4 张卡
+```
+
 ## 6. 队列冻结只拦准入，不拦提交
 
 "冻结一个队列"在 Kueue 里就是 `ClusterQueue.spec.stopPolicy=Hold`，它的语义是**停止发放配额**，
