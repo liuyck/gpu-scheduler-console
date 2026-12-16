@@ -57,13 +57,18 @@ type App struct {
 	// refreshMu 把重扫串行化：后台 tick、kick、写接口里的同步重扫会撞在一起，
 	// 而 diff 是「跟上一次快照比」，并发跑会把同一个变化记成两条事件。
 	refreshMu sync.Mutex
+
+	// startedAt 是进程启动时刻。diff 用它区分「存量作业的第一次观测」与「起来之后新建的作业」：
+	// 前者不该补记历史（重启一次就刷一屏旧事件），后者必须记——否则 Inqueue→Running 在两次
+	// 快照之间就走完的短作业会一条事件都没有。
+	startedAt time.Time
 }
 
 func newApp(c *cluster) *App {
 	return &App{
 		cluster: c, events: newEventStore(), audit: newAuditLog(""),
 		reasons: map[string]reasonResult{}, docsRoot: ".",
-		kick: make(chan struct{}, 1),
+		kick: make(chan struct{}, 1), startedAt: time.Now(),
 	}
 }
 

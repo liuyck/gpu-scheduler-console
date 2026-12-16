@@ -29,6 +29,10 @@ type eventStore struct {
 	events []Event
 	seen   map[string]bool
 	state  map[string]string
+	// seq 只用来生成唯一 ID。不能拿时间戳当唯一性来源：Windows 上 time.Now() 的
+	// 分辨率粗糙（同一次快照里连发两条常拿到相同纳秒值），Subject 又相同，ID 就会撞，
+	// 第二条被 seen 挡掉——表现成「同一轮的两条事件只剩一条」。
+	seq int64
 }
 
 func newEventStore() *eventStore {
@@ -62,7 +66,8 @@ func (e *eventStore) add(ev Event) {
 		ev.Time = time.Now()
 	}
 	if ev.ID == "" {
-		ev.ID = fmt.Sprintf("%d-%s", time.Now().UnixNano(), ev.Subject)
+		e.seq++
+		ev.ID = fmt.Sprintf("%d-%d-%s", time.Now().UnixNano(), e.seq, ev.Subject)
 	}
 	if e.seen[ev.ID] {
 		return
@@ -123,6 +128,27 @@ func (e *eventStore) setState(key, val string) (string, bool) {
 	return old, ok
 }
 
+// jobCards 返回这个 PodGroup 占/需几张卡。
+// 优先用真实 Pod 请求求和（GPUTotal）——Pod 是唯一真的在占卡的对象；
+// Pod 还没出现（等准入、等 gang）时退回 minMember/副本数 × 单 Pod 卡数，
+// 否则「进入队列」那条事件会写成「需 0 张卡」。
+func jobCards(j jobInfo) int64 {
+	if j.GPUTotal > 0 {
+		return j.GPUTotal
+	}
+	n := j.MinMember
+	if n <= 0 {
+		n = j.Replicas
+	}
+	if n <= 0 {
+		return 0
+	}
+	if j.GPUPerPod > 0 {
+		return n * j.GPUPerPod
+	}
+	return n
+}
+
 // ---------------------------------------------------------------- 快照 diff
 
 // diff 把两次快照之间的变化翻译成调度事件。
@@ -148,27 +174,42 @@ func (a *App) diff(s *snapshot) {
 		}
 		key := "pgphase/" + j.Namespace + "/" + pgName
 		old, ok := a.events.setState(key, pg)
-		if !ok || old == pg {
+		if !ok {
+			// 第一次见到这个 PodGroup。两种情况要分开：
+			//   存量作业（进程起来之前就存在）→ 不补记历史，否则重启一次就刷一屏旧事件；
+			//   新建作业            → 必须记。Inqueue 与 Running 在两次快照（2s）之间就走完的短作业
+			//                         很常见，只记「第一次观测」等于这条作业在时间线上不存在。
+			if j.CreatedAt.IsZero() || j.CreatedAt.Before(a.startedAt) {
+				continue
+			}
+			old = ""
+		} else if old == pg {
 			continue
 		}
 		lv := "warn"
 		msg := fmt.Sprintf("<b>%s</b> PodGroup 相位 %s → %s", j.Name, old, pg)
-		meta := fmt.Sprintf("PodGroup %s · queue=%s · minMember=%d · %d 卡/Pod", pgName, j.Queue, j.MinMember, j.GPUPerPod)
+		if old == "" {
+			msg = fmt.Sprintf("<b>%s</b> PodGroup 相位 %s", j.Name, pg)
+		}
+		cards := jobCards(j)
+		meta := fmt.Sprintf("PodGroup %s · queue=%s · minMember=%d · %d 卡/Pod · 合计 %d 张卡", pgName, j.Queue, j.MinMember, j.GPUPerPod, cards)
 		switch pg {
 		case "Running":
 			lv = "ok"
-			msg = fmt.Sprintf("<b>%s</b> PodGroup 满足 gang，%d 个 Pod 全部落地", j.Name, j.Running)
+			// 卡数是调度事件里最常被追问的一项（"这次吃了一整台还是半台"），
+			// 所以正文必须写出来，不能只在 meta 里放 minMember × GPUPerPod 让人自己算。
+			msg = fmt.Sprintf("<b>%s</b> PodGroup 满足 gang：%d 个 Pod 落地，占用 %d 张卡", j.Name, j.Running, cards)
 			if len(j.NodeNames) > 0 {
 				meta += " · 节点 " + strings.Join(j.NodeNames, ",")
 			}
 		case "Inqueue":
-			msg = fmt.Sprintf("<b>%s</b> PodGroup 进入队列：等待 gang 满足、卡位空出", j.Name)
+			msg = fmt.Sprintf("<b>%s</b> PodGroup 进入队列：需 %d 张卡，等 gang 满足与卡位空出", j.Name, cards)
 		case "Completed", "Succeeded":
 			lv = "ok"
-			msg = fmt.Sprintf("<b>%s</b> PodGroup 整组结束，卡位释放", j.Name)
+			msg = fmt.Sprintf("<b>%s</b> PodGroup 整组结束，回收 %d 张卡", j.Name, cards)
 		case "Failed", "Aborted":
 			lv = "err"
-			msg = fmt.Sprintf("<b>%s</b> PodGroup 以失败结束，卡位释放", j.Name)
+			msg = fmt.Sprintf("<b>%s</b> PodGroup 以失败结束，回收 %d 张卡", j.Name, cards)
 		}
 		a.events.add(Event{Time: time.Now(), Level: lv, Kind: "podgroup", Subject: j.Name, Message: msg, Meta: meta, Source: "podgroup-diff"})
 	}
@@ -202,7 +243,7 @@ func (a *App) diff(s *snapshot) {
 		if j.GPUPerPod > 0 {
 			gpu *= j.GPUPerPod
 		}
-		msg := fmt.Sprintf("<b>%s</b> 的 PodGroup 被队列 <b>%s</b> 抢占（%s）：释放 %d 张卡，PodGroup 回到 Inqueue，重新排队等配额",
+		msg := fmt.Sprintf("<b>%s</b> 的 PodGroup 被队列 <b>%s</b> 抢占（%s）：回收 %d 张卡，PodGroup 回到 Inqueue，重新排队等配额",
 			j.Name, by, preemptKindCN(j.PreemptReason), gpu)
 		meta := fmt.Sprintf("来源：Workload condition Evicted=True · 原文：%s · preemptee=%s · 抢占时刻 %s",
 			oneLine(j.PreemptMsg), j.Queue, j.LastPreemptAt.Local().Format("2006-01-02 15:04:05"))

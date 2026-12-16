@@ -360,3 +360,22 @@ for _, task := range node.Tasks {
    另外 `NODE_NAME` 必须用 downward API 从 `spec.nodeName` 取——容器 hostname 是 Pod 名，写注解会 404。
 
 还有一个认知点：devicID 不连续是**正常的**，kubelet 给的往往是 05/06 而不是 00/01；别把它当 bug 去"修"。
+
+---
+
+## 调度事件要写清"几张卡"（2026-12-16）
+
+要求：事件正文必须体现这次占了几张卡、回收了几张，不能只写"4 个 Pod 落地"让人自己乘。
+
+改的时候撞出两个真 bug，都值得记：
+
+1. **短作业在时间线上一片空白**。`diff` 只在"看到过上一次相位"时写事件，而 Kueue 准入 + Volcano gang
+   常常让 `Inqueue → Running` 在两次快照（2s）之间走完；第一次观测到的就是 `Running`，于是被当成
+   "初始状态"静默掉。修法：`App.startedAt` 记进程启动时刻，**首次观测时区分**——创建时间早于启动时刻
+   的存量作业跳过（否则重启一次刷一屏旧事件），晚于启动时刻的新作业照常写一条。
+2. **两条事件只剩一条**。`Event.ID` 原来用 `UnixNano + Subject`；Windows 上 `time.Now()` 分辨率粗，
+   同一轮里连发两条能拿到相同纳秒，ID 撞了就进 `seen` 被丢掉。修法：`eventStore.seq` 自增参与 ID。
+   这个坑在 Linux 上几乎不出现，是本地跑测试时暴露的——所以本地 `go test` 别只当形式。
+
+另外提醒：卡数取数走 `jobCards()`（真实 Pod 求和 → `minMember`×单 Pod 卡数），别在文案里直接乘
+`MinMember`，排队中的作业 `MinMember` 可能是 0，会写出"需 0 张卡"。

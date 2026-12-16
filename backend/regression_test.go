@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -222,5 +223,58 @@ func TestSlotsFollowAllocationAnnotation(t *testing.T) {
 	}
 	if n2 := views[1]; n2.Slots[0].State != "used" || n2.Slots[1].State != "used" || n2.Slots[2].State != "free" {
 		t.Fatalf("注解缺失时应顺序填充前 2 格，实际 %v", n2.Slots[:3])
+	}
+}
+
+// 调度事件正文必须带卡数：占用几张、回收几张是最常被追问的数字。
+func TestJobCards(t *testing.T) {
+	cases := []struct {
+		name string
+		job  jobInfo
+		want int64
+	}{
+		{"真实 Pod 求和优先", jobInfo{GPUTotal: 8, MinMember: 4, GPUPerPod: 2, Replicas: 4}, 8},
+		{"还没 Pod 时用 minMember", jobInfo{MinMember: 4, GPUPerPod: 2, Replicas: 4}, 8},
+		{"没有 minMember 时用副本数", jobInfo{Replicas: 3, GPUPerPod: 2}, 6},
+		{"什么都没写", jobInfo{}, 0},
+	}
+	for _, c := range cases {
+		if got := jobCards(c.job); got != c.want {
+			t.Fatalf("%s：jobCards=%d，期望 %d", c.name, got, c.want)
+		}
+	}
+}
+
+// 短作业的 Inqueue→Running 常常发生在两次快照之间；首次观测就要落事件，且正文必须带卡数。
+// 存量作业（进程起来之前创建）反过来不能补记，否则重启一次就刷一屏历史。
+func TestDiffEmitsCardsOnPhaseChange(t *testing.T) {
+	a := &App{events: newEventStore(), startedAt: time.Now().Add(-2 * time.Minute)}
+	mk := func(phase string, running int64) *snapshot {
+		return &snapshot{Jobs: []jobInfo{{
+			Name: "train-1", Namespace: "gpu-pool", PodGroup: "train-1",
+			PodGroupPhase: phase, MinMember: 4, GPUPerPod: 2, Replicas: 4, Running: running,
+			GPUTotal: running * 2, CreatedAt: time.Now().Add(-time.Minute),
+		}}}
+	}
+	a.diff(mk("Inqueue", 0))
+	a.diff(mk("Running", 4))
+	evs := a.events.list(0)
+	if len(evs) != 2 {
+		t.Fatalf("期望 2 条事件，实际 %d 条：%+v", len(evs), evs)
+	}
+	if !strings.Contains(evs[0].Message, "需 8 张卡") {
+		t.Fatalf("进入队列应写卡数，实际：%s", evs[0].Message)
+	}
+	if !strings.Contains(evs[1].Message, "占用 8 张卡") {
+		t.Fatalf("落地应写占用卡数，实际：%s", evs[1].Message)
+	}
+
+	// 存量作业：首次观测不补记
+	b := &App{events: newEventStore(), startedAt: time.Now()}
+	s := mk("Running", 4)
+	s.Jobs[0].CreatedAt = time.Now().Add(-time.Hour)
+	b.diff(s)
+	if n := len(b.events.list(0)); n != 0 {
+		t.Fatalf("存量作业不应补记事件，实际 %d 条", n)
 	}
 }

@@ -438,10 +438,15 @@ Volcano 没有事件流 API，时间线由多路合并（每条带 `source`，�
 
 | source | 来源 | 例子 |
 |---|---|---|
-| `podgroup-diff` | 每轮快照里 `PodGroup.status.phase` 的变化 | "train-llm-01 PodGroup 进入队列：等待 gang 满足"、"PodGroup 满足 gang，4 个 Pod 全部落地" |
+| `podgroup-diff` | 每轮快照里 `PodGroup.status.phase` 的变化 | "train-llm-01 PodGroup 进入队列：需 8 张卡"、"PodGroup 满足 gang：4 个 Pod 落地，占用 8 张卡"、"整组结束，回收 8 张卡" |
 | `volcano-condition` | PodGroup condition 变化（Unschedulable） | "train-b gang 无法满足：缺 4 张" |
 | `k8s-event` | 原生 `events.k8s.io` 中 **InvolvedObject.Kind=PodGroup** 的事件 | "gang 状态：整组还没凑齐" |
-| `kueue-condition` | Workload 的 `Evicted` / `Preempted` 条件（落点为「PodGroup 被收回」） | "trrain-test-2 的 PodGroup 被队列 dept-b 抢占（cohort 内回收）：释放 8 张卡…" |
+| `kueue-condition` | Workload 的 `Evicted` / `Preempted` 条件（落点为「PodGroup 被收回」） | "trrain-test-2 的 PodGroup 被队列 dept-b 抢占（cohort 内回收）：回收 8 张卡…" |
+
+**每条 PodGroup 事件都要带卡数**：占用几张、需要几张、回收几张，是调度事件里最常被追问的一项
+（"这一次吃了一整台还是半台"）。取数规则是 `jobCards()`：优先用真实 Pod 请求求和（Pod 是唯一真占卡的对象），
+Pod 还没出现（等准入、等 gang）时退回 `minMember`（或副本数）× 单 Pod 卡数，避免写出"需 0 张卡"。
+`meta` 里同时给出"合计 N 张卡"，便于和队列分配量交叉核对。
 
 **被抢占为什么要单独一路（`kueue-condition`）**：k8s Event 一小时就过期，而"这个作业是被抢走的"
 是必须长期追得到的事实。只靠 Event 的话，时间线上很快只剩"Pending → 等配额"，读者看不出它曾经在跑，
