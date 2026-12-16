@@ -143,18 +143,22 @@ type jobInfo struct {
 	MinMember     int64
 	GPUPerPod     int64
 	Replicas      int64
-	GPUTotal      int64
-	Running       int64
-	Pending       int64
-	Succeeded     int64
-	CreatedAt     time.Time
-	NodeNames     []string
-	Pods          []string
-	Conditions    []conditionInfo
-	Selector      *metav1.LabelSelector
-	Taints        []corev1.Taint
-	Affinity      *corev1.Affinity
-	Annotations   map[string]string
+	// TargetPods 是作业声明要跑多少个 Pod（batch Job 的 parallelism/completions）。
+	// Replicas 是按活着的 Pod 数出来的，短作业的 Pod 会陆续退出，数字会往下掉；
+	// 判断「整组卡位是否落齐」必须拿声明值当分母，否则中途只剩 2 个 Pod 也会被当成齐了。
+	TargetPods  int64
+	GPUTotal    int64
+	Running     int64
+	Pending     int64
+	Succeeded   int64
+	CreatedAt   time.Time
+	NodeNames   []string
+	Pods        []string
+	Conditions  []conditionInfo
+	Selector    *metav1.LabelSelector
+	Taints      []corev1.Taint
+	Affinity    *corev1.Affinity
+	Annotations map[string]string
 	// 抢占痕迹：「被谁抢、什么时候、什么原因」唯一权威的来源是 Kueue 写在 Workload 上的
 	// Evicted=True / Preempted=True 条件（k8s Event 一小时就过期，不能当账本）。
 	// 早期这里只有 LastPreemptAt 一个空字段，从未赋值——所以「被抢占」这件事在页面上根本不存在，
@@ -414,7 +418,7 @@ func (c *cluster) loadBatchJobs(ctx context.Context, s *snapshot) {
 		j := jobInfo{
 			Name: it.Name, Namespace: it.Namespace, Kind: "Job",
 			Phase: batchJobPhase(it.Status), PriorityCls: it.Spec.Template.Spec.PriorityClassName,
-			Replicas: replicas, GPUPerPod: gpuPerPod, GPUTotal: replicas * gpuPerPod,
+			Replicas: replicas, TargetPods: replicas, GPUPerPod: gpuPerPod, GPUTotal: replicas * gpuPerPod,
 			Succeeded:   int64(it.Status.Succeeded),
 			CreatedAt:   it.CreationTimestamp.Time,
 			Annotations: it.Annotations,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -238,15 +239,33 @@ func jobSlotText(s *snapshot, j jobInfo) (text string, exact bool) {
 
 	// 本作业在各节点上的 Pod（用于兜底占位）：节点 → Pod 名
 	podsByNode := map[string][]string{}
+	// 作业里「该占卡的 Pod」总数：只有全部到齐，卡位文案才是完整的。
+	// 之前只校验「已绑定的 Pod 都被注解覆盖」，于是 minMember 很小时（Pod 分批落地）
+	// 第一批落地就判定真值、缓存半份卡位，结束时出现「回收 4 张卡（原占 2 个卡位）」。
+	wantPods := 0
 	for _, p := range s.Pods {
-		if p.Node == "" || p.GPU <= 0 || !owned[p.Name] {
+		if !owned[p.Name] || p.GPU <= 0 {
+			continue
+		}
+		wantPods++
+		if p.Node == "" {
 			continue
 		}
 		podsByNode[p.Node] = append(podsByNode[p.Node], p.Name)
 	}
+	boundPods := 0
+	for _, names := range podsByNode {
+		boundPods += len(names)
+	}
+	// 分母取「声明 Pod 数」与「活着的 Pod 数」的较大者：短作业的 Pod 会陆续退出，
+	// 只看活着的 Pod，剩 2 个时也会被当成「整组落齐」，卡位就少一半。
+	if int(j.TargetPods) > wantPods {
+		wantPods = int(j.TargetPods)
+	}
+	allBound := wantPods > 0 && boundPods >= wantPods
 
 	var out []string
-	exact = true
+	exact = allBound
 	for _, n := range s.Nodes {
 		total := int(n.GPU)
 		if total <= 0 {
@@ -296,6 +315,135 @@ func jobSlotText(s *snapshot, j jobInfo) (text string, exact bool) {
 		out = append(out, n.Name+" 卡位 "+slotRangeText(mine))
 	}
 	return strings.Join(out, "、"), exact
+}
+
+// rememberConfirmed 记下「已确认的卡位」，只留格数更多的那一版：
+// 短作业的 Pod 会陆续退出，卡位数不该跟着缩水。
+func (a *App) rememberConfirmed(j jobInfo, pgName, conf string) {
+	if conf == "" {
+		return
+	}
+	key := "confirmed/" + j.Namespace + "/" + pgName
+	if old, ok := a.events.getState(key); ok && old != "" && slotTextCards(old) >= slotTextCards(conf) {
+		return
+	}
+	a.events.setState(key, conf)
+}
+
+// jobSlotTextConfirmed 只认「节点注解里 kubelet 已经认账」的格号，绝不顺序兜底。
+// 用在分批落地阶段：整组还没落齐，但已经落地的那几张卡是哪几格，仍然要写出来。
+func jobSlotTextConfirmed(s *snapshot, j jobInfo) string {
+	if s == nil || len(j.Pods) == 0 {
+		return ""
+	}
+	owned := make(map[string]bool, len(j.Pods))
+	for _, p := range j.Pods {
+		owned[p] = true
+	}
+	var out []string
+	for _, n := range s.Nodes {
+		total := int(n.GPU)
+		if total <= 0 {
+			continue
+		}
+		alloc := parseAllocAnnotation(n.Annotations[allocAnnotationKey])
+		var mine []int
+		for idx, key := range alloc {
+			if idx < 0 || idx >= total {
+				continue
+			}
+			if owned[jobPodName(key)] {
+				mine = append(mine, idx+1)
+			}
+		}
+		if len(mine) == 0 {
+			continue
+		}
+		out = append(out, n.Name+" 卡位 "+slotRangeText(mine))
+	}
+	return strings.Join(out, "、")
+}
+
+// slotTextCards 数出卡位文案里一共几张卡（`#1` 算 1 张，`#3-#5` 算 3 张）。
+// 「回收 N 张卡（原占 X）」里的 N 和后面的卡位必须来自同一个数，
+// 否则会出现「回收 4 张卡（原占 2 个卡位）」这种自相矛盾的句子。
+func slotTextCards(text string) int64 {
+	var n int64
+	for i := 0; i < len(text); i++ {
+		if text[i] != '#' {
+			continue
+		}
+		j := i + 1
+		start := 0
+		for j < len(text) && text[j] >= '0' && text[j] <= '9' {
+			start = start*10 + int(text[j]-'0')
+			j++
+		}
+		if start == 0 {
+			continue
+		}
+		end := start
+		if j < len(text) && text[j] == '-' {
+			j++
+			end = 0
+			for j < len(text) && text[j] >= '0' && text[j] <= '9' {
+				end = end*10 + int(text[j]-'0')
+				j++
+			}
+			if end < start {
+				end = start
+			}
+		}
+		n += int64(end - start + 1)
+		i = j - 1
+	}
+	return n
+}
+
+// jobLandedCards 返回「已经真的绑到节点上」的卡数（不含还没落地的 Pod）。
+// 事件里说「占用 N 张卡」时，N 以前取的是作业请求总量，Pod 分批落地时会虚高，
+// 于是出现「占用 4 张卡」但只有 2 个卡位；这一版把「已落地」和「共需」分开写。
+func jobLandedCards(s *snapshot, j jobInfo) int64 {
+	if s == nil {
+		return 0
+	}
+	owned := make(map[string]bool, len(j.Pods))
+	for _, p := range j.Pods {
+		owned[p] = true
+	}
+	var n int64
+	for _, p := range s.Pods {
+		if owned[p.Name] && p.Node != "" && p.GPU > 0 {
+			n += p.GPU
+		}
+	}
+	return n
+}
+
+// rememberLanded 单调记录「这个作业最多落地过几张卡」。
+func (a *App) rememberLanded(s *snapshot, j jobInfo, pgName string, landed int64) {
+	if landed <= 0 {
+		return
+	}
+	prev := int64(0)
+	if v, ok := a.events.getState("landed/" + j.Namespace + "/" + pgName); ok && v != "" {
+		prev, _ = strconv.ParseInt(v, 10, 64)
+	}
+	if landed > prev {
+		a.events.setState("landed/"+j.Namespace+"/"+pgName, strconv.FormatInt(landed, 10))
+	}
+}
+
+// landedCards 取「这个作业真实落地过的最大卡数」：优先看当前快照，
+// 快照里 Pod 已经删了（作业结束）就回落到运行期间记下的落地量。
+func (a *App) landedCards(s *snapshot, j jobInfo, pgName string) int64 {
+	n := jobLandedCards(s, j)
+	if v, ok := a.events.getState("landed/" + j.Namespace + "/" + pgName); ok && v != "" {
+		if m, err := strconv.ParseInt(v, 10, 64); err == nil && m > n {
+			n = m
+		}
+	}
+	return n
 }
 
 // jobNodeNames 取这个作业落在哪些节点：优先用 jobInfo.NodeNames，缺了就按 Pod 的 nodeName 反推
@@ -402,16 +550,33 @@ func (a *App) diff(s *snapshot) {
 				a.events.setSlotText(key, slots)
 				a.events.setState("slotpending/"+j.Namespace+"/"+pgName, "")
 			} else {
-				// 卡位还没到真值：只报节点（数据来自 Pod 的 nodeName），绝不写兜底算出来的格号
+				// 卡位还没到真值：只报节点（数据来自 Pod 的 nodeName），绝不写兜底算出来的格号。
+				// 卡数也分开写：Pod 分批落地时（minMember 小于 Pod 数量），请求总量会虚高，
+				// 写成「占用 4 张卡」而实际只落了 2 张，读事件的人会以为卡位漏了。
+				landed := jobLandedCards(s, j)
 				nodes := jobNodeNames(s, j)
-				if len(nodes) > 0 {
-					msg = fmt.Sprintf("<b>%s</b> 绑定至 %s，占用 %d 张卡", j.Name, strings.Join(nodes, "、"), cards)
-				} else {
-					msg = fmt.Sprintf("<b>%s</b> 整组已落地，占用 %d 张卡", j.Name, cards)
+				// 卡位仍然要写：只写 kubelet 已认账的格号（不兜底），并标明整组还没齐。
+				confirmed := jobSlotTextConfirmed(s, j)
+				a.rememberConfirmed(j, pgName, confirmed)
+				tail := fmt.Sprintf("已落地 %d 张 / 共需 %d 张", landed, cards)
+				if confirmed != "" {
+					tail += "，已确认卡位 " + confirmed
 				}
+				if len(nodes) > 0 {
+					msg = fmt.Sprintf("<b>%s</b> 绑定至 %s，%s", j.Name, strings.Join(nodes, "、"), tail)
+				} else {
+					msg = fmt.Sprintf("<b>%s</b> 整组落地中：%s", j.Name, tail)
+				}
+				// 落地量记进状态：作业结束时 Pod 可能已经删了，那时仍要有真值可报。
+				a.rememberLanded(s, j, pgName, landed)
 				a.events.setState("slotpending/"+j.Namespace+"/"+pgName, pg)
 			}
-			meta = fmt.Sprintf("queue=%s · 占用 %d 张卡", j.Queue, cards)
+			if exact && slots != "" {
+				meta = fmt.Sprintf("queue=%s · 占用 %d 张卡", j.Queue, cards)
+			} else {
+				// meta 里的卡数同样用「已落地」，别让正文说 2 张、meta 说 4 张。
+				meta = fmt.Sprintf("queue=%s · 已落地 %d 张 / 共需 %d 张", j.Queue, jobLandedCards(s, j), cards)
+			}
 			if note := queueBorrowNote(s, j.Queue); note != "" {
 				meta += " · " + note
 			}
@@ -427,16 +592,33 @@ func (a *App) diff(s *snapshot) {
 		case "Completed", "Succeeded":
 			lv = "ok"
 			if last := a.events.getSlotText(key); last != "" {
+				// 卡数与卡位同源：用缓存里真实占过的格数，而不是作业请求总量。
+				cards = slotTextCards(last)
 				msg = fmt.Sprintf("<b>%s</b> 整组结束，回收 %d 张卡（原占 %s）", j.Name, cards, last)
+			} else if conf, ok := a.events.getState("confirmed/" + j.Namespace + "/" + pgName); ok && conf != "" {
+				// 从没凑齐过整组：卡位照旧要写，但只写已确认的那几格，卡数也按它们算。
+				cards = slotTextCards(conf)
+				msg = fmt.Sprintf("<b>%s</b> 整组结束，回收 %d 张卡（原占已确认卡位 %s）", j.Name, cards, conf)
 			} else {
+				// 完全没有卡位真值：只报真实落地过的卡数，不报请求总量。
+				if landed := a.landedCards(s, j, pgName); landed > 0 && landed < cards {
+					cards = landed
+				}
 				msg = fmt.Sprintf("<b>%s</b> 整组结束，回收 %d 张卡", j.Name, cards)
 			}
 			meta = fmt.Sprintf("queue=%s · 回收 %d 张卡", j.Queue, cards)
 		case "Failed", "Aborted":
 			lv = "err"
 			if last := a.events.getSlotText(key); last != "" {
+				cards = slotTextCards(last)
 				msg = fmt.Sprintf("<b>%s</b> 以失败结束，回收 %d 张卡（原占 %s）", j.Name, cards, last)
+			} else if conf, ok := a.events.getState("confirmed/" + j.Namespace + "/" + pgName); ok && conf != "" {
+				cards = slotTextCards(conf)
+				msg = fmt.Sprintf("<b>%s</b> 以失败结束，回收 %d 张卡（原占已确认卡位 %s）", j.Name, cards, conf)
 			} else {
+				if landed := a.landedCards(s, j, pgName); landed > 0 && landed < cards {
+					cards = landed
+				}
 				msg = fmt.Sprintf("<b>%s</b> 以失败结束，回收 %d 张卡", j.Name, cards)
 			}
 			meta = fmt.Sprintf("queue=%s · 回收 %d 张卡", j.Queue, cards)
@@ -457,22 +639,55 @@ func (a *App) diff(s *snapshot) {
 			pgName = j.Name
 		}
 		pendingKey := "slotpending/" + j.Namespace + "/" + pgName
-		if v, ok := a.events.getState(pendingKey); !ok || v == "" {
-			continue
-		}
+		cacheKey := "pgphase/" + j.Namespace + "/" + pgName
+		// 每轮都刷新「已落地卡数」：相位不变时不会发事件，但结束时要用这个真值报回收。
+		// 只增不减：短作业的 Pod 会陆续 Succeeded 退出，落地量不该因为 Pod 消失而缩水。
+		a.rememberLanded(s, j, pgName, jobLandedCards(s, j))
 		slots, exact := jobSlotText(s, j)
 		if slots == "" || !exact {
+			// 整组还没落齐：卡位不写进「卡位落定」，但已确认的格号要持续缓存，
+			// 这样作业结束时仍能写出「原占已确认卡位 …」。
+			conf := jobSlotTextConfirmed(s, j)
+			if conf != "" {
+				prevCards := int64(0)
+				if old, ok := a.events.getState("confirmed/" + j.Namespace + "/" + pgName); ok && old != "" {
+					prevCards = slotTextCards(old)
+				}
+				a.rememberConfirmed(j, pgName, conf)
+				// 已确认卡位变多时补一条进度：首批落地那一刻注解往往还没写回（事件里是 0 张），
+				// 不补的话时间线上就缺了「到底占了哪几格」。只在真的多出新格时补，不会刷屏。
+				if cards := slotTextCards(conf); cards > prevCards {
+					landed := jobLandedCards(s, j)
+					meta := fmt.Sprintf("queue=%s · 已落地 %d 张 / 共需 %d 张 · 卡位来自 kubelet PodResources（节点注解 %s）",
+						j.Queue, landed, jobCards(j), allocAnnotationKey)
+					a.events.add(Event{
+						Time: time.Now(), Level: "info", Kind: "podgroup", Subject: j.Name,
+						Message: fmt.Sprintf("<b>%s</b> 整组仍在落地：已落地 %d 张 / 共需 %d 张，已确认卡位 %s",
+							j.Name, landed, jobCards(j), conf),
+						Meta: meta, Source: "podgroup-diff",
+					})
+				}
+			}
 			continue
 		}
-		a.events.setState(pendingKey, "")
-		a.events.setSlotText("pgphase/"+j.Namespace+"/"+pgName, slots)
-		cards := jobCards(j)
-		meta := fmt.Sprintf("queue=%s · 占用 %d 张卡 · 卡位来自 kubelet PodResources（节点注解 %s）", j.Queue, cards, allocAnnotationKey)
-		a.events.add(Event{
-			Time: time.Now(), Level: "info", Kind: "podgroup", Subject: j.Name,
-			Message: fmt.Sprintf("<b>%s</b> 卡位落定：%s，占用 %d 张卡", j.Name, slots, cards),
-			Meta:    meta, Source: "podgroup-diff",
-		})
+		if v, ok := a.events.getState(pendingKey); ok && v != "" {
+			a.events.setState(pendingKey, "")
+			a.events.setSlotText(cacheKey, slots)
+			cards := jobCards(j)
+			meta := fmt.Sprintf("queue=%s · 占用 %d 张卡 · 卡位来自 kubelet PodResources（节点注解 %s）", j.Queue, cards, allocAnnotationKey)
+			a.events.add(Event{
+				Time: time.Now(), Level: "info", Kind: "podgroup", Subject: j.Name,
+				Message: fmt.Sprintf("<b>%s</b> 卡位落定：%s，占用 %d 张卡", j.Name, slots, cards),
+				Meta:    meta, Source: "podgroup-diff",
+			})
+			continue
+		}
+		// 已经报过卡位的作业，后续 Pod 陆续落地时**静默刷新**缓存：
+		// 相位没变就不会有新事件，但"整组结束回收几张卡"用的是这份缓存，
+		// 不刷新就会拿半份卡位去写「回收 N 张卡（原占 …）」。不额外发事件，避免时间线被刷屏。
+		if old := a.events.getSlotText(cacheKey); old != "" && old != slots {
+			a.events.setSlotText(cacheKey, slots)
+		}
 	}
 
 	// 抢占 / 回收也要进时间线，但落点是「PodGroup 被收回」，不是「某个 Pod 被删」。

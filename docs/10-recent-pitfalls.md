@@ -510,3 +510,39 @@ kubectl get clusterqueue cq-<queue> -o jsonpath='{.spec.preemption.reclaimWithin
 ```
 
 期望 `Any`（`reclaimable=false` 的独占队列不写 preemption，只有自建 cohort）。
+
+
+## 「回收 4 张卡却只显示 2 个卡位」：卡数取错分母
+
+现象：作业 `minMember=1`、4 个 Pod，az1 当时只剩 2 张空闲，Pod 分批落地（2 → 4）。
+时间线里先写「占用 4 张卡」，结束时写「回收 4 张卡（原占 2 个卡位）」——卡数和卡位对不上。
+
+三层原因：
+
+1. 「N 张卡」取的是 `jobCards()`（作业**所有** Pod 的 requests 之和，含还没落地的 Pending Pod）；
+2. `jobSlotText` 的 `exact` 只校验「已绑定的 Pod 都被 `gpu-pool.fake/alloc` 覆盖」，
+   不校验作业声明要跑几个 Pod，只落 2 个时也被当成了真值；
+3. 卡位文案缓存在 `eventStore`，只在相位变化时写一次，后面 2 个 Pod 落地不再刷新，
+   结束时用的是半份缓存。
+
+修法：
+
+- `jobSlotText` 的分母改成 `max(活着的 Pod 数, TargetPods)`（batch Job 的 parallelism/completions），
+  全部落地才算 `exact`；短作业的 Pod 陆续退出时不会因为「只剩 2 个」而误判落齐。
+- 分批落地阶段照样写卡位，但只写 **kubelet 已认账的格号**（`jobSlotTextConfirmed`，不做顺序兜底），
+  文案是「已落地 3 张 / 共需 5 张，已确认卡位 gpu-node-01 卡位 #1、#3、#8」；
+  新增格号时补一条「整组仍在落地」的进度事件，否则时间线上看不到到底占了哪几格。
+- 结束时的回收卡数与卡位同源：优先用「卡位落定」缓存（`slotTextCards` 反算格数），
+  没有就退到「已确认卡位」，再没有才用运行期记录的最大落地量（只增不减）。
+- 前端 `minMember` 默认跟随「Pod 数量」（`formModal` 新增 `followKey` 字段联动），
+  默认 1 会让 gang 形同虚设、Pod 分批落地。
+
+验证（真集群 et5：5 Pod / minMember=1 / 硬 az1 / az1 只剩 4 张空闲）：
+
+```
+et5 绑定至 gpu-node-01，已落地 3 张 / 共需 5 张，已确认卡位 gpu-node-01 卡位 #1、#3、#8
+et5 整组仍在落地：已落地 4 张 / 共需 5 张，已确认卡位 gpu-node-01 卡位 #1、#3、#8、gpu-node-02 卡位 #8
+```
+
+单测：`TestSlotWaitsAllPodsThenRecyclesFullSet`、`TestSlotExactUsesDeclaredPodCount`、
+`TestCompletedWithConfirmedSlots`、`TestCompletedWithoutFullSlotsUsesLanded`、`TestSlotTextCards`。

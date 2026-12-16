@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -287,11 +288,18 @@ func TestJobCards(t *testing.T) {
 func TestDiffEmitsCardsOnPhaseChange(t *testing.T) {
 	a := &App{events: newEventStore(), startedAt: time.Now().Add(-2 * time.Minute)}
 	mk := func(phase string, running int64) *snapshot {
-		return &snapshot{Jobs: []jobInfo{{
+		s := &snapshot{Jobs: []jobInfo{{
 			Name: "train-1", Namespace: "gpu-pool", PodGroup: "train-1",
 			PodGroupPhase: phase, MinMember: 4, GPUPerPod: 2, Replicas: 4, Running: running,
 			GPUTotal: running * 2, CreatedAt: time.Now().Add(-time.Minute),
+			NodeNames: []string{"gpu-node-01"},
 		}}}
+		for i := int64(0); i < running; i++ {
+			name := fmt.Sprintf("train-1-%d", i)
+			s.Jobs[0].Pods = append(s.Jobs[0].Pods, name)
+			s.Pods = append(s.Pods, podSnapshot{Name: name, Namespace: "gpu-pool", Node: "gpu-node-01", GPU: 2})
+		}
+		return s
 	}
 	a.diff(mk("Inqueue", 0))
 	a.diff(mk("Running", 4))
@@ -302,8 +310,8 @@ func TestDiffEmitsCardsOnPhaseChange(t *testing.T) {
 	if !strings.Contains(evs[0].Message, "需 8 张卡") {
 		t.Fatalf("进入队列应写卡数，实际：%s", evs[0].Message)
 	}
-	if !strings.Contains(evs[1].Message, "占用 8 张卡") {
-		t.Fatalf("落地应写占用卡数，实际：%s", evs[1].Message)
+	if !strings.Contains(evs[1].Message, "共需 8 张") || !strings.Contains(evs[1].Message, "已落地 8 张") {
+		t.Fatalf("落地应写已落地/共需卡数，实际：%s", evs[1].Message)
 	}
 
 	// 存量作业：首次观测不补记
@@ -323,6 +331,7 @@ func TestJobSlotTextRanges(t *testing.T) {
 			Name: "gpu-node-01", GPU: 8, Ready: true,
 			Annotations: map[string]string{allocAnnotationKey: `{"gpu-pool/a":["fake-gpu-00","fake-gpu-01","fake-gpu-04"],"gpu-pool/other":["fake-gpu-07"]}`},
 		}},
+		Pods: []podSnapshot{{Name: "a", Namespace: "gpu-pool", Node: "gpu-node-01", GPU: 3}},
 	}
 	got, exact := jobSlotText(s, jobInfo{Name: "a", Pods: []string{"a"}})
 	if got != "gpu-node-01 卡位 #1-#2、#5" {
@@ -363,7 +372,11 @@ func TestDiffEventCarriesSlots(t *testing.T) {
 		Pods:      []string{"at9-1", "at9-2", "at9-3"},
 		NodeNames: []string{"gpu-node-01", "gpu-node-02"},
 	}
-	s := &snapshot{Nodes: nodes, Jobs: []jobInfo{func() jobInfo { j := base; j.PodGroupPhase = "Running"; return j }()}}
+	s := &snapshot{Nodes: nodes, Pods: []podSnapshot{
+		{Name: "at9-1", Namespace: "gpu-pool", Node: "gpu-node-01", GPU: 1},
+		{Name: "at9-2", Namespace: "gpu-pool", Node: "gpu-node-01", GPU: 1},
+		{Name: "at9-3", Namespace: "gpu-pool", Node: "gpu-node-02", GPU: 1},
+	}, Jobs: []jobInfo{func() jobInfo { j := base; j.PodGroupPhase = "Running"; return j }()}}
 	a.diff(s)
 	evs := a.events.list(0)
 	if len(evs) != 1 {
@@ -424,7 +437,7 @@ func TestSlotPendingEmitsFirmSetEvent(t *testing.T) {
 	if strings.Contains(evs[0].Message, "卡位") {
 		t.Fatalf("注解未就绪时不该写卡位号，实际：%s", evs[0].Message)
 	}
-	if !strings.Contains(evs[0].Message, "gpu-node-01") || !strings.Contains(evs[0].Message, "占用 2 张卡") {
+	if !strings.Contains(evs[0].Message, "gpu-node-01") || !strings.Contains(evs[0].Message, "已落地 2 张 / 共需 2 张") {
 		t.Fatalf("应先按节点写，实际：%s", evs[0].Message)
 	}
 
@@ -459,6 +472,174 @@ func TestSlotPendingEmitsFirmSetEvent(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("卡位落定只该补一次，实际 %d 条", n)
+	}
+}
+
+// 分批落地（minMember 远小于 Pod 数）时，必须等**全部** Pod 到齐才写卡位：
+// 半份卡位一旦被当成真值缓存，结束时会写出「回收 4 张卡（原占 2 个卡位）」这种自相矛盾的句子。
+func TestSlotWaitsAllPodsThenRecyclesFullSet(t *testing.T) {
+	a := &App{events: newEventStore(), startedAt: time.Now().Add(-2 * time.Minute)}
+	pods := []podSnapshot{
+		{Name: "dt1-1", Namespace: "gpu-pool", Node: "gpu-node-01", GPU: 1},
+		{Name: "dt1-2", Namespace: "gpu-pool", Node: "gpu-node-01", GPU: 1},
+		{Name: "dt1-3", Namespace: "gpu-pool", GPU: 1}, // 还没调度上
+		{Name: "dt1-4", Namespace: "gpu-pool", GPU: 1},
+	}
+	base := jobInfo{
+		Name: "dt1", Namespace: "gpu-pool", PodGroup: "dt1", Queue: "dept-d",
+		PodGroupPhase: "Running", MinMember: 1, GPUPerPod: 1, Replicas: 4, Running: 2, GPUTotal: 4,
+		CreatedAt: time.Now().Add(-time.Minute),
+		Pods:      []string{"dt1-1", "dt1-2", "dt1-3", "dt1-4"},
+		NodeNames: []string{"gpu-node-01"},
+	}
+	node01 := nodeInfo{Name: "gpu-node-01", GPU: 8, Ready: true, Annotations: map[string]string{
+		allocAnnotationKey: `{"gpu-pool/dt1-1":["fake-gpu-00"],"gpu-pool/dt1-2":["fake-gpu-01"]}`}}
+
+	// 第一轮：只落了 2 个 Pod —— 不许写卡位，卡数必须区分已落地与共需
+	a.diff(&snapshot{Nodes: []nodeInfo{node01}, Pods: pods, Jobs: []jobInfo{base}})
+	evs := a.events.list(0)
+	if len(evs) != 1 {
+		t.Fatalf("期望 1 条落地事件，实际 %d 条", len(evs))
+	}
+	if strings.Contains(evs[0].Message, "卡位落定") {
+		t.Fatalf("只落了一半时不该写「卡位落定」，实际：%s", evs[0].Message)
+	}
+	if !strings.Contains(evs[0].Message, "已落地 2 张 / 共需 4 张") {
+		t.Fatalf("应写已落地/共需卡数，实际：%s", evs[0].Message)
+	}
+	// 卡位仍然要写：只写 kubelet 已认账的格号
+	if !strings.Contains(evs[0].Message, "已确认卡位 gpu-node-01 卡位 #1-#2") {
+		t.Fatalf("分批落地也要写已确认卡位，实际：%s", evs[0].Message)
+	}
+
+	// 第二轮：剩下 2 个落到 gpu-node-02，这才补「卡位落定」，且一次写满 4 个格号
+	pods2 := []podSnapshot{
+		pods[0], pods[1],
+		{Name: "dt1-3", Namespace: "gpu-pool", Node: "gpu-node-02", GPU: 1},
+		{Name: "dt1-4", Namespace: "gpu-pool", Node: "gpu-node-02", GPU: 1},
+	}
+	node02 := nodeInfo{Name: "gpu-node-02", GPU: 8, Ready: true, Annotations: map[string]string{
+		allocAnnotationKey: `{"gpu-pool/dt1-3":["fake-gpu-00"],"gpu-pool/dt1-4":["fake-gpu-01"]}`}}
+	j2 := base
+	j2.NodeNames = []string{"gpu-node-01", "gpu-node-02"}
+	a.diff(&snapshot{Nodes: []nodeInfo{node01, node02}, Pods: pods2, Jobs: []jobInfo{j2}})
+	var firm string
+	for _, ev := range a.events.list(0) {
+		if strings.Contains(ev.Message, "卡位落定") {
+			firm = ev.Message
+		}
+	}
+	if !strings.Contains(firm, "gpu-node-01 卡位 #1-#2") || !strings.Contains(firm, "gpu-node-02 卡位 #1-#2") {
+		t.Fatalf("全部落地后才该写满 4 个格号，实际：%q", firm)
+	}
+
+	// 第三轮：整组结束 —— 回收卡数必须与缓存里的格数一致
+	j3 := j2
+	j3.PodGroupPhase = "Completed"
+	j3.Pods, j3.Running, j3.GPUTotal, j3.NodeNames = nil, 0, 0, nil
+	a.diff(&snapshot{Nodes: []nodeInfo{{Name: "gpu-node-01", GPU: 8, Ready: true}, {Name: "gpu-node-02", GPU: 8, Ready: true}}, Jobs: []jobInfo{j3}})
+	var recycled string
+	for _, ev := range a.events.list(0) {
+		if strings.Contains(ev.Message, "回收") {
+			recycled = ev.Message
+		}
+	}
+	if !strings.Contains(recycled, "回收 4 张卡") || !strings.Contains(recycled, "gpu-node-01 卡位 #1-#2") || !strings.Contains(recycled, "gpu-node-02 卡位 #1-#2") {
+		t.Fatalf("回收卡数与卡位必须同源，实际：%q", recycled)
+	}
+}
+
+// 从没攒齐过卡位就结束（Pod 分批落地半途结束）：回收卡数按真实落地量写，不按请求总量。
+func TestCompletedWithoutFullSlotsUsesLanded(t *testing.T) {
+	a := &App{events: newEventStore(), startedAt: time.Now().Add(-2 * time.Minute)}
+	pods := []podSnapshot{
+		{Name: "et1-1", Namespace: "gpu-pool", Node: "gpu-node-01", GPU: 1},
+		{Name: "et1-2", Namespace: "gpu-pool", Node: "gpu-node-01", GPU: 1},
+		{Name: "et1-3", Namespace: "gpu-pool", GPU: 1},
+	}
+	j := jobInfo{
+		Name: "et1", Namespace: "gpu-pool", PodGroup: "et1", Queue: "dept-d",
+		PodGroupPhase: "Running", MinMember: 1, GPUPerPod: 1, Replicas: 3, Running: 2, GPUTotal: 3,
+		CreatedAt: time.Now().Add(-time.Minute),
+		Pods:      []string{"et1-1", "et1-2", "et1-3"},
+	}
+	a.diff(&snapshot{Nodes: []nodeInfo{{Name: "gpu-node-01", GPU: 8, Ready: true}}, Pods: pods, Jobs: []jobInfo{j}})
+	j.PodGroupPhase = "Completed"
+	a.diff(&snapshot{Nodes: []nodeInfo{{Name: "gpu-node-01", GPU: 8, Ready: true}}, Pods: pods, Jobs: []jobInfo{j}})
+	var recycled string
+	for _, ev := range a.events.list(0) {
+		if strings.Contains(ev.Message, "回收") {
+			recycled = ev.Message
+		}
+	}
+	if !strings.Contains(recycled, "回收 2 张卡") {
+		t.Fatalf("半途结束应按落地量报回收，实际：%q", recycled)
+	}
+}
+
+// 短作业的 Pod 会陆续退出：分母必须用声明 Pod 数，剩 2 个在跑时不能算「整组落齐」。
+func TestSlotExactUsesDeclaredPodCount(t *testing.T) {
+	s := &snapshot{
+		Nodes: []nodeInfo{{Name: "gpu-node-01", GPU: 8, Ready: true, Annotations: map[string]string{
+			allocAnnotationKey: `{"gpu-pool/e-1":["fake-gpu-00"],"gpu-pool/e-2":["fake-gpu-01"]}`}}},
+		Pods: []podSnapshot{
+			{Name: "e-1", Namespace: "gpu-pool", Node: "gpu-node-01", GPU: 1},
+			{Name: "e-2", Namespace: "gpu-pool", Node: "gpu-node-01", GPU: 1},
+		},
+	}
+	j := jobInfo{Name: "e", Pods: []string{"e-1", "e-2"}, TargetPods: 4}
+	if got, exact := jobSlotText(s, j); exact || got == "" {
+		t.Fatalf("声明 4 个 Pod、只活着 2 个时不算卡位真值，实际：%q exact=%v", got, exact)
+	}
+	j.TargetPods = 2
+	if _, exact := jobSlotText(s, j); !exact {
+		t.Fatalf("声明 2 个 Pod、2 个都已绑定，应为真值")
+	}
+}
+
+// 整组从没落齐就结束：卡位照样要写，只是标明是「已确认卡位」，卡数按这几格算。
+func TestCompletedWithConfirmedSlots(t *testing.T) {
+	a := &App{events: newEventStore(), startedAt: time.Now().Add(-2 * time.Minute)}
+	node := nodeInfo{Name: "gpu-node-01", GPU: 8, Ready: true, Annotations: map[string]string{
+		allocAnnotationKey: `{"gpu-pool/ec-1":["fake-gpu-00"],"gpu-pool/ec-2":["fake-gpu-02"]}`}}
+	pods := []podSnapshot{
+		{Name: "ec-1", Namespace: "gpu-pool", Node: "gpu-node-01", GPU: 1},
+		{Name: "ec-2", Namespace: "gpu-pool", Node: "gpu-node-01", GPU: 1},
+		{Name: "ec-3", Namespace: "gpu-pool", GPU: 1},
+		{Name: "ec-4", Namespace: "gpu-pool", GPU: 1},
+	}
+	j := jobInfo{
+		Name: "ec", Namespace: "gpu-pool", PodGroup: "ec", Queue: "dept-d",
+		PodGroupPhase: "Running", MinMember: 1, GPUPerPod: 1, Replicas: 2, TargetPods: 4,
+		Running: 2, GPUTotal: 4, CreatedAt: time.Now().Add(-time.Minute),
+		Pods: []string{"ec-1", "ec-2", "ec-3", "ec-4"},
+	}
+	a.diff(&snapshot{Nodes: []nodeInfo{node}, Pods: pods, Jobs: []jobInfo{j}})
+	j.PodGroupPhase = "Completed"
+	a.diff(&snapshot{Nodes: []nodeInfo{{Name: "gpu-node-01", GPU: 8, Ready: true}}, Pods: pods, Jobs: []jobInfo{j}})
+	var recycled string
+	for _, ev := range a.events.list(0) {
+		if strings.Contains(ev.Message, "回收") {
+			recycled = ev.Message
+		}
+	}
+	if !strings.Contains(recycled, "回收 2 张卡") || !strings.Contains(recycled, "已确认卡位 gpu-node-01 卡位 #1、#3") {
+		t.Fatalf("结束时仍需写已确认卡位，实际：%q", recycled)
+	}
+}
+
+// 卡位文案里的张数要能反算回来：#1-#2 是 2 张、#5 是 1 张。
+func TestSlotTextCards(t *testing.T) {
+	cases := map[string]int64{
+		"":                        0,
+		"gpu-node-01 卡位 #1":       1,
+		"gpu-node-01 卡位 #1-#2、#5": 3,
+		"gpu-node-01 卡位 #1-#2、gpu-node-02 卡位 #7": 3,
+	}
+	for in, want := range cases {
+		if got := slotTextCards(in); got != want {
+			t.Fatalf("%q：slotTextCards=%d，期望 %d", in, got, want)
+		}
 	}
 }
 

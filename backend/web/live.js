@@ -293,6 +293,23 @@
       + '<button class="btn primary" id="fmSubmit">' + esc(submitText) + '</button></div>';
 
     window.openModal(title, body);
+    // 字段联动：followKey 指向另一个字段时，源字段一变目标值就跟着变，
+    // 直到用户自己动过这个框（动过就不再覆盖）。提交任务里用它让
+    // minMember 默认等于 Pod 数量 —— 默认 1 会让 gang 形同虚设，Pod 分批落地。
+    var idxByKey = {};
+    fields.forEach(function (f, i) { idxByKey[f.key] = i; });
+    fields.forEach(function (f, i) {
+      if (!f.followKey || idxByKey[f.followKey] === undefined) return;
+      var src = document.getElementById('fmField' + idxByKey[f.followKey]);
+      var dst = document.getElementById('fmField' + i);
+      if (!src || !dst) return;
+      dst.dataset.follow = '1';
+      dst.addEventListener('input', function () { dst.dataset.follow = '0'; });
+      src.addEventListener('input', function () {
+        if (dst.dataset.follow === '1') dst.value = src.value;
+      });
+      if (dst.dataset.follow === '1' && src.value) dst.value = src.value;
+    });
     document.getElementById('fmSubmit').onclick = function () {
       var values = {};
       fields.forEach(function (f, i) {
@@ -414,7 +431,8 @@
       { key: 'replicas', label: 'Pod 数量', value: '1', numeric: true },
       {
         key: 'minAvailable', label: 'minMember（gang 最小成员数）', value: '1', numeric: true,
-        hint: 'Volcano 的 gang 语义：凑不满这个数，整组都不启动；一般填 Pod 数量'
+        followKey: 'replicas',
+        hint: 'Volcano 的 gang 语义：凑不满这个数，整组都不启动；默认跟随 Pod 数量。改小会让 Pod 分批落地（不再整组原子放置）'
       },
       {
         // 软偏好：只写注解，zoneaware 打分。rdma 没卡时会落到 tcp 照样跑起来。
