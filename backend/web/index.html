@@ -101,10 +101,14 @@ table{border-collapse:collapse;width:100%}
 .bars{display:flex;flex-direction:column;gap:10px}
 .bar-row{display:grid;grid-template-columns:110px 1fr 150px;align-items:center;gap:12px}
 .bar-row .nm{font-size:13px;color:var(--text-body)}
+/* 轨道宽度固定占满整列，只有填充比例随数据变：四行左端对齐、右端齐平 */
+.bar-wrap{position:relative;width:100%}
 .bar-track{height:18px;border-radius:4px;background:var(--bg-muted);display:flex;overflow:hidden;position:relative}
 .bar-seg{height:100%;transition:width .3s}
 .bar-seg.own{background:var(--primary)}
 .bar-seg.borrow{background:repeating-linear-gradient(45deg,#93A5F5,#93A5F5 4px,#C7D2FB 4px,#C7D2FB 8px)}
+/* 超额队列的「配额刻度线」：竖线左边是配额内，右边斜纹段是借来的 */
+.bar-capmark{position:absolute;top:-3px;bottom:-3px;width:0;border-left:1px dashed var(--text-hint);opacity:.7}
 .bar-row .meta{font-size:11.5px;color:var(--text-hint);text-align:right;font-variant-numeric:tabular-nums}
 
 /* ---------- Table ---------- */
@@ -497,22 +501,22 @@ function stateTag(s){
 
 function renderBars(){
   var el=document.getElementById('overviewBars'), h='';
-  // 满刻度不再是写死的 12 张：每行按「本队列配额」画满，行宽按配额在最大配额中的占比，
-  // 否则 8/8 的队列也只能画到 66%，右边凭空多出一截「空闲」。
+  // 轨道宽度一律占满，只有填充比例随数据变 —— 这样 4 行左端对齐、右端齐平，不会一根长一根短。
+  // 刻度取全体队列 max(cap, used)：8/8 画满、4/8 画一半、0/4 只留空轨道；
+  // 超额（借用）时在「本队列配额」处画一条竖线，越过竖线的斜纹段就是借来的部分。
   var maxScale=1;
   QUEUES.forEach(function(q){ maxScale=Math.max(maxScale, q.cap||0, q.used||0); });
   QUEUES.forEach(function(q){
     var cap=q.cap||0, own=Math.min(q.used,cap), borrow=Math.max(q.used-own,0);
-    var denom=Math.max(cap, q.used, 1);
-    var wOwn=own/denom*100, wBor=borrow/denom*100;
-    var wTrack=denom/maxScale*100;
+    var wOwn=own/maxScale*100, wBor=borrow/maxScale*100, wCap=cap/maxScale*100;
     h+='<div class="bar-row">'
       +'<div class="nm">'+q.name+'</div>'
-      +'<div style="width:'+wTrack+'%">'
+      +'<div class="bar-wrap">'
         +'<div class="bar-track">'
           +'<div class="bar-seg own" style="width:'+wOwn+'%"></div>'
           +(wBor>0?'<div class="bar-seg borrow" style="width:'+wBor+'%"></div>':'')
         +'</div>'
+        +(borrow>0?'<div class="bar-capmark" style="left:'+wCap+'%" title="配额 '+cap+' 张"></div>':'')
       +'</div>'
       +'<div class="meta">'+q.used+' / '+q.cap+' 张'+(borrow>0?'（借用 '+borrow+'）':'')+'</div>'
     +'</div>';
