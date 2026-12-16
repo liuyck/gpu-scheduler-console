@@ -590,3 +590,32 @@ kubectl patch queue dept-a --type=merge -p '{"spec":{"reclaimable":false}}'   # 
 
 **教训**：Kueue 管准入、Volcano 管落地，两层**不能都做回收**。准入层的回收知道 gang 边界，
 落地层的 reclaim 只认 Pod —— 同一个集群里同时开两条回收路径，迟早拆掉一个整组作业。
+
+## 按钮「点了没反应」：从占位文案里正则抠名字，吞进了 `')`
+
+现象：任务队列页的「驱逐」按钮点了完全没动静——不弹确认、不发请求、也不报错。
+
+链路（`web/live.js` 的 `bindPlaceholders()`，它把原型里 `alert('原型示意：…')` 的占位按钮接到真接口）：
+
+```js
+} else if (/驱逐\s+(\S+)/.test(code)) {        // code = "alert('原型示意：驱逐 ct5')"
+  var jn2 = code.match(/驱逐\s+(\S+)/)[1];     // → "ct5')"   \S+ 把结尾的 ' ) 一起吞了
+```
+
+于是 `evict('ct5')')` → `findJob()` 查不到 → `if (!j) return;` **静默返回**。
+两个小毛病叠成了「无声失败」：名字脏 + 早退不吭声。后端确实收到过脏请求
+（`POST /api/jobs/gpu-pool/ct5%27)/evict → 404 {"error":"job gpu-pool/ct5') not found"}`）。
+
+修法（不再解析文案）：
+
+- 新增 `rowName(el)`：从按钮所在行取第一列 `td.name` 作为对象名，`改配额 / 冻结 / 置顶 / 驱逐` 统一用它；
+- 分支判断改成 `code.indexOf('的配额' / '冻结队列' / '的优先级' / '驱逐')`，只做分类，不再从文案里抽名字；
+- `evict / bump / editQuota / toggleQueue` 取不到对象时改为 `fail('找不到 …，列表可能刚刷新')`，不再静默 return。
+
+验证：线上 `/live.js` 已无 `驱逐\s+` 旧正则（`grep -c` = 0）；五个 Running 作业的「驱逐」按钮
+所在行首列分别是 `ct5 / bt3 / at15 / dt2 / ct1`，取到的是干净名字；
+`POST /api/jobs/gpu-pool/ui-evict-probe/evict` 在无运行 Pod 时返回结构化错误
+`{"ok":false,"error":"…没有可驱逐对象"}`，前端会把它弹出来而不是沉默。
+
+**教训**：写操作按钮的对象名必须来自 DOM 结构（行首主键列），不要从展示文案里正则抠；
+`if (!x) return` 在交互路径上等于「假装成功」，一律换成显式报错。

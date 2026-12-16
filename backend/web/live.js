@@ -193,6 +193,16 @@
   }
 
   /* ---------- 2. 把原型里的 alert 占位按钮接到真实接口 ---------- */
+  // 名字一律从按钮所在行取（第一列 td.name），**不解析 onclick 文案**。
+  // 曾经用 /驱逐\s+(\S+)/ 从 alert('原型示意：驱逐 ct5') 里抠名字，
+  // 贪婪的 \S+ 会把结尾的 ')' 一起吞掉，得到 "ct5')"，查不到作业就静默 return，
+  // 用户看到的就是「按钮点了没反应」（详见 docs/10）。
+  function rowName(el) {
+    var row = el.closest('tr');
+    var cell = row ? row.querySelector('td.name, .name') : null;
+    return cell ? (cell.textContent || '').trim() : '';
+  }
+
   function bindPlaceholders() {
     $$('[onclick*="原型示意"]').forEach(function (el) {
       var code = el.getAttribute('onclick') || '';
@@ -206,21 +216,14 @@
         el.onclick = submitJob;
       } else if (code.indexOf('导出事件') >= 0) {
         el.onclick = exportEvents;
-      } else if (/修改\s+(\S+)\s+的配额/.test(code)) {
-        var qName = code.match(/修改\s+(\S+)\s+的配额/)[1];
-        el.onclick = function () { editQuota(qName); };
+      } else if (code.indexOf('的配额') >= 0) {
+        el.onclick = function () { editQuota(rowName(el)); };
       } else if (code.indexOf('冻结队列') >= 0 || code.indexOf('解冻队列') >= 0) {
-        // 原型这里没把队列名写进 onclick，从所在行第一列取
-        var row = el.closest('tr');
-        var qn = row ? ($('.name', row) || {}).textContent : null;
-        var frozen = text === '解冻';
-        el.onclick = function () { toggleQueue(qn, frozen); };
-      } else if (/提升\s+(\S+)\s+的优先级/.test(code)) {
-        var jn = code.match(/提升\s+(\S+)\s+的优先级/)[1];
-        el.onclick = function () { bump(jn); };
-      } else if (/驱逐\s+(\S+)/.test(code)) {
-        var jn2 = code.match(/驱逐\s+(\S+)/)[1];
-        el.onclick = function () { evict(jn2); };
+        el.onclick = function () { toggleQueue(rowName(el), text === '解冻'); };
+      } else if (code.indexOf('的优先级') >= 0) {
+        el.onclick = function () { bump(rowName(el)); };
+      } else if (code.indexOf('驱逐') >= 0) {
+        el.onclick = function () { evict(rowName(el)); };
       }
     });
   }
@@ -343,7 +346,7 @@
   function editQuota(name) {
     var q = null;
     window.QUEUES.forEach(function (x) { if (x.name === name) q = x; });
-    if (!q) return;
+    if (!q) { fail('找不到队列 ' + (name || '(空)') + '，列表可能刚刷新，请重试'); return; }
     formModal('修改 ' + name + ' 的配额', [
       {
         key: 'capability', label: 'capability（配额，张卡）', value: String(q.cap), numeric: true,
@@ -359,7 +362,7 @@
   }
 
   function toggleQueue(name, unfreeze) {
-    if (!name) return;
+    if (!name) { fail('取不到队列名，行结构可能变了，请重试'); return; }
     var next = unfreeze ? 'Open' : 'Closed';
     if (!confirm((unfreeze ? '解冻' : '冻结') + '队列 ' + name + '？')) return;
     api('POST', '/api/queues/' + encodeURIComponent(name) + '/state', { state: next })
@@ -369,7 +372,7 @@
 
   function bump(name) {
     var j = findJob(name);
-    if (!j) return;
+    if (!j) { fail('找不到作业 ' + (name || '(空)') + '，列表可能刚刷新，请重试'); return; }
     if (!confirm('把 ' + name + ' 置顶？\n优先级取「当前全集群最高 + 1」，高于所有队列里的任务，可触发抢占。')) return;
     api('POST', '/api/jobs/' + encodeURIComponent(j.ns) + '/' + encodeURIComponent(name) + '/priority', { mode: 'top' })
       .then(function (r) {
@@ -385,7 +388,7 @@
 
   function evict(name) {
     var j = findJob(name);
-    if (!j) return;
+    if (!j) { fail('找不到作业 ' + (name || '(空)') + '，列表可能刚刷新，请重试'); return; }
     if (!confirm('驱逐 ' + name + ' 的全部 Pod？')) return;
     api('POST', '/api/jobs/' + encodeURIComponent(j.ns) + '/' + encodeURIComponent(name) + '/evict', {})
       .then(function () { refresh(true); })
