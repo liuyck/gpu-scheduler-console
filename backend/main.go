@@ -4,10 +4,13 @@ import (
 	"context"
 	"embed"
 	"flag"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -89,15 +92,30 @@ func routes(app *App) (*http.ServeMux, error) {
 		http.Redirect(w, r, "/docs/", http.StatusFound)
 	})
 
-	// 静态资源：页面与 live.js 都在 web/ 里，原样出去，后端不做任何改写。
-	// 全部 no-store，改完脚本刷新即生效，不用教用户清缓存。
+	// 静态资源：页面与 live.js 都在 web/ 里，原样出去，后端不改写文件内容。
+	// 全部 no-store，改完脚本刷新即生效。
+	//
+	// 但 no-store 只保证「下一次请求」拿新的：用户页面早就加载完了，点开「提交任务」
+	// 跑的还是内存里那份旧 live.js，于是刚改的表单看起来「完全没变」（2026-12-16 实际踩到）。
+	// 所以这里只在 HTTP 响应里给脚本引用加一个随进程启动时间变化的版本戳 ——
+	// 原型文件一个字都不动，页面一开就拿到当前脚本。
 	files := http.FileServer(http.FS(sub))
+	scriptStamp := strconv.FormatInt(time.Now().UnixNano()/1e6, 36)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		// 原型没有 favicon，浏览器默认会来要一次；回 204 而不是 404，
 		// 免得控制台里挂着一条「加载失败」，被误当成接口坏了。
 		if r.URL.Path == "/favicon.ico" {
 			w.WriteHeader(http.StatusNoContent)
 			return
+		}
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			if raw, err := fs.ReadFile(sub, "index.html"); err == nil {
+				html := strings.ReplaceAll(string(raw), `src="/live.js"`, `src="/live.js?v=`+scriptStamp+`"`)
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				_, _ = io.WriteString(w, html)
+				return
+			}
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		files.ServeHTTP(w, r)
