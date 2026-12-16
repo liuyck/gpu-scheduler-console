@@ -58,6 +58,11 @@ nodeSelector = map[string]interface{}{"topology.zone": body.Zone}    // 硬过�
 
 **处理**（提交 `2593544`）：`POST /api/jobs` 拆成三个字段 —— `zonePreference` / `networkPreference`（软，只写注解）、`zoneHard`（硬，写 `nodeSelector`），老字段 `zone` 兼容为硬约束；两者指向不同区时告警并丢弃软偏好；表单加三个下拉（选项从真实节点推导），并把一直没暴露的 `preferred-network` 补上。`index.html` 未改，全部走 `live.js` 的 `formModal`。
 
+> **后续已回滚（2026-12-16，现状以此为准）**：用户随后三次收窄需求——"新建任务卡片只需要网络偏好即可（我们是做演示）"
+> → "不需要硬约束" → "去掉这个硬约束勾选"。落地结果是：`zoneHard` 字段与 `nodeSelector` 写入**全部删除**
+> （提交 `8eb16fc`），`POST /api/jobs` 只收 `zone` / `zonePreference` / `networkPreference` 三个兼容字段，
+> 表单只剩**一个网络偏好下拉**。本节记录的是当时的诊断与首版修法，不代表当前接口形状。
+
 **教训**：一个字段同时表达「偏好」和「约束」时，弱的那层永远不起作用。调度类参数要么软要么硬，必须显式区分。
 
 ---

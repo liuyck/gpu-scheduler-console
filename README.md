@@ -40,12 +40,12 @@ bash scripts/up.sh && bash scripts/demo.sh all && bash scripts/down.sh
 backend/                    Go 后端（单二进制，内嵌前端）
   kube.go                   客户端 + 快照采集（nodes/pods/queues/vcjobs/podgroups/batch jobs/workloads/clusterqueues）
   api.go                    视图模型 + HTTP handler（置顶/驱逐/冻结 + 新建队列/改配额/提交作业；提交=PodGroup+batch Job）
-  reason.go                 九类排队原因分类器（带证据链，含 Kueue 准入/落地区分）
+  reason.go                 12 个原因码的排队分类器（带证据链，含 Kueue 准入/落地区分与终态）
   events.go                 事件时间线（快照 diff + 原生 Event 归并）
   audit.go                  操作记录（人做了什么）：环形缓冲 + JSON Lines 落盘 → GET /api/audit
   webapi.go                 GET /api/web：把快照翻译成原型页面的字段形状
   static.go                 静态服务：页面与 live.js 原样出去（已并入 main.go）
-  web/index.html            原型页面（结构与注释原样，仅 <title> 去掉了「· 原型」）
+  web/index.html            原型页面（结构/配色/注释原样；仅两处改动：<title> 去掉「· 原型」、末尾加一行 <script src="/live.js">）
   web/audit.html            操作记录页（独立页面，不入原型五页；侧栏入口由 live.js append）
   web/live.js               数据层：轮询 /api/web → 覆盖原型数组 → 调原型 render* 重画
 deploy/
@@ -134,7 +134,7 @@ gang 无法满足的结论）。节点卡位变化、逐 Pod 调度流水、队�
 - **本机自测（不需要集群、不需要 Docker）**：`make check` 会跑 `backend/localtest_test.go`——用 client-go
   的 fake apiserver 把 `deploy/` 里的真实清单灌进去，再跑真实后端（真实 YAML 解析 → 真实快照聚合 →
   真实 HTTP 路由 → 真实原因分类器），断言「4 台节点 / 24 卡 / 已用 22 卡 / 4 队列配额 8·4·6·4 /
-  九类原因中可触达的各类各自命中 / 全部接口 200」，并把一份真实响应落到 `_build/local-test/overview.json`。
+  12 个原因码中可触达的各类各自命中 / 全部接口 200」，并把一份真实响应落到 `_build/local-test/overview.json`。
   这条自测抓出过两个真 bug：Queue 的 `capability/allocated/deserved` 之前用 `unstructured.NestedInt64`
   直读（apiserver 存的是 Quantity 字符串，真集群里静默读成 0）；`explain()` 把"冻结"判定放在"已调度"
   之前，导致冻结队列里已运行的任务被标成"队列冻结"，与"冻结不影响已运行任务"自相矛盾。

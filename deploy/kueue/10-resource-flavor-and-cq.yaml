@@ -9,9 +9,12 @@
 # 所以「一个队列」在集群里对应三个对象：
 #   ClusterQueue cq-<queue>  名义配额（nominalQuota），决定能不能进来
 #   LocalQueue   lq-<queue>  命名空间入口，作业靠它挂到 ClusterQueue 上
-#   Volcano Queue <queue>    落地上限（capability），决定进来之后最多占多少卡
+#   Volcano Queue <queue>    影子对象，只写 weight / reclaimable；**不写 capability**
 # 控制台的「新增队列」会同时建这三类对象：只建一半的话，作业要么永远挂起（缺 LocalQueue），
 # 要么拿到配额却落不了地（缺 Volcano Queue）。
+# 注意：Volcano Queue **故意不写 capability**——它只认本队列已分配、不理解 Kueue 的 cohort
+# 借用，一旦写了会变成比准入更早的闸门，把已准入的作业永久挡在 Inqueue（实测踩过，见 docs/01 §4）。
+# 新建/改配额时控制台还会顺手抹掉队列上历史遗留的 capability / guarantee。
 #
 # 为什么还要覆盖 cpu / memory：Kueue 给 Pod 找 flavor 时要求「PodSet 请求的资源都有归属」，
 # 只写 nvidia.com/gpu 会直接报 `resource memory unavailable in ClusterQueue`，
@@ -38,7 +41,9 @@
 #   spec:
 #     nodeLabels:
 #       node.kubernetes.io/instance-type: gpu-node-8x
-# 注意 API 版本：Kueue 0.10 之后只 served v1beta2（v1beta1 已被移除）。
+# 注意 API 版本：本项目跑的是 Kueue v0.21.1，CRD **只 served v1beta2**（写 v1beta1 会 List 失败）。
+# v1beta2 是 v0.20 前后才引入的版本；v0.10 时代还没有它、当时只有 v1beta1——两者不要混。
+# 版本演进与踩坑见 docs/04 开头与 docs/09。
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ResourceFlavor
 metadata:

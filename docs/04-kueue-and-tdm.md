@@ -163,8 +163,9 @@ Volcano 看的是节点空闲卡与 PodGroup 的 gang 条件。
 
 ### 4.1 五件套最小样例（可直接 kubectl apply）
 
-准入、落地、gang 三件事只需要 5 个对象。下面这份就是我们 `deploy/kueue/30-demo-job.yaml` 的完整形状
-（换成自己的队列名即可）：
+准入、落地、gang 三件事只需要 5 个对象。下面这份与 `deploy/kueue/30-demo-job.yaml` 同形
+（换成自己的队列名即可），也与控制台提交路径一致：CQ **不写 `borrowingLimit`**，
+PodGroup `minResources` **不写 GPU**，两条的原因见本节末尾注 1 / 注 3。
 
 ```yaml
 # 1. ResourceFlavor：资源池标记（本项目用默认 flavor + fake-gpu）
@@ -188,16 +189,13 @@ spec:
           resources:
             - name: cpu
               nominalQuota: "32"
-              borrowingLimit: "32"          # 借入上限 = 配额，见 §5.1
             - name: memory
               nominalQuota: 128Gi
-              borrowingLimit: 128Gi
             - name: nvidia.com/gpu
               nominalQuota: "8"
-              borrowingLimit: "8"
   queueingStrategy: BestEffortFIFO
   preemption:
-    reclaimWithinCohort: Any               # 别人的份额必须能收回来，配 borrowingLimit 用，见 §5.1
+    reclaimWithinCohort: Any               # 别人的份额必须能收回来，见 §5.1
     borrowWithinCohort:
       policy: LowerPriority                # 借出去时仍按优先级排队
 ---
@@ -210,7 +208,8 @@ metadata:
 spec:
   clusterQueue: cq-dept-a
 ---
-# 4. PodGroup：Volcano gang 的核心，minMember=4 且 minResources 8 卡必须同时满足
+# 4. PodGroup：Volcano gang 的核心，minMember=4 且 minResources 要与整组请求对得上
+#    控制台路径会额外写 ownerReferences→宿主 Job；手工 apply 时靠下面的 label 归组也能跑。
 apiVersion: scheduling.volcano.sh/v1beta1
 kind: PodGroup
 metadata:
@@ -221,7 +220,10 @@ metadata:
 spec:
   minMember: 4
   minResources:
-    nvidia.com/gpu: "8"
+    # 只写 cpu/memory，**不写 nvidia.com/gpu**：写 GPU 会触发 Volcano proportion 的额度判断，
+    # 集群有卡也可能卡在 Inqueue（见 docs/10 第 4 条）。gang 的"整组能不能放下"由 Pod 请求决定。
+    cpu: "8"
+    memory: 8Gi
   queue: dept-a
   priorityClassName: gpu-normal
 ---
@@ -252,14 +254,14 @@ spec:
           command: ["sh", "-c", "sleep 300"]
           resources:
             requests:
-              cpu: "1"
+              cpu: "2"
               memory: 2Gi
-              nvidia.com/gpu: "1"
+              nvidia.com/gpu: "2"
             limits:
-              nvidia.com/gpu: "1"
+              nvidia.com/gpu: "2"
 ```
 
-三个容易踩的点：
+三个容易踩的点，外加两条路径差异注：
 
 - **`coveredResources` 必须覆盖 Pod 真正请求的全部资源**（cpu/memory 也要写），少写 memory 会得到
   `couldn't assign flavors to pod set main: resource memory unavailable in ClusterQueue`，作业永远进不来。
@@ -267,6 +269,11 @@ spec:
 - **`suspend: true` 是准入开关**：Kueue 没准入时 Pod 一个都不会创建；如果没有它，Pod 会先被建出来再由 gang 卡住，
   那就退回"伪排队"了。
 - **PodGroup 要先建**：Job 被准入后 Pod 立刻出现，此时若 PodGroup 不存在，Volcano 会补 `podgroup-<uid>`。
+- **注 1（CQ）**：上面 CQ **没有 `borrowingLimit`**，这是现状（第四版决策，借入以集群上限为准）；
+  早期样例里的 `borrowingLimit: <=nominal>` 已作废，照抄旧样例会让借入被硬顶、复现不出"dept-b 借 8 卡"。
+- **注 3（PodGroup.minResources）**：样例与 `deploy/kueue/30-demo-job.yaml` 都**只写 cpu/memory**，
+  不写 `nvidia.com/gpu`——Volcano 的 proportion 会把 `minResources` 里的 GPU 当成入队额度来判断，
+  容易把作业挡在 `Inqueue`（见 `docs/10` 第 4 条）。早期清单里带 `nvidia.com/gpu: "8"` 的写法已改掉。
 
 ## 5. 模块 J 的三个问题（实测口径）
 
@@ -354,16 +361,16 @@ Volcano 影子队列不设 `capability`，也**不参与**上述任何读数；�
 2. **队列权重只在一处配**：公平性交给 Kueue 的 cohort（或 Volcano 的 `weight`），**不要两边都配**，
    否则同一份"公平"被算两遍。
 3. **抢占只在一处裁决**：本项目给每个 ClusterQueue 开了 `preemption.withinClusterQueue=LowerPriority`
-   （队列内部仍按优先级挤人）、`reclaimWithinCohort=Any` + 每个资源的 `borrowingLimit`
-   （跨队列回收不看优先级、但借入有硬顶，见 §5.1 的实测与取舍）、`borrowWithinCohort.policy=LowerPriority`
-   ——**准入侧的
+   （队列内部仍按优先级挤人）、`reclaimWithinCohort=Any`（跨队列回收不看优先级）、
+   `borrowWithinCohort.policy=LowerPriority`——**准入侧的
    抢占由 Kueue 判**（确定该不该把额度从别的 Workload 手里要回来）；Volcano 侧不再额外开 `preempt` 去抢
    同队列同优先级的 Pod（v1.12 的 `preempt` 没有优先级资格门槛，实测会同优先级互抢，把 4 跑 4 卡的作业拖死）。
+   借入侧**不设 `borrowingLimit`**（第三版曾设过、已删），见 §5.1。
    换言之：**"谁该让出配额"由 Kueue 决定，"让出后 Pod 落哪张卡"由 Volcano 决定**。
 4. **冲突可观测**：控制台把 `Workload.Priority` 与 `PodGroup.priority` 并列展示，两者不一致时直接标红——
    这类不一致是配置错误，不应该被"平均"掉。
 
-### 5.1 跨队列回收：`LowerPriority` / `Any` / `Any` + `borrowingLimit`（三版都上过机）
+### 5.1 跨队列回收演进：`LowerPriority` → `Any` → `Any` + `borrowingLimit` → **删掉 `borrowingLimit`**（四版都上过机）
 
 现场（2026-12-15）：dept-a 借满 `24/24`（`borrowed=16`），dept-b 自己 `nominalQuota=4` 且用量 0，
 作业 `trrain-test-b`（priority 0、4 卡）却一直
@@ -375,7 +382,8 @@ Volcano 影子队列不设 `capability`，也**不参与**上述任何读数；�
 available(cq-dept-b) = min(nominal 4 − used 0, cohort 24 − cohortUsed 24) = 0
 ```
 
-`nominalQuota` 是"份额"，不是预留的卡。dept-a 当时 `borrowingLimit` 没设（不限，后已设为 8），把整个 cohort 借空了。
+`nominalQuota` 是"份额"，不是预留的卡。dept-a 当时没设 `borrowingLimit`（不限），把整个 cohort 借空了
+（后来短暂设过 = 8，第四版又删掉，见本节末尾）。
 
 `LowerPriority` 的回收需要**严格更低优先级**的受害者：抢方 priority=0，dept-a 在跑的是 0/0/1/2，
 没有更低的 → 回收永不成立，日志里只有 `WaitingForQuota`。这是规则的**正确表现**，不是 bug：
@@ -396,7 +404,7 @@ cq-dept-a GPU 24→16 borrowed 16→8；cq-dept-b GPU 0→4
 谁被挤回去，长期驻留任务会被反复重启。`Any` 关掉的是"优先级门槛"这一层语义，而这一层恰恰是 Kueue
 准入模型里最该保住的东西。
 
-**最终决定：`Any` + `borrowingLimit` 一起用**。单独哪个都不够：
+**第三版决定（⚠️ 已被本节末尾的第四版取代，仅作演进记录）：`Any` + `borrowingLimit` 一起用**。单独哪个都不够：
 
 | 只用 `LowerPriority` | 只用 `Any` |
 |---|---|
@@ -405,7 +413,7 @@ cq-dept-a GPU 24→16 borrowed 16→8；cq-dept-b GPU 0→4
 配上 `borrowingLimit` 之后两个毛病同时消失：回收照样能发生（`Any`），但**借入有上限**（`borrowingLimit`），
 没有任何队列能把 cohort 借空，也就不会被无限度地抢回去。
 
-| 想要的效果 | 工具 | 本项目取值 |
+| 想要的效果 | 工具 | **第三版**取值（现状见第四版） |
 |---|---|---|
 | 别人的份额必须能要回来 | `reclaimWithinCohort: Any` | 四个 CQ 全开（不看优先级） |
 | 不让一个队列借空 cohort | `borrowingLimit`（按资源设） | = 各自的 `nominalQuota`，即**上限 = 2 × 配额**：gpu `a8 / b4 / c8 / d4`，cpu `32/16/32/16`，memory `128Gi/64Gi/128Gi/64Gi` |

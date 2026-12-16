@@ -420,9 +420,9 @@
         // （gpu-node-01/02=rdma，gpu-node-03=tcp），选 rdma 就能看到落点被拉走；
         // 而且它天然是软的——rdma 没卡时任务照样落在 tcp 节点跑起来，正好用来讲「打分不是过滤」。
         //
-        // 可用区偏好 / 可用区硬约束（zonePreference / zoneHard）接口仍然支持，
-        // 但页面上不暴露：三台机器里 az2 只有一台，选了几乎必然命中，看不出打分的作用；
-        // 硬约束更会直接把作业卡住，演示时是负资产。
+        // 可用区偏好（zonePreference）后端仍支持（只写注解、软偏好），但页面上不暴露：
+        // 三台机器里 az2 只有一台，选了几乎必然命中，看不出打分的作用。
+        // 可用区硬约束（zoneHard）**已从后端删除**，不再支持，不要再传。
         key: 'networkPreference', label: '网络偏好（软 · zoneaware 打分）', value: '',
         options: placeOptions('net'),
         hint: '只写注解 preferred-network，命中 +30 分；rdma 没卡时会落到 tcp 节点照样跑起来，不是硬约束'
@@ -441,8 +441,8 @@
         gpuPerPod: parseInt(v.gpuPerPod, 10) || 1,
         replicas: replicas, minAvailable: minAvailable,
         duration: parseInt(v.duration, 10) || 120,
-        // 页面只暴露网络偏好（软，只写注解）。zonePreference / zoneHard 后端仍支持，
-        // 需要时用 API 直接传，不占演示表单的位置。
+        // 页面只暴露网络偏好（软，只写注解）。zonePreference 后端仍支持、需要时用 API 直接传；
+        // zoneHard 已从后端删除（用户明确"不要硬约束"），不要再传。
         networkPreference: v.networkPreference || ''
       }).then(function () {
         // 超额不再拒绝、也不弹窗提示：作业照常创建，会排队与否由调度器决定，

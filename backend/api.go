@@ -1112,10 +1112,12 @@ func (a *App) handleQueueState(w http.ResponseWriter, r *http.Request) {
 // 新建队列要同时写两个控制器：Kueue 决定「能不能进来」，Volcano 决定「进来后落在哪」。
 //
 //	Kueue:   ClusterQueue cq-<name>（nominalQuota = 配额，准入闸门）+ LocalQueue lq-<name>（命名空间入口）
-//	Volcano: Queue <name>（capability = 落地上限）
+//	Volcano: Queue <name>（只写 weight / reclaimable，**不写 capability**）
 //
 // 只建 Volcano Queue 而不建 ClusterQueue，作业会因为找不到 LocalQueue 永远挂起；
-// 只建 ClusterQueue 而没有 Volcano Queue，Pod 拿到配额后落不了地。两边是配套关系，不能只做一半。
+// 只建 ClusterQueue 而没有 Volcano Queue，Pod 拿到配额后没有落地载体。两边是配套关系，不能只做一半。
+// 为什么不写 capability：它只认本队列已分配、不理解 cohort 借用，写了会变成比准入更早的闸门，
+// 把已准入的作业永久挡在 Inqueue（见 handleQueueCreate 实现处的注释）。
 //
 // 没有 spec.guarantee：配额只有一个数字（nominalQuota）。平台侧要有卡可用，靠的是
 // ΣnominalQuota ≤ 集群总卡数 + reclaimable 允许回收（reclaimable 的队列才进共享 cohort）。

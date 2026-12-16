@@ -6,7 +6,7 @@
 #                              ▼
 #                        Pod 被创建（schedulerName=volcano，带 group-name 标签）
 #                              ▼
-#                        与同名 PodGroup（minMember=4、minResources 8 卡）会合成一个 gang
+#                        与同名 PodGroup（minMember=4、minResources = 整组 cpu/memory）合成一个 gang
 #                              ▼
 #                        Volcano gang 判定：4 个 Pod 能同时放下才一起放
 #
@@ -25,8 +25,11 @@ spec:
   # minMember + minResources 一起构成「要么一起放、要么都不放」的条件
   minMember: 4
   minResources:
-    # 4 Pod × 2 卡 = 8 卡；cpu/memory 不写，gang 只看 GPU 就够判定
-    nvidia.com/gpu: "8"
+    # 只写 cpu/memory，**不要写 nvidia.com/gpu**：Volcano proportion 会把 minResources 里的 GPU
+    # 当成入队额度来判断，集群明明有空卡也会被挡在 Inqueue（踩坑记录见 docs/10 第 4 条）。
+    # 整组占多少卡由 4 个 Pod 各自的 requests 决定（4 × 2 = 8 卡）。
+    cpu: "8"
+    memory: 8Gi
   queue: dept-a
   priorityClassName: gpu-normal
 ---
@@ -62,8 +65,8 @@ spec:
           command: ["sh", "-c", "echo kueue-pod-start; sleep 100000"]
           resources:
             requests:
-              cpu: 100m
-              memory: 128Mi
+              cpu: "2"
+              memory: 2Gi
               nvidia.com/gpu: "2"
             limits:
               nvidia.com/gpu: "2"

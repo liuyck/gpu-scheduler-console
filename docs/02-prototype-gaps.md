@@ -69,11 +69,12 @@
    空闲"），不单独立类、也不混进"配额不足"。不单独立类的理由：这个状态的处置动作和 gang 完全一样
    （等卡，不是等配额），单列只会让状态机多一个语义重叠的分支；要让用户看出差别，靠 `evidence`
    里的「集群空闲 N 张 / 整组需要 M 张」这行字，而不是再加一个 code。
-4. 本项目不设第二层保底（`spec.guarantee`）：配额就是 Kueue `nominalQuota` 一个数字（Volcano 的
-   capability 与之同值，只作落地上限）。四个部门 8/4/8/4，`Σnominal = 24` 正好等于集群总卡，
-   **没有平台级余量**——所以"我 4 张配额却排不上队"这件事，两头都上了锁：回收侧
-   `reclaimWithinCohort=Any`（份额要得回来，不看优先级），借入侧 `borrowingLimit` = 各自配额
-   （最多借到 2 倍，谁都借不空 cohort）。只用 `Any` 会同优先级来回互挤（实测过），只用
+4. 本项目不设第二层保底（`spec.guarantee`）：配额就是 Kueue `nominalQuota` 一个数字（Volcano `Queue`
+   **不写 `capability`**，只留 `weight` / `reclaimable`，避免它比准入更早把作业挡死）。四个部门 8/4/8/4，
+   `Σnominal = 24` 正好等于集群总卡，**没有平台级余量**——所以"我 4 张配额却排不上队"这件事，两头都说得清：
+   回收侧 `reclaimWithinCohort=Any`（份额要得回来，不看优先级），借入侧**不设 `borrowingLimit`**
+   （第四版决策：以集群上限为准，有空闲就借，不做人均硬顶；副作用是一个部门理论上能借满整个 cohort，
+   但别人一要就按 `Any` 收得回）。只用 `Any` 会同优先级来回互挤（实测过），只用
    `LowerPriority` 会同优先级永远收不回来（实测排 12766 秒），组合效果见 `docs/04` §5.1。
    `reclaimable: true` 只影响 Volcano 落地侧的抢占，管不到准入。
    硬要再叠一层保底，只会多出"配额 4 保底 2 到底能跑几个"这类问题。

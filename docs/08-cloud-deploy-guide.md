@@ -37,7 +37,7 @@ queues    : Kueue nominalQuota dept-a 8 / dept-b 4 / dept-c 6 / dept-d 4（Volca
 |---|---|
 | 主机名 / OS | `k3s-server` / Ubuntu 22.04.4 LTS，x86_64 |
 | 规格 | 2 vCPU / 8 GB / 系统盘 49 GB（已用 4.7 GB） |
-| 编排 | k3s `v1.37.3+k3s1`，1 server + 2 agent（`work01`、`work02`），containerd 2.3.7 |
+| 编排 | k3s `v1.37.3+k3s1`，1 server + 2 agent（节点名当时是 `work01`、`work02`，2026-12-15 换主机名后重建为 `gpu-node-01/02/03`，见 `docs/10`） |
 | 加速卡 | 每节点 8 张假 `nvidia.com/gpu`，集群共 24 张（`fake-gpu-plugin` DaemonSet 3/3） |
 | 调度器 | Volcano `v1.12.0`，`kubectl apply` 官方 install 清单装的（不是 helm release） |
 | 准入层 | Kueue `v0.21.1`，helm release `kueue` |
@@ -571,7 +571,9 @@ metadata:
 | 无任何偏好 | 50（中性分，避免全塞一台） |
 | 节点带 `volcano.sh/revocable-zone` 或 `revocable-node=true` | 再 −50（TDM 借来的机器不塞长任务） |
 
-节点标签现状：`k3s-server` = `az1`/`rdma`，`work01` = `az1`/`tcp`，`work02` = `az2`/`rdma`。
+节点标签（**2026-12-14 当时**的节点名；12-15 换主机名后重建为 `gpu-node-01`=az1/rdma、
+`gpu-node-02`=az1/rdma、`gpu-node-03`=az2/tcp，标签需按 `docs/05` §4 重新打）：
+当时 `k3s-server` = `az1`/`rdma`，`work01` = `az1`/`tcp`，`work02` = `az2`/`rdma`。
 
 ### 11.3 源码从哪来、怎么编
 

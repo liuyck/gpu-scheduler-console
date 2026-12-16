@@ -66,8 +66,8 @@ worker，它那 8 张卡是真的能用的。因此实机上是 **3 个可调度
 
 ## B · 证明业务负载由 Volcano 调度 【✅ 实机】
 
-**实现**：所有演示作业 `spec.schedulerName: volcano`（VolcanoJob 会把它下传到 Pod）；
-每个作业由 `PodGroup` 承载 gang 语义，默认调度器没有这个对象。
+**实现**：所有演示作业都是 `batch/v1 Job`，Pod 模板写 `spec.schedulerName: volcano`（vcjob 不采集，
+作业对象走 Kueue in-tree 的 batch Job 路径）；每个作业由**预建** `PodGroup` 承载 gang 语义，默认调度器没有这个对象。
 
 **验证（三条独立证据）**
 ```bash
@@ -108,7 +108,8 @@ kubectl --kubeconfig "$KC" -n gpu-pool get job train-multimodal -o jsonpath='{.s
 
 > 本节记录的是**改造前**（配额住在 Volcano `capability` 上）的实机往返，事实仍成立。
 > 改为「Kueue 管准入」之后，借用的**裁决权**移到了 cohort（`borrowWithinCohort=LowerPriority`），
-> 回收走 `reclaimWithinCohort=Any` + 每资源 `borrowingLimit`（份额一要就收、但借入封顶在配额，
+> 回收走 `reclaimWithinCohort=Any`（份额一要就收）；**第四版已删掉 `borrowingLimit`**，
+> 借入以集群上限为准（早期"借入封顶在配额"的结论已不适用，
 > 组合的实测见 `docs/04` §5.1）；`deploy/demo/06/07` 已转成 `PodGroup + batch Job`，
 > 但要按 cohort 口径重跑一遍才算新的实机证据。在那之前，本节按"借用已复现、回收待复测"记账。
 
@@ -279,32 +280,34 @@ REG=172.31.11.166:5000 bash scheduler-plugin/zoneaware/test-h.sh
 
 ---
 
-## I · TDM：白天推理优先 / 夜间训练优先 【⚪ 仅设计】
+## I · TDM：白天推理优先 / 夜间训练优先 【✅ 实机（2026-12-16）】
 
-> **本段没有实机证据。** TDM 的启用时间窗会与演示时刻冲突（把 az1 两台直接判为"窗口关闭"），
-> 所以只做了本地逻辑自测。下面的"核心结论"是机制推演 + 单测结论，不是集群实测；完整说明见 `docs/04`。
+> **已实测**：`scheduler-plugin/tdm/test-tdm.sh` 在真集群跑通 A→B→C 三段（窗口内落 revocable 节点 →
+> 越窗被 `shuffle` 驱逐并回 Pending → 窗口重开自动恢复），事件原文见 `docs/04` §3.1。
+> 早期"仅设计"的标注作废；实测中踩到的三个静默失效坑见 `docs/10` 第 13 条。
 
 机制与完整回答见 `docs/04-kueue-and-tdm.md`，这里只给演示口径：
 
 ```bash
-bash scripts/tdm.sh on      # 按当前钟点选一个在窗口内的 zone，打标签 + 起 4×2 卡的可撤销训练作业
-bash scripts/tdm.sh close   # 把窗口改成"已过期"并重启调度器 → 观察 evict（约 1~2 分钟）
-bash scripts/tdm.sh off     # 还原
+bash scheduler-plugin/tdm/test-tdm.sh   # 自包含 A→B→C，窗口按当前 CST ±5 分钟自动算，trap 自动还原
 ```
 
 **核心结论**（也是面试要问的"切换时运行实例如何处理"）：
-1. 只有 `volcano.sh/preemptable: "true"` 的作业会被放到 revocable 节点，**线上不可中断业务根本不会落上去**；
+1. 只有带 `volcano.sh/preemptable: "true"` 的作业会被放到 revocable 节点，**线上不可中断业务根本不会落上去**；
 2. 窗口关闭时 TDM 的 `victimsFn` **分批**驱逐（受 `tdm.evict.period` 节流、受 job budget 限制每次最多几个），
-   不是整作业 kill；
-3. 被驱逐的 Pod 由 VolcanoJob controller 重建 → 重新 enqueue → 窗口外拿不到原节点，只能等下个窗口或换节点；
-4. 结果是"进度暂停 + 自动续跑"，代价是可预期的、可监控的。
+   不是整作业 kill；真正执行删除的是 `shuffle` action（actions 里缺它会静默不驱逐）；
+3. 被驱逐的 Pod 由 **batch Job controller** 重建 → 重新入队 → 窗口外拿不到原节点，只能等下个窗口或换节点；
+   **每次驱逐都消耗 `backoffLimit`**（`podFailurePolicy` 对这条路径无效，见 `docs/10` 第 15 条）；
+4. 结果是"进度暂停 + 自动续跑"；本项目选的是**不自动驱逐**路线（`preemptable: "false"` 跑完为止），
+   代价是可预期的、可监控的。
 
 ---
 
 ## J · Kueue + Volcano 共存，准入与放置分离 【✅ 实机】
 
-**实现**：`deploy/kueue/`。Kueue 管准入（ClusterQueue 配额 8 卡），Pod 的 `schedulerName` 仍是 volcano，
-并用 `scheduling.volcano.sh/group-name` + `group-min-member` 注解让 Volcano 建 PodGroup 做 gang。
+**实现**：`deploy/kueue/`。Kueue 管准入（ClusterQueue 配额 8 卡），Pod 的 `schedulerName` 仍是 volcano；
+`PodGroup` 由**控制台/清单预先创建**并写 `ownerReferences` 指向宿主 Job（不是"让 Volcano 从 Pod 注解反建"），
+Pod 模板同时带 `scheduling.volcano.sh/group-name` 标签供 gang 插件归组。
 Kueue **没有官方 VolcanoJob 集成**，所以用 `batch/v1` Job + `suspend: true` 走 Kueue 的标准路径。
 
 **验证**

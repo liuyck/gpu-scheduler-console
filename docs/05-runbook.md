@@ -60,8 +60,10 @@ Windows 也行，是新环境「先确认代码没问题」的第一道关口。
 
 - **加卡/减卡**：改 `deploy/fake-gpu/daemonset.yaml` 的 `--count=`，同一节点重启该 Pod 即生效
   （kubelet 会更新 allocatable，不会漂移）。
-- **加节点**：改 `deploy/kind/cluster.yaml` 的 nodes 列表，注意同步 `topology.zone` / `network.class`
-  和集群总卡数；`ΣnominalQuota ≤ 总卡数` 这条约束要重新核一遍。
+- **加节点**：**线上（k3s 云主机）直接加机器后打标签**，做法见下面「给节点打标」那条，
+  不要照本地 kind 的 `deploy/kind/cluster.yaml` 走——那份清单只用于本地起一套复现环境，
+  线上的节点是独立主机注册进来的，改 kind 清单对线上没有任何作用。打完标签记得同步核一遍
+  `ΣnominalQuota ≤ 总卡数`。
 - **改队列配额**：配额只住在 `deploy/kueue/10-resource-flavor-and-cq.yaml` 的 `nominalQuota`
   （gpu/cpu/memory 三样一起改，cpu=配额×4、memory=配额×16Gi）；Volcano 队列**不要**再写 `capability`
   （它只认本队列已分配、不理解 cohort 借用，实测会把已准入的作业永久挡在 `Inqueue`）。
@@ -112,9 +114,9 @@ Windows 也行，是新环境「先确认代码没问题」的第一道关口。
 
 | 文件 | 看什么 |
 |---|---|
-| `scheduler-plugin/zoneaware/zoneaware.go` | `AddNodeOrderFn` 的打分逻辑、软约束与硬约束的分界、revocable 扣分的意图 |
+| `scheduler-plugin/zoneaware/zoneaware.go` | `AddNodeOrderFn` 的打分逻辑（`preferred-zone` / `preferred-network` 两个注解的加权与 revocable 扣分）；**注意插件只做软偏好打分，硬约束靠 `nodeSelector`、由 predicates 过滤**，插件里没有"硬约束"分支 |
 | `scheduler-plugin/zoneaware/build.sh` | 为什么必须 in-tree 编译；`factory.go` 的幂等 patch 是否稳 |
-| `backend/reason.go` | 八类原因的判定顺序与 evidence 的出处；`candidateNodes` 目前**只判 `nodeSelector`**（`nodeAffinity`/taints 未解析，属已知限制，见 `01` §5） |
+| `backend/reason.go` | 12 个原因码的判定顺序与 evidence 的出处；`candidateNodes` 目前**只判 `nodeSelector`**（`nodeAffinity`/taints 未解析，属已知限制，见 `01` §5） |
 | `backend/api.go` | 视图模型如何把 Volcano 的 `allocated/deserved` 映射成 borrowed/lendable（推导值）；三个写接口的安全边界 |
 | `backend/kube.go` | 快照采集的字段与错误处理；卡数解析（`quantityGPU`）对 `nvidia.com/gpu` 的处理 |
 | `backend/events.go` | 四源事件的合并、去重、环形缓冲；队列签名 diff 的口径 |
@@ -133,7 +135,7 @@ Windows 也行，是新环境「先确认代码没问题」的第一道关口。
 - [ ] 队列超额时其他队列不受影响（C 段）
 - [ ] 借用与回收有一次完整往返（D 段）
 - [ ] minMember=4 在 2 卡空闲时全 Pending（E 段）
-- [ ] 八类排队原因中可触达的六类都有证据（F 段；`suspend`/`orphan` 见 J 段与 `07`）
+- [ ] 12 个原因码中可触达的各类都有证据（F 段；`suspend`/`orphan` 见 J 段与 `07`；`failed`/`succeeded` 由终态作业触发）
 - [ ] 置顶/驱逐/冻结三项现场可演示（G 段）
 - [ ] Kueue 准入但 Pod 未起时配额确实被占用（J 段 Q1）
 - [ ] `Scheduler/Scheduler/index.html` 未被修改（`git diff --stat` 无该文件）

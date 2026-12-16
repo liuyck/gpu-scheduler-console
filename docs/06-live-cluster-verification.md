@@ -1,9 +1,11 @@
 # 06 · 真集群实机验证记录（不是 kind，是真环境的 k3s 三节点）
 
-> **历史记录提示**：本文是 2026-12-13 第一轮实机验证的原始快照，其中出现的 `spec.guarantee`
-> 读数（4/2/3/2）与"低于 guarantee 才触发 reclaim"的描述**已经作废**——最终设计里配额只有
-> `capability` 一个数字，reclaim 由 starving + `reclaimable` 触发，见 `01-architecture.md` §4 与
-> `03-modules-a-to-j.md` D 段。其余（节点、镜像、Kueue、TDM、事件中文化等）仍然有效。
+> **历史记录提示**：本文是 2026-12-13 第一轮实机验证的原始快照，其中的 `spec.guarantee` 读数（4/2/3/2）、
+> "低于 guarantee 才触发 reclaim"的描述、以及"配额只有 `capability` 一个数字"这句**都已作废**——
+> 后续改成 Kueue `nominalQuota` 管准入、Volcano 不写 `capability`，且第四版删了 `borrowingLimit`，
+> 见 `01-architecture.md` §4 与 `03-modules-a-to-j.md` D 段。节点名（`work01/work02`）也在 12-15
+> 换主机名后重建为 `gpu-node-01/02/03`，标签按 `docs/05` §4 重打。
+> TDM 部分（本文说"仅设计"）已于 2026-12-16 实测通过，见 `docs/04` §3.1 与 `docs/10` 第 13 条。
 
 这份文档记录的是「把设计放到一台别人给的、预装了 Kueue 的 k3s 集群上真跑一遍」的结果。
 它和 01~05 的关系是：01~05 是设计口径，这里是实机口径；凡是实机和设计不一致的地方，都在这份里写清楚，

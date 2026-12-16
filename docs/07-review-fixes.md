@@ -65,7 +65,8 @@ overview / jobs / queues / workloads / meta / events）。
 - `explain()` 拆成两层：`explainInner()` 负责判定，外层只负责把 `Label` 与最终 `Code` 对齐。
   这一条修的就是「Running 任务显示资源等待（running）」。
 - 新增两类结论：`suspend`（Kueue 未准入，Pod 还没创建）、`orphan`（PodGroup 无宿主 Job）。
-- 配额判定从「按单 Pod 比较」改为「按整组需求比较」：6 Pod × 1 卡塞进 `capability=4` 的队列，
+- 配额判定从「按单 Pod 比较」改为「按整组需求比较」：6 Pod × 1 卡塞进 `capability=4` 的队列
+  （本轮改造**当时**的队列额度字段还是 Volcano `capability`，现在同位置读 Kueue `nominalQuota`），
   第一个 Pod 放得进去、整组永远放不进去——这才是配额不足的真实形态。
 - `queueFrozen()` 只认 `Closed / Closing`：新建队列在控制器补 status 之前是 `Unknown`，那不是冻结。
 

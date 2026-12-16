@@ -1,7 +1,12 @@
 # 01 · 架构与资源账本
 
-> 本文档按 **2026-12-14 的实际集群环境**（k3s 云主机 + 已部署 console）核对过一遍：拓扑、版本基线、
+> 本文档按 **2026-12-16 的实际集群环境**（k3s 云主机 + 已部署 console）复核过一遍：拓扑、版本基线、
 > 数据源、原因分类器顺序、写操作清单都以代码与实机为准。部署过程见 `08`，踩坑见 `09`。
+>
+> 2026-12-16 复核修正：节点名与网络标签改按现场（`gpu-node-01/02/03`）；调度器镜像改为自建
+> `v1.12.0-zoneaware2` 且 tiers 内含 `zoneaware`；`borrowingLimit` 相关的"借入硬顶"叙述全部作废
+> （第四版决策已删该字段，以集群上限为准）；任务主体只剩 `batch/v1 Job`（vcjob 采集已删）；
+> TDM 已有实机证据；dept-c 配额修正为 8；原因分类器实际 12 个 code。
 
 ## 1. 目标与边界
 
@@ -27,13 +32,14 @@
    │   └─ /etc/gpu-console/kubeconfig（k3s admin，600）                                     │
    │                                                                                      │
    │  k3s v1.37.3+k3s1 / containerd 2.3.7，1 server + 2 agent                              │
-   │   ├─ k3s-server  topology.zone=az1  network.class=rdma   nvidia.com/gpu: 8            │
-   │   ├─ work01      topology.zone=az1  network.class=tcp    nvidia.com/gpu: 8            │
-   │   └─ work02      topology.zone=az2  network.class=rdma   nvidia.com/gpu: 8            │
+   │   ├─ gpu-node-01 topology.zone=az1  network.class=rdma   nvidia.com/gpu: 8（含 control-plane）│
+   │   ├─ gpu-node-02 topology.zone=az1  network.class=rdma   nvidia.com/gpu: 8            │
+   │   └─ gpu-node-03 topology.zone=az2  network.class=tcp    nvidia.com/gpu: 8            │
    │                                                                                      │
    │  命名空间：                                                                            │
    │   ├─ kube-system   fake-gpu-plugin (DaemonSet 3/3，注册 24 张假 nvidia.com/gpu)         │
-   │   ├─ volcano-system volcano-scheduler v1.12.0（**官方镜像**）/ controllers / admission │
+   │   ├─ volcano-system volcano-scheduler v1.12.0（自建镜像 -zoneaware2）/ controllers     │
+   │   │                / admission                                                       │
    │   ├─ kueue-system   kueue-controller-manager v0.21.1（helm release）                   │
    │   └─ gpu-pool       业务作业 + 4 个部门 Queue                                          │
    └──────────────────────────────────────────────────────────────────────────────────────┘
@@ -43,7 +49,7 @@
 
 | 项 | 设计里写的 | 实机是 | 影响 |
 |---|---|---|---|
-| 调度器镜像 | 自建 `volcano-scheduler:v1.12.0-zoneaware` | 官方 `docker.io/volcanosh/vc-scheduler:v1.12.0`，tiers 里**没有** `zoneaware` | 模块 H 只有设计证据，见 `09` §7 |
+| 调度器镜像 | 自建 `volcano-scheduler:v1.12.0-zoneaware` | 自建 `172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware2`，tiers 里**有** `zoneaware`（zoneWeight 70 / networkWeight 30） | 模块 H 走自建镜像，见 `03` H 章、`08` §5、`09` §7 |
 | 集群搭建 | `make up`（docker + kind 现场造） | 服务器上没有 docker/go/git，且有既有 k3s → 只部署控制台本体 | 集群侧一行没动，`08` §3 有取舍理由 |
 | 控制台位置 | 宿主机跑 `:8080` | systemd 托管在服务器上，公网 `:8080` | 无鉴权写接口直接暴露，见 `09` §9 |
 
@@ -79,12 +85,12 @@
 | A | 环境与卡数（3 节点 × 8 = 24 张假卡） | ✅ 实机 | `docs/06` §2；`evidence/live-overview.json` |
 | B | 调度器为 Volcano、任务真跑 | ✅ 实机 | `docs/06` §2、`evidence/live-after-fix.json`（`scheduler.version`） |
 | C | 4 队列配额 8/4/8/4（Σ=24，等于集群总卡，无全局余量），准入由 Kueue `nominalQuota` 把关 | ✅ 实机 | `docs/06` §3；`kubectl get clusterqueue cq-dept-b -o yaml` |
-| D | 借出 → 回收往返（cohort + `reclaimWithinCohort=Any` + `borrowingLimit`） | ✅ 实机（dept-b 4 卡回收进来、dept-a 超上限被拦，见 `docs/04` §5.1） | `docs/06` §3 |
+| D | 借出 → 回收往返（cohort + `reclaimWithinCohort=Any`，**不设 `borrowingLimit`**，借入以集群上限为准） | ✅ 实机（dept-b 借入 4 卡、dept-a 释放后被回收，见 `docs/04` §5.1 第四版结论） | `docs/06` §3 |
 | E | gang 调度 | ✅ 实机 | `docs/06` §3（22/24 后提 4 Pod → `gang`） |
 | F | 亲和性 / 冻结 | ✅ 实机（仅 `nodeSelector` 路径） | `docs/06` §3 |
 | G | 置顶 / 驱逐 / 冻结三项手动干预 | ✅ 实机（含一次真实抢占） | `docs/06` §3、§4 |
 | H | `zoneaware` 自定义插件打分 | ✅ 实机（2026-12-16 四用例） | `docs/03` H 章节、`09` §7 |
-| I | TDM 时间窗内借出 / 分批驱逐 | ⚪ 仅设计 | 无实机证据，原因见 `06` §5 |
+| I | TDM 时间窗内借出 / 越窗驱逐 / 窗口重开恢复 | ✅ 实机（2026-12-16 单区 A→B→C 全绿） | `docs/04` §3.1 实测事件原文、`scheduler-plugin/tdm/test-tdm.sh` |
 | J | Kueue 准入（admitted / suspend） | ✅ 实机 | `evidence/live-after-fix.json`（`/api/workloads`） |
 | 控制台全链路 | 接口语义、事件链、写操作 | 🟡 本地自测 + ✅ 实机复测 | `localtest_test.go`、`docs/07` §4 |
 
@@ -96,13 +102,13 @@ k8s API ──(每 2s)──► kube.go: snapshot()
                       ├─ pods            : schedulerName、nodeName、GPU request、owner
                       ├─ kueue ClusterQueue: 队列本体 = 配额(nominalQuota)/已用(flavorsUsage)/借入(borrowed)/冻结(stopPolicy)
                       ├─ volcano Queue   : 影子对象，只取 spec(weight/reclaimable) 两个调度层参数
-                      ├─ VolcanoJob      : tasks/minAvailable/priorityClassName/queue
-                      ├─ batch/v1 Job    : Kueue 准入的那类作业（suspend → Pending）
+                      ├─ batch/v1 Job    : **唯一的任务主体**（Kueue 准入的那类作业，suspend → Pending）
+                      │                    vcjob 不采集：集群里即便残留 VolcanoJob 也不进任务列表
                       ├─ PodGroup        : minMember、phase、conditions，按 ownerReferences 归并到宿主 Job
                       ├─ kueue Workload  : status.admission（clusterQueue / podSetAssignments → 已分配卡数）
                       └─ scheduler Pods  : 调度器存活 + 镜像 tag 反推版本
                               │
-                              ├─► reason.go: explain(job)   → 八类原因 + 证据（见 §5）
+                              ├─► reason.go: explain(job)   → 12 个原因码 + 证据（见 §5）
                               ├─► events.go: diff(prev,cur) → 变化事件（倒序，环形缓冲 400 条）
                               ├─► audit.go: 写接口记操作（环形缓冲 500 条 + JSON Lines 落盘）→ /api/audit
                               ├─► api.go: 视图模型（queue/job/node/workload 四层）→ JSON
@@ -116,7 +122,8 @@ k8s API ──(每 2s)──► kube.go: snapshot()
 
 **任务的身份以「宿主 Job」为准**，这是实机踩过坑之后定下来的规则：
 
-- VolcanoJob 与 batch Job 才算任务；PodGroup 只提供 gang 信息与优先级，**不单独成条目**；
+- **任务主体只有 `batch/v1 Job`**（Kueue 准入类作业）；VolcanoJob 的采集已整段删除，集群里即便残留
+  也不会出现在任务列表里。PodGroup 只提供 gang 信息与优先级，**不单独成条目**；
 - PodGroup 找宿主看 `ownerReferences(kind=Job)`；Pod 找宿主依次看 `volcano.sh/job-name` →
   `job-name` → `ownerReferences`。Kueue 的 Pod 只带 `job-name`，少走这一路就会出现
   「Pod 在跑、任务 0 卡」；
@@ -191,8 +198,8 @@ Volcano 侧字段的语义（字段名与 `v1beta1.Queue.Status` 对齐）：
 运维改一个数字还要判断另一个数字的约束，而它带来的收益（队列被回收时的下限）可以用更简单的办法拿到——
 `ΣnominalQuota ≤ 集群总卡数` 保证不超卖（本项目 8/4/8/4 = 24/24，正好顶到边界、没有平台余量），
 `reclaimable: true` 保证已发出去的卡在 Volcano 侧收得回来，cohort 侧则靠
-`reclaimWithinCohort=Any` + `borrowingLimit`（份额要得回来、但借入有硬顶，见 `docs/04` §5.1）。少一层预算，
-少一类"配额 4 保底 2 到底能跑几个"的追问。
+`reclaimWithinCohort=Any`（份额一要就回）。**第四版决策已删掉 `borrowingLimit`**：借入以集群上限为准，
+见 `docs/04` §5.1。少一层预算，也少一类"配额 4 保底 2 到底能跑几个"的追问。
 
 **`deserved` 的位置是这张表唯一的反直觉点**：v1.12 的 proportion 插件把结果写回 **`spec.deserved`**（不是
 status），而且**只回写 `root`**，叶子队列（`dept-a`…）的 `spec.deserved` 常年为空。所以代码是
@@ -206,7 +213,7 @@ status），而且**只回写 `root`**，叶子队列（`dept-a`…）的 `spec.
 |---|---|---|
 | dept-a 大模型应用部 | 8 | 训练主力 |
 | dept-b 智能计算平台部 | 4 | gang 型任务（feature 流水线） |
-| dept-c 视觉检索部 | 6 | OCR/检索，经常借用 |
+| dept-c 视觉检索部 | 8 | OCR/检索，经常借用 |
 | dept-d 数据平台部 | 4 | 特征/评估，被回收时的受害者或受益者 |
 
 **Volcano 自带的 `default` 队列不用、也不展示。** 准入交给 Kueue 之后，配额只认 `ClusterQueue`，
@@ -229,9 +236,9 @@ Error from server: admission webhook "validatequeue.volcano.sh" denied the reque
 
 配额之和 = **24**（8+4+8+4），总卡数 24。`ΣnominalQuota = 24 = 总卡数` 是这个设计的地基：部门队列之间
 可以互相借，但**不超卖**——任何时刻四个人加起来最多就是 24 张。代价也很实际：**没有平台级余量**，
-一个部门借满就把 cohort 借空。所以两头都上了锁：别人要拿回自己的份额靠 `reclaimWithinCohort=Any`
-（不看优先级，一要就收），同时每个资源的 `borrowingLimit` 把借入封顶在"自己的配额"，
-谁都没法把 cohort 借空。实测与副作用见 `docs/04` §5.1。
+一个部门理论上可以借满整个 cohort（所以"借入封顶"这条曾配过 `borrowingLimit`，第四版已删除，
+改为以集群上限为准：有空闲就借，不做人均硬顶）。别人要拿回自己的份额仍靠 `reclaimWithinCohort=Any`
+（不看优先级，一要就收）。实测与副作用见 `docs/04` §5.1。
 
 **如果配额之和 > 集群总卡数会怎样**：不会报错，也不会崩溃，只是"许诺过热"——每个队列都以为
 自己最多能到 8 卡，实际只有 24 卡可分，于是先到先得，后到的队列在 `allocated` 达不到自己的配额时
@@ -266,18 +273,24 @@ lendable = max(quota - allocated, 0)  # 配额内还空着 → 可被别人借�
 | # | Code | 结论 | 判定 |
 |---|---|---|---|
 | 0 | `orphan` | 无宿主 PodGroup | `ownerReferences` 里找不到 `kind=Job`，副本/卡数无从反算 |
-| 0.1 | `suspend` | Kueue 准入等待 | `kind=Job` 且 Pod 数为 0 且 `spec.suspend=true`（或 phase=Pending）：准入前根本没 Pod 可调度 |
+| 0.1 | `suspend` | Kueue 准入等待 | `kind=Job` 且 Pod 数为 0 且 `spec.suspend=true`（或 phase=Pending）。该分支内还会升级成 `frozen`（队列 Hold）或 `preempted`（曾有抢占记录），二者处置方向完全不同 |
+| 0.2 | `failed` | 已失败（终态） | 终态优先于一切排队归因：作业已失败，不该再按"资源等待"解释 |
+| 0.3 | `succeeded` | 已完成（终态） | 同上 |
 | 1 | `running` | 已调度 | `phase=Running` 或 `running >= minMember` |
-| 2 | `frozen` | 队列冻结 | `status.state ∈ {Closed, Closing}`（`Unknown` 不算，新建队列还没补状态） |
-| 3 | `affinity` | 亲和性不满足 | 逐节点匹配后候选数为 0 |
+| 1.1 | `frozen` | 队列冻结 | `status.state ∈ {Closed, Closing}`（`Unknown` 不算，新建队列还没补状态） |
+| 1.5 | `quota` | 配额不足（Kueue 原话） | `QuotaReserved.reason=WaitingForQuota` 时直接用 Kueue 的 message，连缺几张、卡在哪个 flavor 都是原文 |
+| 2 | `affinity` | 亲和性不满足 | 逐节点匹配后候选数为 0 |
+| 3 | `gang` | Gang 无法满足 | 整组 `minMember × 卡数` 超过集群空闲，或单节点放不下这么多 Pod |
 | 3.5 | `admitted` | 已准入待落地 | Workload 已 Admitted、Pod 已创建但 `running < minMember`：卡在 Volcano 的 gang，不是配额问题 |
-| 3.6 | `preempted` | 被抢占后重新排队 | Workload 有 `Evicted=True`/`Preempted=True` 且属抢占语义：作业曾在跑，被抢/被回收后回到 suspend 重排 |
-| 4 | `gang` | Gang 无法满足 | 整组 `minMember × 卡数` 超过集群空闲，或单节点放不下这么多 Pod |
-| 5 | `quota` | 配额不足 | `allocated + 整组需求 > 配额（nominalQuota）` |
-| 6 | `waiting` | 资源等待 | 其余情况，通常是碎片导致的短暂等待 |
+| 4 | `quota` | 配额不足（本队列估算） | `allocated + 整组需求 > 配额（nominalQuota）` |
+| 5 | `waiting` | 资源等待 | 其余情况，通常是碎片导致的短暂等待 |
+
+共 **12 个 code**（早期文档写"八类"是按第一版估的，之后陆续加了 `admitted` / `preempted` /
+`failed` / `succeeded`）。`preempted` 只在 0.1 分支里产出，表里不单列一行——它不是一条独立判定，
+而是「suspend 的成因之一」。
 
 `admitted` 是这轮新加的一类，起因是实机现场：dept-b 的 8 卡作业被 Kueue **准入成功**（走 cohort 借用），
-但 Volcano 凑不齐 gang，8 个 Pod 全 Pending——旧分类器只看 `capability=4 < 8` 就报"配额不足"，
+但 Volcano 凑不齐 gang，8 个 Pod 全 Pending——旧分类器只看 `nominalQuota=4 < 8` 就报"配额不足"，
 把"准入"和"落地"混成一件事。现在准入过了就明说准入过了，剩下的用落地口径解释。
 
 **`evidence` 只写这条作业自身的事实**（对象 phase / 计数 / 可直接跑的命令），不写通用原理。
@@ -290,16 +303,17 @@ lendable = max(quota - allocated, 0)  # 配额内还空着 → 可被别人借�
   成队列冻结」，恰好把要演示的语义讲反（这个 bug 早期版本真有）。
 - **`suspend` 必须在 `gang`/`quota` 之前**：Kueue 还没准入时 Pod 都不存在，去算 gang 是在解释一个
   不存在的调度过程。
-- **配额按整组比，不按单 Pod**：6 Pod × 1 卡塞进 `capability=4` 的队列，第一个 Pod 放得进去、整组永远
+- **配额按整组比，不按单 Pod**：6 Pod × 1 卡塞进 `nominalQuota=4` 的队列，第一个 Pod 放得进去、整组永远
   放不进去——这才是配额不足的真实形态。
 - **`preempted` 必须排在 `quota` 之前**：被抢走的作业此刻也在 `WaitingForQuota`，但"被抢走之后重排"
   和"一开始就没配额"是两件事。前者说明份额被别的队列收回了，后者说明该扩配额；顺序放反，用户就会
   在 `kubectl describe` 里读到 `Preempted`、在页面上读到"配额不足"，以为两边在说两件事。
 
-**"配额不足"必须说清卡在哪一层**（`quotaHeadroom`）：`nominalQuota` 用满和自己份额有关，
-`nominal + borrowingLimit` 打满则是**借入硬顶**——这时集群即使有空闲卡也进不来（那是别人的份额）。
-实测 dept-a 用满 16（nominal 8 + 借 8 = borrowingLimit 8）后，它自己的 8 卡作业会一直 Pending，
-文案若只说"配额不足"，处置方向就错了。
+**"配额不足"必须说清卡在哪一层**（`quotaHeadroom`）：`nominalQuota` 用满时，只要集群还有空闲卡、
+队列又没撞上 cohort 上限，就会走借用（第四版已删 `borrowingLimit`，借入量以集群上限为准）；
+只有当**整个集群都没空闲卡**时，才是真的"再等也进不来"。实测 dept-a 借满后自己的 8 卡作业 Pending，
+文案若只说"配额不足"，处置方向就错了——要说清是"自己配额满、可借但集群无空卡"。旧的
+"`nominal + borrowingLimit` 打满即借入硬顶"整段结论已随字段删除失效。
 
 **能力边界（诚实版，比早期文档收窄）**：分类器**没有**读 `PodGroup.status.conditions` 来决定 code，
 conditions 只是被解析进结构体、在详情弹窗里展示给用户自己看；也没有读 k8s Event 的 reason 做归因。
@@ -335,12 +349,12 @@ conditions 只是被解析进结构体、在详情弹窗里展示给用户自己
               (停在 pending)      (回到 pending，重排队)
    └─ 现象：Job.spec.suspend=true，Pod 数为 0
 
-【调度层】Volcano Job / PodGroup
+【调度层】batch/v1 Job / PodGroup（vcjob 不采集，任务主体只有 batch Job）
    Pending ──入队──► Inqueue ──gang 满足、卡够──► Running ──► Completed
       │                  │                          │
       │                  └──放不下（冻结/亲和/gang/配额）── 停在 Inqueue
-      └──被抢占 / 重试──────────────────────────────► Restarting ──► Running
-                                                       └──► Failed / Aborted
+      └──被抢占 / backoffLimit 内重试─────────────────► Running
+                                                       └──► Failed（BackoffLimitExceeded）
 
 【运行层】Pod
    Pending（未绑定） ──调度成功──► Running ──► Succeeded / Failed
@@ -355,14 +369,16 @@ conditions 只是被解析进结构体、在详情弹窗里展示给用户自己
 
 | 从 → 到 | 触发者 | 判断依据（可 `kubectl` 复核） |
 | --- | --- | --- |
-| （无）→ Job `Pending` | 用户 apply / VolcanoJob controller | 对象已存在，PodGroup 已建，Pod 还没建 |
+| （无）→ Job `Pending` | 用户提交 / 控制台提交 | 对象已存在，PodGroup 已建，Pod 还没建 |
 | `Pending` → `Inqueue` | volcano-scheduler 的 enqueue 动作 | `PodGroup.status.phase=Inqueue` |
 | `Inqueue` → `Running` | volcano-scheduler session | PodGroup `phase=Running`，Pod 全部 `Running` 且有 `nodeName` |
-| `Running` → `Restarting` | VolcanoJob controller（Pod 失败重试） | `status.state.phase=Restarting`，Pod 重建中 |
-| `Running` → `Completed` | VolcanoJob controller | `status.state.phase=Completed`，`Succeeded=replicas` |
-| 任意 → `Failed` / `Aborted` | VolcanoJob controller / 用户 abort | `status.state.phase`，`status.failed>0` |
-| `Pending` ↔ `Inqueue`（被驱逐） | volcano-scheduler 抢占 | Pod 被删、PodGroup 回 `Inqueue`，Event 里有 `preempt` |
+| `Running` → `Completed` | **batch Job controller** | `Job.status.conditions[Complete]=True`，`succeeded=replicas` |
+| 任意 → `Failed` | **batch Job controller**（`backoffLimit` 用尽） | `Job.status.conditions[Failed]=True`，reason `BackoffLimitExceeded` |
+| `Pending` ↔ `Inqueue`（被驱逐） | volcano-scheduler 抢占 / TDM `shuffle` | Pod 被删、PodGroup 回 `Inqueue`，Event 里有 `preempt` |
 | batch Job `Suspended=true` | Kueue | `Job.spec.suspend=true`、`status.active=0`、无 Pod |
+
+早期表里写的"VolcanoJob controller 推 `Restarting` / `Aborted`"随 vcjob 采集删除一并作废：
+batch Job 没有这两个相位，重试体现为 Pod 重建、耗尽 `backoffLimit` 后直接 `Failed`。
 
 **卡是什么时候被占、什么时候释放**：只有 Pod 绑定了节点（`spec.nodeName` 非空）才真正占卡，
 `Inqueue` 和 `Pending` 阶段不占。释放发生在 Pod 被删除或进入 `Succeeded`/`Failed`——控制台的快照
@@ -374,8 +390,9 @@ conditions 只是被解析进结构体、在详情弹窗里展示给用户自己
 
 | 输出态 | 来源 | 说明 |
 | --- | --- | --- |
-| `Pending` | VolcanoJob `status.state.phase` 原值 / batch Job 折算 | 字段为空时兜底为 Pending（比空字符串诚实） |
-| `Inqueue` / `Running` / `Restarting` / `Completing` / `Completed` / `Failed` / `Aborting` | 原值透传 | 不做语义改写，用户在弹窗里看到的就是集群里的字符串 |
+| `Pending` | batch Job 折算（`batchJobPhase()`） | 字段为空时兜底为 Pending（比空字符串诚实） |
+| `Inqueue` / `Running` | PodGroup `status.phase` 原值 | 调度层相位透传，不做语义改写 |
+| `Completing` / `Completed` / `Failed` | batch Job 折算（`Complete=True` / `Failed=True`） | 终态由 Job controller 给，控制台只翻译 |
 | `Preempted` | 控制台**推断**：`recentPreempt(job)` 命中且原态是 Pending/Restarting/Inqueue | 这是唯一一个集群里不存在的显示态，前端必须标注"推断" |
 | `Job（无宿主）` | 宿主找不到的 PodGroup 打 `Orphan=true` | 状态照实给，但原因码固定 `orphan`，不参与排队归因 |
 
@@ -400,7 +417,7 @@ Running      │    —         —      —     —      —     已调度
 ```
 
 - **状态是事实**（集群里能查到），**原因是解释**（`reason.go` 算出来，带 evidence）；
-- 两者组合后才是用户要的答案："`Inqueue` + `配额不足：capability=4 已分配 4`"；
+- 两者组合后才是用户要的答案："`Inqueue` + `配额不足：nominalQuota=4 已分配 4`"；
 - 只给状态会逼用户自己猜，只给原因会丢掉"到底有没有在跑"，所以详情弹窗里两栏都显示。
 
 ### 6.5 四个已知的坑（都是实机踩过的）
@@ -598,7 +615,7 @@ k8s Event 会说"被抢占、驱逐了几个 Pod"，PodGroup condition 会说 `U
 |---|---|---|---|---|
 | 1 | 控制台是独立进程 + 单一二进制，跑在集群外 | 做成 Operator / CRD 自己存状态 | 观察者必须零侵入，否则数字说不清是集群的还是自己造的 | 需要 kubeconfig（实机是 admin，必须自建鉴权）；依赖外部网络 |
 | 2 | 2 秒全量轮询 | watch / informer 增量 | 每次拿到的一定是完整快照，不会出现"页面值是旧缓存却无提示" | 集群上千节点要改 informer，是明确演进点 |
-| 3 | 任务主体是宿主 Job（VolcanoJob / batch Job） | 拿 PodGroup 当任务 | PodGroup 只有"调度要求"，没有副本/卡数/节点，用它当主体只能猜 | 必须解析 `ownerReferences` 与三套 label，逻辑变复杂 |
+| 3 | 任务主体是宿主 `batch/v1 Job`（vcjob 已不采集） | 拿 PodGroup 当任务 | PodGroup 只有"调度要求"，没有副本/卡数/节点，用它当主体只能猜 | 必须解析 `ownerReferences` 与三套 label，逻辑变复杂 |
 | 4 | 所有数量从 Pod 实算 | 读 spec 或 `minMember` 反推 | spec 是"想要"，Pod 是"真的"；作业里最容易被抓的就是拿 spec 报数 | 快照必须一次拿全 Pod，不能漏 namespace |
 | 5 | CRD 版本做能力探测（v1beta2 → v1beta1），状态读 `status.state` | 写死某个版本 | 实机 CRD 只 served v1beta2，写死 v1beta1 会静默空列表；队列状态已从 spec 迁到 status | 每次启动多几次 discovery 调用 |
 | 6 | 原因分类器 8 类、固定优先级、结论带 evidence | 只给"资源不足"一句话 | 确定性原因（冻结/亲和性/未准入）必须先报，否则用户会去扩容一个根本不缺卡的集群 | 规则要跟着 Volcano/Kueue 语义维护，升级要回归 |
