@@ -178,7 +178,7 @@ curl -s localhost:8080/api/jobs | grep -o '"name":"[^"]*"\|"reasonCode":"[^"]*"'
 
 | 作业 | 原因 | 决定性的证据 |
 |---|---|---|
-| `train-multimodal` | 配额不足 | dept-a `allocated` 8 = `capability` 8 |
+| `train-multimodal` | 配额不足 | dept-a `allocated` 8 = `nominalQuota` 8（早期口径写作 `capability`，该字段已不再使用） |
 | `ocr-batch-01` | gang 无法满足 | `minMember` 4 > 集群空闲 2 |
 | `affinity-miss` | 亲和性不满足 | `nodeSelector: topology.zone=az3`，无候选节点 |
 | `eval-suite` | 队列冻结 | 队列 `status.state = Closed` |
