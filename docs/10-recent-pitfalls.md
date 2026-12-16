@@ -379,3 +379,33 @@ for _, task := range node.Tasks {
 
 另外提醒：卡数取数走 `jobCards()`（真实 Pod 求和 → `minMember`×单 Pod 卡数），别在文案里直接乘
 `MinMember`，排队中的作业 `MinMember` 可能是 0，会写出"需 0 张卡"。
+
+---
+
+## 故障要红"一张卡"，不是红"一整排"（2026-12-16）
+
+原来 `fault` 只有一个触发条件：`Node.Ready == False` → 整排空闲格变红。这在演示里很别扭——
+用户想表达"这台机器第 6 张卡坏了"，页面上却是 8 格全红，看着像整机下线。
+
+**为什么不能直接让 device plugin 报 `Unhealthy`**：那是最"真"的做法，但 kubelet 收到后立刻把该卡从
+allocatable 摘掉，节点可用卡数 8→7，卡位图当场少一格。也就是说同一个信号会同时改变"哪一格红"和
+"格子总数"，演示时看到的是"节点少了一张卡"而不是"8 格里第 6 格坏了"。要保留格数就得绕开 kubelet，
+而 device plugin 的健康态只走 `ListAndWatch`（plugin ↔ kubelet 私聊），控制台读不到。
+
+**做法**：健康信号走旁路注解 `gpu-pool.fake/unhealthy`（`["fake-gpu-05"]`），由 `fake-gpu` 的
+`--unhealthy` 参数发布（留空则完全不碰这个键，免得每 5 秒把人工 `kubectl annotate` 覆盖成空）。
+控制台读它把对应格标红，三处细节：
+
+1. **故障优先于被占**：卡坏了就该红，上面有 Pod 也是红的（`Pod` 字段照样填，详情能看出是谁）。
+2. **顺序填充跳过坏卡**：降级路径不能把 Pod 摆到 Unhealthy 的卡上，否则页面会出现"这张卡坏了、还被占着"。
+3. **`free` 按画出来的空位算**：原来是 `capacity - requests`，加了故障卡之后会出现"8 格里 1 格红、
+   旁边写 free 8"。改成数 `state == free` 的格子，读数才和画面自洽。
+
+越界的 deviceID（写错号、卡数缩容的残留）直接忽略，不抛错——注解是旁证，坏了不能影响页面主数据。
+
+演示切换（不用重启任何东西）：
+
+```bash
+kubectl annotate node gpu-node-01 gpu-pool.fake/unhealthy='["fake-gpu-05"]' --overwrite  # 第 6 格红
+kubectl annotate node gpu-node-01 gpu-pool.fake/unhealthy-                               # 恢复空闲
+```

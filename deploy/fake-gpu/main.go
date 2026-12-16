@@ -269,6 +269,33 @@ func patchNodeAnnotation(node, key, value string) error {
 	return nil
 }
 
+// publishUnhealthy 把「本节点哪几张卡坏了」写到节点注解 gpu-pool.fake/unhealthy，
+// 控制台据此把那一格标红。
+//
+// 注意这里**故意不改 ListAndWatch 报的健康态**：真把某张卡报成 Unhealthy，kubelet 会把它
+// 从 allocatable 里摘掉，节点可用卡数从 8 变 7，卡位图当场少一格——演示要的是"8 格里哪一格坏"，
+// 不是"节点少了一张卡"。所以健康信号走旁路注解，不影响容量。
+func publishUnhealthy(node, annKey string, ids []string) {
+	if node == "" {
+		return
+	}
+	sort.Strings(ids)
+	body := "[]"
+	if len(ids) > 0 {
+		b, err := json.Marshal(ids)
+		if err != nil {
+			log.Printf("marshal unhealthy: %v", err)
+			return
+		}
+		body = string(b)
+	}
+	if err := patchNodeAnnotation(node, annKey, body); err != nil {
+		log.Printf("patch node %s %s: %v", node, annKey, err)
+		return
+	}
+	log.Printf("unhealthy -> node/%s %s=%s", node, annKey, body)
+}
+
 func main() {
 	var (
 		resource = flag.String("resource", "nvidia.com/gpu", "上报的扩展资源名")
@@ -276,6 +303,8 @@ func main() {
 		dir      = flag.String("plugin-dir", pluginapi.DevicePluginPath, "kubelet device plugin 目录")
 		watch    = flag.Bool("watch-alloc", true, "把 Pod → 设备 ID 的分配结果写回节点注解")
 		annKey   = flag.String("alloc-annotation", "gpu-pool.fake/alloc", "承载分配结果的节点注解键")
+		badKey   = flag.String("unhealthy-annotation", "gpu-pool.fake/unhealthy", "承载故障卡的节点注解键")
+		badList  = flag.String("unhealthy", "", "本节点故障卡 deviceID，逗号分隔（如 fake-gpu-05）；留空则不动该注解")
 		nodeName = flag.String("node-name", os.Getenv("NODE_NAME"), "本节点名（取不到注解就没法写）")
 		podRes   = flag.String("pod-resources-socket", "/var/lib/kubelet/pod-resources/kubelet.sock", "kubelet PodResources socket")
 	)
@@ -288,6 +317,17 @@ func main() {
 	// 详见 docs/02（卡位语义）与 docs/03 模块 I。
 	if *watch && *nodeName != "" {
 		go watchAllocations(*nodeName, *annKey, *resource, *podRes)
+	}
+	// 故障卡也由这里发布：只有显式给了 --unhealthy 才写，留空就不碰这个注解，
+	// 免得把运维手工 `kubectl annotate` 的结果每 5 秒覆盖成空。
+	if *badList != "" && *nodeName != "" {
+		ids := []string{}
+		for _, s := range strings.Split(*badList, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				ids = append(ids, s)
+			}
+		}
+		go publishUnhealthy(*nodeName, *badKey, ids)
 	}
 
 	p := &fakePlugin{

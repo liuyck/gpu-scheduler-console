@@ -226,6 +226,71 @@ func TestSlotsFollowAllocationAnnotation(t *testing.T) {
 	}
 }
 
+// 故障必须是「一张卡」而不是「一整排」：注解标了 fake-gpu-05，就只有第 6 格红，
+// 同节点其它空格仍是 free，空闲数也要把这格扣掉（否则页面会写「8 格 1 红、free 8」）。
+func TestSlotsMarkSingleUnhealthyDevice(t *testing.T) {
+	app := &App{}
+	s := &snapshot{
+		Nodes: []nodeInfo{{
+			Name: "gpu-node-01", GPU: 8, Ready: true, UsedGPU: 2,
+			Annotations: map[string]string{
+				allocAnnotationKey:     `{"gpu-pool/a":["fake-gpu-00","fake-gpu-01"]}`,
+				unhealthyAnnotationKey: `["fake-gpu-05"]`,
+			},
+		}},
+		Pods: []podSnapshot{
+			{Name: "a", Namespace: "gpu-pool", Node: "gpu-node-01", GPU: 2},
+		},
+	}
+	n := app.nodeViews(s)[0]
+	if len(n.Slots) != 8 {
+		t.Fatalf("卡位数 %d（坏一张卡不应该少一格）", len(n.Slots))
+	}
+	if n.Slots[5].State != "fault" {
+		t.Fatalf("第 6 格应标红，实际 %s", n.Slots[5].State)
+	}
+	faults := 0
+	for _, sl := range n.Slots {
+		if sl.State == "fault" {
+			faults++
+		}
+	}
+	if faults != 1 {
+		t.Fatalf("只该红 1 格，实际 %d 格", faults)
+	}
+	if n.Slots[0].State != "used" || n.Slots[1].State != "used" {
+		t.Fatalf("前两格应仍是被占，实际 %s/%s", n.Slots[0].State, n.Slots[1].State)
+	}
+	if n.Free != 5 {
+		t.Fatalf("空闲数应为 8-2-1=5，实际 %d", n.Free)
+	}
+}
+
+// 坏卡不能被顺序填充「吃掉」：注解缺失时按 Pod 请求顺序占位，必须跳过故障格。
+func TestUnhealthySlotSkippedByFallbackFill(t *testing.T) {
+	app := &App{}
+	s := &snapshot{
+		Nodes: []nodeInfo{{
+			Name: "gpu-node-01", GPU: 8, Ready: true,
+			Annotations: map[string]string{unhealthyAnnotationKey: `["fake-gpu-00","fake-gpu-99"]`},
+		}},
+		Pods: []podSnapshot{{Name: "a", Namespace: "gpu-pool", Node: "gpu-node-01", GPU: 2}},
+	}
+	n := app.nodeViews(s)[0]
+	if n.Slots[0].State != "fault" {
+		t.Fatalf("第 1 格坏卡应标红，实际 %s", n.Slots[0].State)
+	}
+	if n.Slots[1].State != "used" || n.Slots[2].State != "used" {
+		t.Fatalf("应跳过坏卡占第 2、3 格，实际 %s/%s", n.Slots[1].State, n.Slots[2].State)
+	}
+	if n.Slots[7].State != "free" {
+		t.Fatalf("越界的 deviceID（fake-gpu-99）应被忽略，第 8 格仍空闲，实际 %s", n.Slots[7].State)
+	}
+	if n.Free != 5 {
+		t.Fatalf("空闲数应为 5，实际 %d", n.Free)
+	}
+}
+
 // 调度事件正文必须带卡数：占用几张、回收几张是最常被追问的数字。
 func TestJobCards(t *testing.T) {
 	cases := []struct {
