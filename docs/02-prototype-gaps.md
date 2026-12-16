@@ -15,14 +15,15 @@
 
 ## 2. 状态机里不存在的两个槽位
 
-原型节点卡位有四种状态：`used / reserved / free / fault`。真实语义：
+原型节点卡位有四种状态：`used / reserved / free / fault`。真实语义（只剩 `used / free`）：
 
 - **`reserved`（gang 待满足的预留位）不存在**。Volcano 的 gang 判定发生在 **job 级**：`minMember` 不满足时，
   该 job 的所有 Pod 都停在 `Pending`，**一个节点上都不会留下"占坑"痕迹**。节点视角看到的是"这些卡还是 free"。
-  控制台因此只画 `used / free / fault` 三态，并在任务详情里给出 `minMember / 已绑定 Pod 数` 来表达 gang 进度。
-- **`fault`（单卡故障）K8s 默认不建模**。K8s 只知道节点 `Ready/NotReady`；单张加速卡故障要靠
-  GPU 健康检查插件上报自定义资源或 node condition。控制台的 `fault` 只在 `Node.Ready == False` 时把
-  未使用槽位标成故障色，含义是"节点不可用"，不是"第 8 张卡坏了"。
+  控制台因此只画 `used / free` 两态，并在任务详情里给出 `minMember / 已绑定 Pod 数` 来表达 gang 进度。
+- **`fault`（单卡故障）已不再画**。K8s 只知道节点 `Ready/NotReady`，单张加速卡故障要靠 GPU 健康检查插件
+  上报自定义资源或 node condition；控制台曾用旁路注解 `gpu-pool.fake/unhealthy` 模拟，但假 device plugin
+  从没真报 `Unhealthy`（调度照常分 Pod），红格既不反映事实、又让「已分配 N/8」漏数（8 张卡只显示 5 个卡位），
+  2026-12-16 起整体删除，卡位只表示"被占/空闲"。
 - 卡位序号**不再是虚构的**：kubelet 的 PodResources API 会如实返回"这个 Pod 拿到哪几个 deviceID"，
   `fake-gpu` DaemonSet 每 5s 把结果写进节点注解 `gpu-pool.fake/alloc`，控制台按 deviceID 落位，
   因此卡位可能不连续（真实集群本来就不保证从 #1 开始）。注解缺失时才退回"按请求数顺序填充"。

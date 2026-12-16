@@ -405,35 +405,10 @@ func parseAllocAnnotation(raw string) map[int]string {
 	return out
 }
 
-// unhealthyAnnotationKey 标记**单张卡**故障：["fake-gpu-05"]。
-// kubelet 的 device plugin 健康态只走 ListAndWatch（plugin ↔ kubelet 的私聊），控制台看不到，
-// 所以由 fake-gpu 代理把「本节点哪几张卡 Unhealthy」旁路写到注解上，只用于画卡位。
-// 空/坏注解一律当「没有故障卡」——旁证坏了不能让整排卡位变红。
-const unhealthyAnnotationKey = "gpu-pool.fake/unhealthy"
-
-// parseUnhealthyAnnotation 把注解解析成「卡位序号集合」。
-func parseUnhealthyAnnotation(raw string) map[int]bool {
-	out := map[int]bool{}
-	if raw == "" {
-		return out
-	}
-	var ids []string
-	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
-		return out
-	}
-	for _, id := range ids {
-		i := strings.LastIndexByte(id, '-')
-		if i < 0 || i == len(id)-1 {
-			continue
-		}
-		n, err := strconv.Atoi(id[i+1:])
-		if err != nil {
-			continue
-		}
-		out[n] = true
-	}
-	return out
-}
+// 卡位只有两种状态：被某 Pod 占着（used）、没被占（free）。
+// 早期还画过「故障卡」（读节点注解 gpu-pool.fake/unhealthy 后把那一格标红），已取消：
+// 假集群里 devicePlugin 从没真把卡报成 Unhealthy（volcano 照常往上分 Pod），
+// 红格既不改调度结果，又会让「N/8 卡已分配」把红格上的 Pod 漏数，纯属误导。
 
 func (a *App) nodeViews(s *snapshot) []apiNode {
 	var out []apiNode
@@ -449,10 +424,7 @@ func (a *App) nodeViews(s *snapshot) []apiNode {
 		//      这正是真实集群的样子：逻辑卡位 ≠ 物理 index）；
 		//   2) 注解缺失或某个 Pod 还没进账（agent 5s 一轮，存在秒级滞后）→ 退回按 Pod
 		//      请求数顺序占位，保证页面不出现「明明有 Pod 在跑、卡位却全空」。
-		//   3) 节点注解 gpu-pool.fake/unhealthy 列出坏卡的 deviceID → 那一格标红
-		//      （设备级故障；节点 NotReady 时没有权威信息才退回整排标红）。
 		alloc := parseAllocAnnotation(n.Annotations[allocAnnotationKey])
-		bad := parseUnhealthyAnnotation(n.Annotations[unhealthyAnnotationKey])
 		total := int(n.GPU)
 		used := make([]string, total)
 		covered := make(map[string]bool, len(alloc))
@@ -473,9 +445,7 @@ func (a *App) nodeViews(s *snapshot) []apiNode {
 			}
 			placed := int64(0)
 			for idx := 0; idx < total && placed < p.GPU; idx++ {
-				// 故障卡不参与顺序占位：kubelet 不会把卡分给 Unhealthy 的设备，
-				// 强行画成「被占」会让页面上「有故障卡却满载」这种自相矛盾的画面出现。
-				if used[idx] != "" || bad[idx] {
+				if used[idx] != "" {
 					continue
 				}
 				used[idx] = key
@@ -485,19 +455,12 @@ func (a *App) nodeViews(s *snapshot) []apiNode {
 		}
 		for idx := 0; idx < total; idx++ {
 			sl := apiSlot{Index: idx + 1, State: "free"}
-			if bad[idx] {
-				// 设备级故障优先于「被占」：卡坏了就该红，谁在上面也是红的
-				sl.State, sl.Pod = "fault", used[idx]
-			} else if used[idx] != "" {
+			if used[idx] != "" {
 				sl.State, sl.Pod = "used", used[idx]
-			} else if !n.Ready {
-				// 节点级故障（NotReady）没有权威的「哪张卡坏了」，只能整排标红
-				sl.State = "fault"
 			}
 			v.Slots = append(v.Slots, sl)
 		}
-		// 空闲数按「画出来的空位」算，不再用 capacity - requests：卡坏了就不能算空闲，
-		// 否则页面上会出现「8 格里有 1 格红、旁边却写 free 8」这种自打嘴巴的读数。
+		// 空闲数按「画出来的空位」算，和卡位图保持一致：图上几格是空的，这里就写几。
 		free := int64(0)
 		for _, sl := range v.Slots {
 			if sl.State == "free" {

@@ -48,7 +48,7 @@
 ┌───────────────────────────────▼────────────────────────────────────┐
 │ 集群侧对象                                                        │
 │  Nodes（allocatable nvidia.com/gpu、topology.zone、network.class、  │
-│         gpu-pool.fake/alloc、gpu-pool.fake/unhealthy 注解）         │
+│         gpu-pool.fake/alloc 注解）         │
 │  batch/v1 Job（suspend、kueue queue-name label、schedulerName=volcano）│
 │  Volcano PodGroup / Queue（影子） / Scheduler（自定义镜像含插件）    │
 │  Kueue Workload（条件 Evicted/Preempted/QuotaReserved/Admitted）    │
@@ -133,10 +133,10 @@ live.js submitJob() 表单（live.js:405-463）
    Device Plugin ListAndWatch 报 8 个健康设备 → kubelet 写入 node.status.allocatable
    watchAllocations 每 5s 读 kubelet PodResources → encodeAlloc → patch 节点注解
      gpu-pool.fake/alloc（map[ns/pod][]deviceID）  deploy/fake-gpu/main.go:141-298
-   --unhealthy 时另写 gpu-pool.fake/unhealthy（故障卡列表）
+   --unhealthy 时另写 gpu-pool.fake/unhealthy（已废弃，控制台不再读）
                              │
                              ▼
- 下一次 snapshot → nodeViews 按真实 deviceID 尾号落位、坏卡标 fault（api.go:438-510）
+ 下一次 snapshot → nodeViews 按真实 deviceID 尾号落位，卡位只有 used/free（api.go:438-510）
              → /api/web → live.js apply() 整体替换数组 → 页面显示卡位与新作业
 ```
 
@@ -155,7 +155,7 @@ live.js 启动：assertPrototype()（live.js:647-676）检查挂载点/数组/re
 refresh → GET /api/web → webapi.handleWeb（webapi.go:102）
    ├─ queueViews → webQueue：cap/used/borrow（Allocated>Cap ⇒ 借入差）/lend（Cap>Allocated ⇒ 可借出）api.go:230-274
    ├─ jobViews   → webJob：state、有效优先级（Workload.spec.priority 优先）api.go:276-354
-   ├─ nodeViews  → webNode：slots used/free/fault（仅三态，去掉 reserved）api.go:438-510
+   ├─ nodeViews  → webNode：slots 只有 used/free（两态，reserved/fault 都已去掉）api.go:438-510
    ├─ KPI 只统计 Ready 节点（webapi.go:112-138）
    ├─ warnings：s.Problems + NotReady 节点 + 缺 zone/network 标签 + Σcapability>总卡数
    └─ JSON {kpi, queues, jobs, nodes, events, warnings, snapshotAt, scheduler, generatedAt}
@@ -217,7 +217,7 @@ live.js bump()（live.js:353-367）POST /api/jobs/{ns}/{name}/priority {mode:"to
 
 | 集群对象 | `snapshot` 字段（kube.go） | `/api/*` 视图（api.go） | `/api/web` 形状（webapi.go） | 备注 |
 |---|---|---|---|---|
-| Node | `nodeInfo` :92-105（GPU=Allocatable，Zone=topology.zone，Network=network.class，RevocableZone） | `apiNode` :214-228（slots + fault） | `webNode` :71-81（name/model/zone/net/gpu/used/free/ready/slots[]string） | web 只统计 Ready 节点；槽位按 PodResources 注解的 deviceID 尾号落位，坏卡标 fault（api.go:438-510） |
+| Node | `nodeInfo` :92-105（GPU=Allocatable，Zone=topology.zone，Network=network.class，RevocableZone） | `apiNode` :214-228（slots） | `webNode` :71-81（name/model/zone/net/gpu/used/free/ready/slots[]string） | web 只统计 Ready 节点；槽位按 PodResources 注解的 deviceID 尾号落位，只有 used/free（api.go:438-510） |
 | Pod | `podSnapshot` :219-227 | 用于 `apiJob.Pods` 与卡位注解 | — | 未绑定 Pod 也进快照，用于判断排队（kube.go:342-351） |
 | Kueue ClusterQueue | `clusterQueueInfo` :201-217（Nominal/Reserved/Usage/Borrowed/BorrowingLimit/StopPolicy/Cohort） | `apiQueue` :156-175（capability/used/borrowed/lendable/queued/state/system/role） | `webQueue` :32-43（cap/used/lend/borrow/queued/state） | 配额只认 nominalQuota；冻结看 stopPolicy=Hold（kube.go:615-629） |
 | Volcano Queue（影子） | `queueInfo` :168-196（只取 Weight/Reclaimable） | 同上合并 | 同上 | 不写 capability；改配额时清掉残留 capability/guarantee（api.go:1429-1443） |
@@ -239,7 +239,7 @@ live.js bump()（live.js:353-367）POST /api/jobs/{ns}/{name}/priority {mode:"to
 
 ### 5.2 `backend/api.go`（1918 行）
 - `App` 状态（`:36-65`）：`snap` + `reasons` 只在 `mu` 下整体替换，读路径走 `current()` 拷贝（`:141-152`）。
-- 视图派生：`queueViews`（`:230-274`）剔除 root/default、算 borrowed/lendable；`jobViews`（`:276-354`）state 兜底、最近抢占事件映射成 `Preempted`、有效优先级排序；`nodeViews`（`:438-510`）卡位三态。
+- 视图派生：`queueViews`（`:230-274`）剔除 root/default、算 borrowed/lendable；`jobViews`（`:276-354`）state 兜底、最近抢占事件映射成 `Preempted`、有效优先级排序；`nodeViews`（`:438-510`）卡位两态。
 - 写操作：`handlePriority`（`:740-995`）、`handleEvict`（`:1051-1120`）、`handleQueueState`（`:1156-1220`）、`handleQueueCreate`（`:1234-1320`）、`handleQueueCapability`（`:1400-1450`）、`handleSubmitJob`（`:1501-1890`）。
 - 一致性细节：写操作先用 `liveQueue` 实时读 apiserver，不信任 2 秒前快照（`:1122-1153`）；写后 `kickSnapshot`，提交直接同步 `a.refresh(ctx)` 再返回（`:1879`）。
 
@@ -279,7 +279,7 @@ live.js bump()（live.js:353-367）POST /api/jobs/{ns}/{name}/priority {mode:"to
 - `web/audit.html`（210 行）：每 5 秒拉 `/api/audit?limit=500`，支持动作筛选与关键字过滤，显示审计文件路径；动作标签表在 `:145`。
 
 ### 5.10 集群侧与插件
-- `deploy/fake-gpu/main.go`：Device Plugin 注册 8 卡 + `watchAllocations` 每 5 秒读 PodResources 写节点注解（`:141-220`）+ `publishUnhealthy` 写故障卡（`:272-298`）。
+- `deploy/fake-gpu/main.go`：Device Plugin 注册 8 卡 + `watchAllocations` 每 5 秒读 PodResources 写节点注解（`:141-220`）+ `publishUnhealthy`（`:272-298`，写 `gpu-pool.fake/unhealthy`；控制台自 2026-12-16 起不再读取，仅留作造障演示开关）。
 - `scheduler-plugin/zoneaware/zoneaware.go`：`OnSessionOpen` 注册 `AddNodeOrderFn`（`:95-112`）；`score` 中 zone 命中加 zoneWeight、net 命中加 networkWeight、无偏好给 50 分中性分、可撤销区扣 50 且下限 0（`:116-152`）；`argFloat` 兼容 ConfigMap 字符串参数（`:74-91`）。
 - `scripts/up.sh`（101 行）：9 步幂等拉起 kind → fake-gpu → 自建 scheduler 镜像 → Volcano → Kueue → 队列 → 控制台；结束前 `curl /api/overview` 等待就绪（`:88-89`）。
 
@@ -291,7 +291,7 @@ live.js bump()（live.js:353-367）POST /api/jobs/{ns}/{name}/priority {mode:"to
 2. **原因归因带证据链**：`reason.go` 不只给结论，还把 Kueue 条件原文、队列 nominalQuota/Reserved、候选节点列表写进 `evidence`，前端任务详情原样展示（`backend/reason.go:140-190`、`backend/api.go:717-724`）。
 3. **事件只围绕 PodGroup**：入口过滤而非展示层过滤，环形缓冲不被 Pod 流水稀释；同文合并 + 序号 ID 避免 Windows 粗时间戳撞 ID（`events.go:32-35`、`:55-62`）。
 4. **审计与调度事件分离**：人工动作只进 audit 环 + JSONL，可从文件追溯。
-5. **设备级卡位**：读 PodResources 真实 deviceID，而不是按请求数顺序占位；故障卡标红只红一张（`gpu-pool.fake/unhealthy`），缺失注解时退回顺序占位并避开 fault（`api.go:438-510`）。
+5. **设备级卡位**：读 PodResources 真实 deviceID，而不是按请求数顺序占位；卡位只有 used/free，故障色已删除（`api.go:438-510`）。
 6. **写前实时读**：`liveQueue` 绕开 2 秒快照缓存，刚建/刚解冻的队列不会被误判（`api.go:1122-1126`）。
 7. **批量写的一致性**：Job 创建失败回滚 PodGroup（`api.go:1834-1835`）；新建队列失败回滚 CQ（`api.go:1300`）；驱逐先 `suspend` 再删 Pod，否则 Job 控制器立刻重建（`api.go:1091-1100`）；删除 0 个报 500 而不是假成功（`api.go:1108-1114`）。
 8. **版本戳 + 原型自检**：`/live.js?v=` 防缓存，`assertPrototype` 在 DOM 结构变化时明确停用而非白屏。

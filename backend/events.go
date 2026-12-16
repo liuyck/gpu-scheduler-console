@@ -253,7 +253,6 @@ func jobSlotText(s *snapshot, j jobInfo) (text string, exact bool) {
 			continue
 		}
 		alloc := parseAllocAnnotation(n.Annotations[allocAnnotationKey])
-		bad := parseUnhealthyAnnotation(n.Annotations[unhealthyAnnotationKey])
 		used := make([]string, total)
 		covered := map[string]bool{}
 		var mine []int
@@ -268,7 +267,7 @@ func jobSlotText(s *snapshot, j jobInfo) (text string, exact bool) {
 				mine = append(mine, idx+1)
 			}
 		}
-		// 注解缺这一格的 Pod：顺序占位补上（与 api.go 的 nodeViews 同规则，跳过已被占和坏卡）。
+		// 注解缺这一格的 Pod：顺序占位补上（与 api.go 的 nodeViews 同规则）。
 		// 这条路径一旦走到，卡位号就不再是 kubelet 的事实，只用于保证画面不漏格 —— 标记 exact=false。
 		for _, name := range podsByNode[n.Name] {
 			if covered[name] {
@@ -282,7 +281,7 @@ func jobSlotText(s *snapshot, j jobInfo) (text string, exact bool) {
 				}
 			}
 			for idx := 0; idx < total && want > 0; idx++ {
-				if used[idx] != "" || bad[idx] {
+				if used[idx] != "" {
 					continue
 				}
 				used[idx] = n.Name + "/" + name

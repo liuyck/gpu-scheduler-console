@@ -215,9 +215,9 @@ pwsh -File deploy/server/deploy-to-server.ps1 -Server 180.184.175.138 -Key C:\Us
   `/var/lib/kubelet/device-plugins` 且 kubelet 未开启 `DevicePlugins=false`。
 - **卡位从 #1 连续亮**：节点注解 `gpu-pool.fake/alloc` 没写进来（缺 RBAC、缺 `NODE_NAME`、
   没挂 `/var/lib/kubelet/pod-resources`），控制台退回顺序填充；排查见 `docs/05`。
-- **想要"某一张卡坏了"的红格**：`kubectl annotate node <node> gpu-pool.fake/unhealthy='["fake-gpu-05"]' --overwrite`
-  （去掉用 `gpu-pool.fake/unhealthy-`）。只红那一格、`free` 同步减 1，不动节点容量；
-  原理与取舍见 `docs/10`「故障要红一张卡」。
+- **卡位上没有"故障"色**：卡位只有 used / free 两态。早期用 `gpu-pool.fake/unhealthy` 注解模拟过单卡故障（红一格），
+  但假 device plugin 从没真报 `Unhealthy`、调度照常分 Pod，红格既不反映事实又让「已分配 N/8」漏数，2026-12-16 已整体删除；
+  残留注解被忽略。取舍见 `docs/10`「故障卡标记：做了又删」。
 - **调度器起不来说 plugin not found**：用了官方 scheduler 镜像。必须 `make plugin` 后用
   `gpu-console/volcano-scheduler:v1.12.0-zoneaware` 覆盖 deployment 镜像（`up.sh` 会自动做）。
 - 更多见 `docs/05-runbook.md`。

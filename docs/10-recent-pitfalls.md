@@ -384,33 +384,20 @@ for _, task := range node.Tasks {
 
 ---
 
-## 故障要红"一张卡"，不是红"一整排"（2026-12-16）
+## 故障卡标记：做了又删（2026-12-16）
 
-原来 `fault` 只有一个触发条件：`Node.Ready == False` → 整排空闲格变红。这在演示里很别扭——
-用户想表达"这台机器第 6 张卡坏了"，页面上却是 8 格全红，看着像整机下线。
+**结论先行**：卡位的 `fault` 态已彻底删除，卡位只剩 `used / free`。原来那套"红一张卡"的做法
+（旁路注解 `gpu-pool.fake/unhealthy` + 故障优先于被占 + 顺序填充跳过坏卡）作废，相关代码、测试、
+页面图例、部署说明一并移除；集群里残留的注解控制台直接无视。
 
-**为什么不能直接让 device plugin 报 `Unhealthy`**：那是最"真"的做法，但 kubelet 收到后立刻把该卡从
-allocatable 摘掉，节点可用卡数 8→7，卡位图当场少一格。也就是说同一个信号会同时改变"哪一格红"和
-"格子总数"，演示时看到的是"节点少了一张卡"而不是"8 格里第 6 格坏了"。要保留格数就得绕开 kubelet，
-而 device plugin 的健康态只走 `ListAndWatch`（plugin ↔ kubelet 私聊），控制台读不到。
+**为什么删**：这个红格从来没代表过真实状态。假 device plugin 的 `ListAndWatch` 一直报全健康，
+kubelet 的 `allocatable` 还是 8，Volcano 照常把 Pod 分到"坏卡"上（`at8-jnbrq` 就落在 `fake-gpu-05`）。
+于是页面出现三种自相矛盾的读数：红格上跑着 Pod、"已分配"只数 used 格（6 个 Pod 显示成 5）、
+概览 KPI 与格子数差 1。一个不改调度结果、也不反映真实的装饰性标记，只会让评审去追不存在的 bug。
 
-**做法**：健康信号走旁路注解 `gpu-pool.fake/unhealthy`（`["fake-gpu-05"]`），由 `fake-gpu` 的
-`--unhealthy` 参数发布（留空则完全不碰这个键，免得每 5 秒把人工 `kubectl annotate` 覆盖成空）。
-控制台读它把对应格标红，三处细节：
-
-1. **故障优先于被占**：卡坏了就该红，上面有 Pod 也是红的（`Pod` 字段照样填，详情能看出是谁）。
-2. **顺序填充跳过坏卡**：降级路径不能把 Pod 摆到 Unhealthy 的卡上，否则页面会出现"这张卡坏了、还被占着"。
-3. **`free` 按画出来的空位算**：原来是 `capacity - requests`，加了故障卡之后会出现"8 格里 1 格红、
-   旁边写 free 8"。改成数 `state == free` 的格子，读数才和画面自洽。
-
-越界的 deviceID（写错号、卡数缩容的残留）直接忽略，不抛错——注解是旁证，坏了不能影响页面主数据。
-
-演示切换（不用重启任何东西）：
-
-```bash
-kubectl annotate node gpu-node-01 gpu-pool.fake/unhealthy='["fake-gpu-05"]' --overwrite  # 第 6 格红
-kubectl annotate node gpu-node-01 gpu-pool.fake/unhealthy-                               # 恢复空闲
-```
+**如果将来真要表达卡级故障**，正确做法是让 device plugin 真报 `Unhealthy`（kubelet 会把该卡从
+`allocatable` 摘掉，节点 8→7、卡位图少一格），并让调度侧不往上分 Pod——那时页面上的空缺就是事实，
+不需要额外的红色标记。
 
 ---
 

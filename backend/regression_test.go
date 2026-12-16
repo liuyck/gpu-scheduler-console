@@ -226,16 +226,16 @@ func TestSlotsFollowAllocationAnnotation(t *testing.T) {
 	}
 }
 
-// 故障必须是「一张卡」而不是「一整排」：注解标了 fake-gpu-05，就只有第 6 格红，
-// 同节点其它空格仍是 free，空闲数也要把这格扣掉（否则页面会写「8 格 1 红、free 8」）。
-func TestSlotsMarkSingleUnhealthyDevice(t *testing.T) {
+// 卡位不再有"故障"态：残留的旧注解 gpu-pool.fake/unhealthy 也必须被无视，
+// 卡位只按 deviceID/顺序落位，八格全在、空闲数按空格算。
+func TestFaultAnnotationIgnored(t *testing.T) {
 	app := &App{}
 	s := &snapshot{
 		Nodes: []nodeInfo{{
 			Name: "gpu-node-01", GPU: 8, Ready: true, UsedGPU: 2,
 			Annotations: map[string]string{
-				allocAnnotationKey:     `{"gpu-pool/a":["fake-gpu-00","fake-gpu-01"]}`,
-				unhealthyAnnotationKey: `["fake-gpu-05"]`,
+				allocAnnotationKey:        `{"gpu-pool/a":["fake-gpu-00","fake-gpu-01"]}`,
+				"gpu-pool.fake/unhealthy": `["fake-gpu-05"]`,
 			},
 		}},
 		Pods: []podSnapshot{
@@ -244,50 +244,21 @@ func TestSlotsMarkSingleUnhealthyDevice(t *testing.T) {
 	}
 	n := app.nodeViews(s)[0]
 	if len(n.Slots) != 8 {
-		t.Fatalf("卡位数 %d（坏一张卡不应该少一格）", len(n.Slots))
+		t.Fatalf("卡位数 %d", len(n.Slots))
 	}
-	if n.Slots[5].State != "fault" {
-		t.Fatalf("第 6 格应标红，实际 %s", n.Slots[5].State)
-	}
-	faults := 0
 	for _, sl := range n.Slots {
-		if sl.State == "fault" {
-			faults++
+		if sl.State != "used" && sl.State != "free" {
+			t.Fatalf("第 %d 格出现了非 used/free 的状态：%s", sl.Index, sl.State)
 		}
 	}
-	if faults != 1 {
-		t.Fatalf("只该红 1 格，实际 %d 格", faults)
-	}
 	if n.Slots[0].State != "used" || n.Slots[1].State != "used" {
-		t.Fatalf("前两格应仍是被占，实际 %s/%s", n.Slots[0].State, n.Slots[1].State)
+		t.Fatalf("前两格应被占，实际 %s/%s", n.Slots[0].State, n.Slots[1].State)
 	}
-	if n.Free != 5 {
-		t.Fatalf("空闲数应为 8-2-1=5，实际 %d", n.Free)
+	if n.Slots[5].State != "free" {
+		t.Fatalf("第 6 格应空闲，实际 %s", n.Slots[5].State)
 	}
-}
-
-// 坏卡不能被顺序填充「吃掉」：注解缺失时按 Pod 请求顺序占位，必须跳过故障格。
-func TestUnhealthySlotSkippedByFallbackFill(t *testing.T) {
-	app := &App{}
-	s := &snapshot{
-		Nodes: []nodeInfo{{
-			Name: "gpu-node-01", GPU: 8, Ready: true,
-			Annotations: map[string]string{unhealthyAnnotationKey: `["fake-gpu-00","fake-gpu-99"]`},
-		}},
-		Pods: []podSnapshot{{Name: "a", Namespace: "gpu-pool", Node: "gpu-node-01", GPU: 2}},
-	}
-	n := app.nodeViews(s)[0]
-	if n.Slots[0].State != "fault" {
-		t.Fatalf("第 1 格坏卡应标红，实际 %s", n.Slots[0].State)
-	}
-	if n.Slots[1].State != "used" || n.Slots[2].State != "used" {
-		t.Fatalf("应跳过坏卡占第 2、3 格，实际 %s/%s", n.Slots[1].State, n.Slots[2].State)
-	}
-	if n.Slots[7].State != "free" {
-		t.Fatalf("越界的 deviceID（fake-gpu-99）应被忽略，第 8 格仍空闲，实际 %s", n.Slots[7].State)
-	}
-	if n.Free != 5 {
-		t.Fatalf("空闲数应为 5，实际 %d", n.Free)
+	if n.Free != 6 {
+		t.Fatalf("空闲数应为 8-2=6，实际 %d", n.Free)
 	}
 }
 
@@ -360,16 +331,13 @@ func TestJobSlotTextRanges(t *testing.T) {
 		t.Fatalf("注解齐全时卡位应是真值（exact=true）")
 	}
 
-	// 注解缺失时按 Pod 顺序占位，跳过坏卡；这条路径的格号是算出来的，必须标记 exact=false
+	// 注解缺失时按 Pod 顺序占位，从第一格起算；这条路径的格号是算出来的，必须标记 exact=false
 	s2 := &snapshot{
-		Nodes: []nodeInfo{{
-			Name: "gpu-node-02", GPU: 8, Ready: true,
-			Annotations: map[string]string{unhealthyAnnotationKey: `["fake-gpu-00"]`},
-		}},
-		Pods: []podSnapshot{{Name: "b", Namespace: "gpu-pool", Node: "gpu-node-02", GPU: 2}},
+		Nodes: []nodeInfo{{Name: "gpu-node-02", GPU: 8, Ready: true}},
+		Pods:  []podSnapshot{{Name: "b", Namespace: "gpu-pool", Node: "gpu-node-02", GPU: 2}},
 	}
-	if got, exact := jobSlotText(s2, jobInfo{Name: "b", Pods: []string{"b"}}); got != "gpu-node-02 卡位 #2-#3" || exact {
-		t.Fatalf("兜底占位应跳过坏卡得到 #2-#3 且 exact=false，实际：%s exact=%v", got, exact)
+	if got, exact := jobSlotText(s2, jobInfo{Name: "b", Pods: []string{"b"}}); got != "gpu-node-02 卡位 #1-#2" || exact {
+		t.Fatalf("兜底占位应得到 #1-#2 且 exact=false，实际：%s exact=%v", got, exact)
 	}
 
 	// 没有 Pod 就没有卡位，返回空串（调用方回退为只写节点）

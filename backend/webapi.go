@@ -214,11 +214,11 @@ func (a *App) handleWeb(w http.ResponseWriter, r *http.Request) {
 		}
 		slots := make([]string, 0, len(n.Slots))
 		for _, sl := range n.Slots {
-			// 原型支持 used/reserved/free/fault 四态；控制台没有「预留」语义（README 已说明），
-			// 因此只回三态，页面图例也同步去掉「预留」。
-			state := sl.State
-			if state != "used" && state != "fault" {
-				state = "free"
+			// 卡位只有 used / free 两态：控制台没有「预留」语义（README 已说明），
+			// 「故障」也已取消（假集群里没有真实的卡级故障信号，红格只会误导）。
+			state := "free"
+			if sl.State == "used" {
+				state = "used"
 			}
 			slots = append(slots, state)
 		}

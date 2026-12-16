@@ -374,7 +374,6 @@ dept-d  capability=4   used=2    ← 自身用 2 张，另 2 张已借给 dept-a
               <span><i></i>空闲</span>
               <span><i class="u"></i>已分配</span>
               <span><i class="r"></i>预留（gang 待满足）</span>
-              <span><i class="f"></i>故障 / 已隔离</span>
             </div>
           </div>
         </div>
@@ -421,7 +420,7 @@ var NODES = [
   { name:'gpu-node-01', model:'Ascend 910B 64G', zone:'az1', net:'rdma',
     slots:['used','used','used','used','used','reserved','free','free'] },
   { name:'gpu-node-02', model:'Ascend 910B 64G', zone:'az1', net:'rdma',
-    slots:['used','used','used','used','used','free','free','fault'] },
+    slots:['used','used','used','used','used','free','free','free'] },
   { name:'gpu-node-03', model:'Ascend 910B 64G', zone:'az2', net:'tcp',
     slots:['used','used','used','used','used','used','used','used'] }
 ];
