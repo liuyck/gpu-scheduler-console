@@ -1,0 +1,35 @@
+# 让 volcano-scheduler 用 CST（本地时间）跑
+#
+# 为什么需要这个补丁：
+#   镜像里既没有 /usr/share/zoneinfo，也没有 /etc/localtime，Go 的 time.Local 一初始化
+#   就回退成 UTC。宿主是 CST，于是容器内日志和 TDM 时间窗判定都整体偏 8 小时——
+#   窗口写 20:00-08:00 实际变成 04:00-16:00 CST。
+#
+# 为什么不能只写 TZ 环境变量：
+#   实测 TZ=Asia/Shanghai 无效（找不到 zoneinfo，回退 UTC）；
+#   TZ=CST-8 只能让 `date` 显示正确，进程内 time.Now() 仍是 UTC（klog 时间戳没变）。
+#   必须把宿主机的 zoneinfo 只读挂进容器，Go 才能 loadLocation 成功。
+#
+# 应用方式：
+#   kubectl -n volcano-system patch deploy volcano-scheduler --patch-file deploy/volcano/scheduler-timezone.patch.yaml --type=strategic
+#
+# 验证（两个都要看，只看 date 会被 TZ=CST-8 骗过）：
+#   kubectl -n volcano-system exec deploy/volcano-scheduler -- date
+#   kubectl -n volcano-system logs deploy/volcano-scheduler --tail=2   # klog 前缀应是 I1216 16:47 而不是 08:47
+spec:
+  template:
+    spec:
+      containers:
+        - name: volcano-scheduler
+          env:
+            - name: TZ
+              value: Asia/Shanghai
+          volumeMounts:
+            - name: tzdata
+              mountPath: /usr/share/zoneinfo
+              readOnly: true
+      volumes:
+        - name: tzdata
+          hostPath:
+            path: /usr/share/zoneinfo
+            type: Directory

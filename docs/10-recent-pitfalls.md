@@ -245,6 +245,29 @@ Pending 作业时才跑，不会因为「窗口到点」去驱逐。我们原 ac
 
 ---
 
+## 14. 容器时区：`date` 对了不等于进程对了
+
+TDM 窗口按调度器进程的 `time.Now()` 判定，而 volcano-scheduler 镜像是 UTC、宿主是 CST，差 8 小时：窗口写 20:00-08:00，实际生效的是 04:00-16:00。
+
+试错顺序（前两步都是假成功）：
+
+| 做法 | `date` 输出 | 进程内 `time.Now()` |
+|---|---|---|
+| `TZ=Asia/Shanghai` | 仍是 UTC | UTC（镜像里没有 zoneinfo，回退） |
+| `TZ=CST-8`（POSIX 偏移） | ✅ 16:47 CST | ❌ 仍是 UTC（klog 时间戳 `I1216 08:47`） |
+| `TZ=Asia/Shanghai` + hostPath 挂 `/usr/share/zoneinfo` | ✅ | ✅ `I1216 16:47` |
+
+**关键**：镜像是 distroless 风格，既没有 `/usr/share/zoneinfo` 也没有 `/etc/localtime`，所以只改环境变量永远解析失败。必须把宿主的 zoneinfo 只读挂进来。
+
+**验证要盯两处**，只看 `date` 会被 `CST-8` 骗过：
+```
+kubectl -n volcano-system exec deploy/volcano-scheduler -- date
+kubectl -n volcano-system logs deploy/volcano-scheduler --tail=2   # klog 前缀小时数
+```
+补丁清单：`deploy/volcano/scheduler-timezone.patch.yaml`（裸 manifest 安装，`helm upgrade` 若存在需重打）。
+
+---
+
 ## 更早的死路（省得再走一遍）
 
 - `PodGroup.spec.priority` 不存在，`Job.spec.template` 不可变，`PriorityClass.value` 不可变；
