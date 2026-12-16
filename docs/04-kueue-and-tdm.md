@@ -222,8 +222,9 @@ spec:
   minResources:
     # 只写 cpu/memory，**不写 nvidia.com/gpu**：写 GPU 会触发 Volcano proportion 的额度判断，
     # 集群有卡也可能卡在 Inqueue（见 docs/10 第 4 条）。gang 的"整组能不能放下"由 Pod 请求决定。
-    cpu: "8"
-    memory: 8Gi
+    # 数值 = 4 个 Pod 的请求之和；演示负载很小，CPU/内存不是瓶颈，卡数才是。
+    cpu: "400m"
+    memory: 512Mi
   queue: dept-a
   priorityClassName: gpu-normal
 ---
@@ -254,8 +255,8 @@ spec:
           command: ["sh", "-c", "sleep 300"]
           resources:
             requests:
-              cpu: "2"
-              memory: 2Gi
+              cpu: 100m
+              memory: 128Mi
               nvidia.com/gpu: "2"
             limits:
               nvidia.com/gpu: "2"
