@@ -60,6 +60,14 @@ func (e *eventStore) getSlotText(key string) string {
 	return e.slotText[key]
 }
 
+// getState 只读地看一眼 state（用于"上次是否已经处理过"这类判断，不推进状态）。
+func (e *eventStore) getState(key string) (string, bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	v, ok := e.state[key]
+	return v, ok
+}
+
 // jobScoped 决定一条事件要不要进时间线：**只留任务（作业）自己的事件**。
 //
 // 起因：事件页被节点卡位变化、逐 Pod 的调度流水（Successfully assigned ... to ...）、
@@ -213,11 +221,15 @@ func jobPodName(key string) string {
 //	gpu-node-01 卡位 #1-#4、gpu-node-02 卡位 #1-#4
 //
 // 数据源和卡位图完全一致：节点注解 gpu-pool.fake/alloc（kubelet PodResources 的真实 deviceID，
-// 由 fake-gpu 代理写回）。注解还没跟上（代理 5s 一轮）时退回按 Pod 顺序占位、跳过故障卡，
-// 这样事件正文和页面卡位图不会互相打脸。拿不到任何卡位时返回空串，调用方回退成只写节点名。
-func jobSlotText(s *snapshot, j jobInfo) string {
+// 由 fake-gpu 代理写回）。
+//
+// 第二个返回值 exact 表示**这份卡位号是不是真值**：注解还没跟上（代理 5s 一轮）时只能按 Pod
+// 顺序占位兜底，兜底能保证"不漏格"，但格号是算出来的、不是 kubelet 分配的，所以 exact=false。
+// 调用方必须区别对待——事件里绝不把兜底结果写成卡位号（那是在编数据），只写节点，
+// 等真值到了再补一条"卡位落定"。
+func jobSlotText(s *snapshot, j jobInfo) (text string, exact bool) {
 	if s == nil || len(j.Pods) == 0 {
-		return ""
+		return "", false
 	}
 	owned := make(map[string]bool, len(j.Pods))
 	for _, p := range j.Pods {
@@ -234,6 +246,7 @@ func jobSlotText(s *snapshot, j jobInfo) string {
 	}
 
 	var out []string
+	exact = true
 	for _, n := range s.Nodes {
 		total := int(n.GPU)
 		if total <= 0 {
@@ -255,11 +268,13 @@ func jobSlotText(s *snapshot, j jobInfo) string {
 				mine = append(mine, idx+1)
 			}
 		}
-		// 注解缺这一格的 Pod：顺序占位补上（与 api.go 的 nodeViews 同规则，跳过已被占和坏卡）
+		// 注解缺这一格的 Pod：顺序占位补上（与 api.go 的 nodeViews 同规则，跳过已被占和坏卡）。
+		// 这条路径一旦走到，卡位号就不再是 kubelet 的事实，只用于保证画面不漏格 —— 标记 exact=false。
 		for _, name := range podsByNode[n.Name] {
 			if covered[name] {
 				continue
 			}
+			exact = false
 			want := int64(1) // 演示里每 Pod 一张卡；多卡 Pod 也按格数补齐
 			for _, p := range s.Pods {
 				if p.Name == name && p.Node == n.Name && p.GPU > want {
@@ -281,7 +296,33 @@ func jobSlotText(s *snapshot, j jobInfo) string {
 		}
 		out = append(out, n.Name+" 卡位 "+slotRangeText(mine))
 	}
-	return strings.Join(out, "、")
+	return strings.Join(out, "、"), exact
+}
+
+// jobNodeNames 取这个作业落在哪些节点：优先用 jobInfo.NodeNames，缺了就按 Pod 的 nodeName 反推
+// （去重 + 排序，保证事件文案稳定）。两者都拿不到时返回空切片——调用方不能写出「绑定至 ，」这种残句。
+func jobNodeNames(s *snapshot, j jobInfo) []string {
+	if len(j.NodeNames) > 0 {
+		return j.NodeNames
+	}
+	if s == nil || len(j.Pods) == 0 {
+		return nil
+	}
+	owned := make(map[string]bool, len(j.Pods))
+	for _, p := range j.Pods {
+		owned[p] = true
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range s.Pods {
+		if p.Node == "" || !owned[p.Name] || seen[p.Node] {
+			continue
+		}
+		seen[p.Node] = true
+		out = append(out, p.Node)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // queueBorrowNote 给事件补一句借用情况，对齐原型里 `queue=dept-c · 未借用` 的写法：
@@ -348,17 +389,28 @@ func (a *App) diff(s *snapshot) {
 		meta := fmt.Sprintf("PodGroup %s · queue=%s · minMember=%d · %d 卡/Pod · 合计 %d 张卡", pgName, j.Queue, j.MinMember, j.GPUPerPod, cards)
 		// 「占了哪几张卡」是调度事件里最该说清的一件事：只说「8 张卡」读者还得自己去卡位图上数。
 		// 卡位文案落地时算一次并缓存，整组结束时用上一次的真实卡位写「回收」。
-		slots := jobSlotText(s, j)
+		//
+		// 只有 exact（注解里有 kubelet 认账的 deviceID）才写卡位号。注解晚到 3–5 秒是常态，
+		// 那一刻先只写节点、把 PodGroup 记成"等卡位真值"，等注解到齐再补一条「卡位落定」——
+		// 绝不把顺序兜底算出来的格号塞进事件，那是在编数据。
+		slots, exact := jobSlotText(s, j)
 		switch pg {
 		case "Running":
 			lv = "ok"
 			// 正文对齐原型写法：`at4 绑定至 gpu-node-01 卡位 #1-#4、gpu-node-02 卡位 #1-#4，占用 8 张卡`
-			if slots != "" {
+			if slots != "" && exact {
 				msg = fmt.Sprintf("<b>%s</b> 绑定至 %s，占用 %d 张卡", j.Name, slots, cards)
 				a.events.setSlotText(key, slots)
+				a.events.setState("slotpending/"+j.Namespace+"/"+pgName, "")
 			} else {
-				// 注解还没跟上（代理 5s 一轮）：先按节点写，不编造卡位号
-				msg = fmt.Sprintf("<b>%s</b> 绑定至 %s，占用 %d 张卡", j.Name, strings.Join(j.NodeNames, "、"), cards)
+				// 卡位还没到真值：只报节点（数据来自 Pod 的 nodeName），绝不写兜底算出来的格号
+				nodes := jobNodeNames(s, j)
+				if len(nodes) > 0 {
+					msg = fmt.Sprintf("<b>%s</b> 绑定至 %s，占用 %d 张卡", j.Name, strings.Join(nodes, "、"), cards)
+				} else {
+					msg = fmt.Sprintf("<b>%s</b> 整组已落地，占用 %d 张卡", j.Name, cards)
+				}
+				a.events.setState("slotpending/"+j.Namespace+"/"+pgName, pg)
 			}
 			meta = fmt.Sprintf("queue=%s · 占用 %d 张卡", j.Queue, cards)
 			if note := queueBorrowNote(s, j.Queue); note != "" {
@@ -391,6 +443,37 @@ func (a *App) diff(s *snapshot) {
 			meta = fmt.Sprintf("queue=%s · 回收 %d 张卡", j.Queue, cards)
 		}
 		a.events.add(Event{Time: time.Now(), Level: lv, Kind: "podgroup", Subject: j.Name, Message: msg, Meta: meta, Source: "podgroup-diff"})
+	}
+
+	// 卡位落定：落地那一刻注解还没写回（fake-gpu 代理 5s 一轮），事件只能先写节点。
+	// 这里在真值到齐后补一条，把"占的是哪几张卡"补齐。
+	// 为什么不改写上一条：事件是时间线上的历史事实，篡改历史比晚一条更糟；
+	// 而"先给结论、后补细节"正好符合现场排障的阅读顺序。
+	for _, j := range s.Jobs {
+		if j.Orphan || j.PodGroupPhase != "Running" {
+			continue
+		}
+		pgName := j.PodGroup
+		if pgName == "" {
+			pgName = j.Name
+		}
+		pendingKey := "slotpending/" + j.Namespace + "/" + pgName
+		if v, ok := a.events.getState(pendingKey); !ok || v == "" {
+			continue
+		}
+		slots, exact := jobSlotText(s, j)
+		if slots == "" || !exact {
+			continue
+		}
+		a.events.setState(pendingKey, "")
+		a.events.setSlotText("pgphase/"+j.Namespace+"/"+pgName, slots)
+		cards := jobCards(j)
+		meta := fmt.Sprintf("queue=%s · 占用 %d 张卡 · 卡位来自 kubelet PodResources（节点注解 %s）", j.Queue, cards, allocAnnotationKey)
+		a.events.add(Event{
+			Time: time.Now(), Level: "info", Kind: "podgroup", Subject: j.Name,
+			Message: fmt.Sprintf("<b>%s</b> 卡位落定：%s，占用 %d 张卡", j.Name, slots, cards),
+			Meta:    meta, Source: "podgroup-diff",
+		})
 	}
 
 	// 抢占 / 回收也要进时间线，但落点是「PodGroup 被收回」，不是「某个 Pod 被删」。
