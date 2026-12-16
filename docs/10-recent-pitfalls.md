@@ -268,6 +268,60 @@ kubectl -n volcano-system logs deploy/volcano-scheduler --tail=2   # klog 前缀
 
 ---
 
+## 15. TDM 驱逐一定消耗 `backoffLimit`，`podFailurePolicy` 救不了
+
+TDM 越窗后 Pod 被删，Job controller 会记一次失败，`backoffLimit: 0` 直接判 `BackoffLimitExceeded`，作业再也不会回来。想用 `podFailurePolicy` 把这次失败豁免掉——**不行**，实测四组：
+
+| 删除方式 | `podFailurePolicy` | 结果（均 `backoffLimit: 0`） |
+|---|---|---|
+| `kubectl delete pod` | 无 | `failed=1`，`BackoffLimitExceeded` |
+| `kubectl delete pod` | `Ignore` + `onPodConditions DisruptionTarget` | 同样 `failed=1` —— 策略未生效 |
+| Eviction 子资源 | 无 | `failed=1`，4 秒内判死 |
+| Eviction 子资源 | `Ignore` + `onPodConditions DisruptionTarget` | **`failed=0`，12 秒后重建 Pod，Job 存活** |
+
+原因在状态流转：策略只在 Pod 走完 `Failed/Evicted` 时才被评估；`delete` 让对象直接消失，controller 走的是「少了一个 Pod」的记账路径，策略没有出场机会。而 Volcano 走的正是 `delete`：
+
+```go
+// pkg/scheduler/cache/cache.go:245
+// Evict will send delete pod request to api server
+func (de *defaultEvictor) Evict(p *v1.Pod, reason string) error {
+	...
+	de.kubeclient.CoreV1().Pods(p.Namespace).Delete(ctx, p.Name, metav1.DeleteOptions{})
+```
+
+`shuffle → ssn.Evict → SchedulerCache.Evict → defaultEvictor.Evict → Pods.Delete`。要让它走 Eviction 子资源得改 Volcano 源码，且每个 Job 还得自带策略，不值。
+
+**推论**：TDM 场景下「Pod 被驱逐」与「Job 不失败」只能二选一，没有第三条路。
+
+### 本项目的选择：不自动驱逐，跑完为止
+
+不用 `backoffLimit` 换命，而是让 Pod 根本不被选为 victim。`tdm.go:358` 挑 victim 只认一个门槛：
+
+```go
+for _, task := range node.Tasks {
+	if task.Preemptable {            // 唯一条件
+		if task.Status == api.Running { ... }
+```
+
+`Preemptable` 来自 `volcano.sh/preemptable` 注解，**无注解时默认 true**。所以给训练作业加 `volcano.sh/preemptable: "false"`：
+
+- 越窗时不会被 `shuffle` 选中，Pod 继续跑到自己结束
+- 窗口外只是该节点不再接受新 Pod（predicate 仍返回 `current time beyond revocable zone`）
+- 不消耗任何重试额度，作业不会因为切窗被判死
+
+副作用要知道：加了 `false` 之后演示里「驱逐 → Pending → 窗口重开自动恢复」那条链**不会出现**，因为 `victimsFn` 根本挑不到它。要复现那条链，得临时把注解设回 `true`（或去掉）。
+
+### 两个值的含义（若要演示驱逐）
+
+| `backoffLimit` | 行为 |
+|---|---|
+| `0` | 第一次让位就 `BackoffLimitExceeded`，窗口重开也没有 Pod 回来 |
+| `6` | 约一周（每天耗 1 次），`test-tdm.sh` 用的就是它 |
+
+代价是它同时放宽了真实故障的重试上限，原因面板会一直显示「排队中」，看起来像调度问题。所以只适合演示，不适合作为生产默认。
+
+---
+
 ## 更早的死路（省得再走一遍）
 
 - `PodGroup.spec.priority` 不存在，`Job.spec.template` 不可变，`PriorityClass.value` 不可变；
