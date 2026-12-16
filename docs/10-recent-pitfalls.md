@@ -214,6 +214,37 @@ Kueue 会直接从 cohort / 集群空闲卡借，属于正常路径，不是异�
 
 ---
 
+## 13. Volcano TDM：两个「照文档做会静默失效」的坑
+
+**背景**：验证 TDM 时间窗（`scheduler-plugin/tdm/test-tdm.sh`），四段链路 A→B→C 跑通，但前两次都没按预期走。
+
+**坑一：Pod 侧 `volcano.sh/revocable-zone` 只能写 `"*"`。**
+源码 `api.GetPodRevocableZone()` 的分支是「注解存在且值不是 `*` → 返回空串」。所以写
+`volcano.sh/revocable-zone: testrz`（看起来最符合直觉的写法）会被判成空 → predicate 报
+`not allow to dispatch to revocable node`，任务永远上不了 revocable 节点。正确姿势只有两种：只写
+`volcano.sh/preemptable: "true"`（等价于 `*`），或把 revocable-zone 写成 `"*"`。实测日志就是这个现象：
+作业带注解却被拒，且没有任何「值非法」的提示。
+
+**坑二：没有 `shuffle` action 就永远不会驱逐。**
+TDM 只是在 `VictimTasksFn` 里「报候选」，真正执行删除的是 `shuffle` action（
+`actions/shuffle/shuffle.go` 里 `ssn.VictimTasks()` + `ssn.Evict()`）。`preempt` action 只在有
+Pending 作业时才跑，不会因为「窗口到点」去驱逐。我们原 actions 是
+`enqueue, allocate, backfill, preempt, reclaim`，越窗后 Pod 一直 Running、日志里一条驱逐记录都没有；
+补上 `shuffle` 后 30 秒内 Pod 被删、Job 重建、新 Pod Pending。
+
+**坑三（顺带）**：调度器容器是 UTC（宿主 CST，差 8 小时）。窗口按本地时间写，等于整体错窗。
+
+**实测结论（A→B→C 全绿）**：
+- 窗口内：`preemptable` 作业落 `gpu-node-03`（唯一 revocable 节点）
+- 越窗：原 Pod 被删，Job 重建的新 Pod `Pending`，事件原文
+  `0/3 nodes are unavailable: 1 current time beyond revocable zone testrz:06:00-07:00, 2 node(s) didn't match Pod's node affinity/selector`
+- 窗口重开：同一 Pod 自动恢复 `Running`，不需要人工干预
+
+**教训**：这类「能力挂在插件上、执行挂在内置 action 上」的设计，配置只加一半是完全静默的——不报错、
+不告警，只是什么都不发生。验证时必须盯「副作用是否真的出现」，而不是「配置是否被接受」。
+
+---
+
 ## 更早的死路（省得再走一遍）
 
 - `PodGroup.spec.priority` 不存在，`Job.spec.template` 不可变，`PriorityClass.value` 不可变；
