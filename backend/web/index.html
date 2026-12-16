@@ -258,7 +258,7 @@ table{border-collapse:collapse;width:100%}
         <div class="card" style="margin-bottom:14px">
           <div class="card-hd">
             <h3>队列占用</h3>
-            <span class="hint">实心 = 本队列配额内占用 · 斜纹 = 借用其他队列配额</span>
+            <span class="hint">条长 = 配额使用率（满条即配额用尽）· 实心 = 配额内占用 · 斜纹 = 借用其他队列配额</span>
           </div>
           <div class="card-bd">
             <div class="bars" id="overviewBars"></div>
@@ -501,14 +501,14 @@ function stateTag(s){
 
 function renderBars(){
   var el=document.getElementById('overviewBars'), h='';
-  // 轨道宽度一律占满，只有填充比例随数据变 —— 这样 4 行左端对齐、右端齐平，不会一根长一根短。
-  // 刻度取全体队列 max(cap, used)：8/8 画满、4/8 画一半、0/4 只留空轨道；
-  // 超额（借用）时在「本队列配额」处画一条竖线，越过竖线的斜纹段就是借来的部分。
-  var maxScale=1;
-  QUEUES.forEach(function(q){ maxScale=Math.max(maxScale, q.cap||0, q.used||0); });
+  // 一行一条，轨道 100% 等宽；填充按**本队列自己的配额**算比例：
+  //   4/4 和 8/8 都画满、4/8 画一半、0/4 只留空轨道。
+  // 也就是这条图讲的是「谁的配额用掉了多少」（百分比），绝对张数看右侧 8 / 8 张。
+  // 超额借用时以 used 为满格，并在配额处画一条虚线刻度，越过虚线的斜纹段才是借来的。
   QUEUES.forEach(function(q){
-    var cap=q.cap||0, own=Math.min(q.used,cap), borrow=Math.max(q.used-own,0);
-    var wOwn=own/maxScale*100, wBor=borrow/maxScale*100, wCap=cap/maxScale*100;
+    var cap=q.cap||0, used=q.used||0, own=Math.min(used,cap), borrow=Math.max(used-own,0);
+    var denom=Math.max(cap, used, 1);
+    var wOwn=own/denom*100, wBor=borrow/denom*100, wCap=cap/denom*100;
     h+='<div class="bar-row">'
       +'<div class="nm">'+q.name+'</div>'
       +'<div class="bar-wrap">'
@@ -518,7 +518,7 @@ function renderBars(){
         +'</div>'
         +(borrow>0?'<div class="bar-capmark" style="left:'+wCap+'%" title="配额 '+cap+' 张"></div>':'')
       +'</div>'
-      +'<div class="meta">'+q.used+' / '+q.cap+' 张'+(borrow>0?'（借用 '+borrow+'）':'')+'</div>'
+      +'<div class="meta">'+used+' / '+cap+' 张'+(borrow>0?'（借用 '+borrow+'）':'')+'</div>'
     +'</div>';
   });
   el.innerHTML=h;
