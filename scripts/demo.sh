@@ -138,7 +138,7 @@ seg_c() {
 seg_d() {
   banner "D · 借用与回收的完整往返"
   reset_workloads
-  log "第一步：铺满 24 卡（dept-c 借到 6 卡 = capability 上沿，dept-d 0 卡）"
+  log "第一步：铺满 24 卡（dept-c 用满自己的 6 卡配额，dept-d 0 卡）"
   kube apply -f "$ROOT/deploy/demo/06-d-borrow-base.yaml" >/dev/null
   wait_running d-c-borrow 4
   wait_running d-platform 6

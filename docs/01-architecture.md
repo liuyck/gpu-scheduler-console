@@ -6,7 +6,7 @@
 > 2026-12-16 复核修正：节点名与网络标签改按现场（`gpu-node-01/02/03`）；调度器镜像改为自建
 > `v1.12.0-zoneaware2` 且 tiers 内含 `zoneaware`；`borrowingLimit` 相关的"借入硬顶"叙述全部作废
 > （第四版决策已删该字段，以集群上限为准）；任务主体只剩 `batch/v1 Job`（vcjob 采集已删）；
-> TDM 已有实机证据；dept-c 配额修正为 8；原因分类器实际 12 个 code。
+> TDM 已有实机证据；dept-c 配额按现场确认为 6（原稿写 8，Σ=22 而非 24）；原因分类器实际 12 个 code。
 
 ## 1. 目标与边界
 
@@ -70,7 +70,7 @@
 | 准入层 | Kueue `v0.21.1` | CRD **只 served `v1beta2`**，写 `v1beta1` 会 List 失败 |
 | 加速卡 | 24 张假卡 | 无 Docker 构建镜像 → 二进制切 11 片塞 ConfigMap，initContainer 拼接后拉起 |
 | 优先级类 | `gpu-urgent/high/normal/low` | 100000 / 1000 / 500 / 100，PodGroup 与 Pod 都吃 |
-| 队列 | `dept-a/b/c/d`（+ Volcano 自带的 `root` / `default`，控制台不展示） | **配额只有一处**：Kueue `ClusterQueue.nominalQuota`（gpu 8/4/8/4，Σ=24 正好等于集群总卡，**没有平台级余量**）；Volcano `Queue` 只留 `weight` / `reclaimable`，不写 `capability`（它不理解 cohort 借用，会挡死已准入作业） |
+| 队列 | `dept-a/b/c/d`（+ Volcano 自带的 `root` / `default`，控制台不展示） | **配额只有一处**：Kueue `ClusterQueue.nominalQuota`（gpu 8/4/6/4，Σ=22，集群 24 卡，**留 2 卡应急余量**）；Volcano `Queue` 只留 `weight` / `reclaimable`，不写 `capability`（它不理解 cohort 借用，会挡死已准入作业） |
 
 控制台对版本差异的处理是从代码里做**能力探测**，而不是写死：Workload 按 `v1beta2 → v1beta1` 依次
 尝试，`/api/meta` 会把实际命中的 `workloadApiVersion` 回给前端；队列状态读 `status.state`
@@ -84,7 +84,7 @@
 | --- | --- | --- | --- |
 | A | 环境与卡数（3 节点 × 8 = 24 张假卡） | ✅ 实机 | `docs/06` §2；`evidence/live-overview.json` |
 | B | 调度器为 Volcano、任务真跑 | ✅ 实机 | `docs/06` §2、`evidence/live-after-fix.json`（`scheduler.version`） |
-| C | 4 队列配额 8/4/8/4（Σ=24，等于集群总卡，无全局余量），准入由 Kueue `nominalQuota` 把关 | ✅ 实机 | `docs/06` §3；`kubectl get clusterqueue cq-dept-b -o yaml` |
+| C | 4 队列配额 8/4/6/4（Σ=22 < 集群 24 卡，留 2 卡余量），准入由 Kueue `nominalQuota` 把关 | ✅ 实机 | `docs/06` §3；`kubectl get clusterqueue cq-dept-c -o yaml` |
 | D | 借出 → 回收往返（cohort + `reclaimWithinCohort=Any`，**不设 `borrowingLimit`**，借入以集群上限为准） | ✅ 实机（dept-b 借入 4 卡、dept-a 释放后被回收，见 `docs/04` §5.1 第四版结论） | `docs/06` §3 |
 | E | gang 调度 | ✅ 实机 | `docs/06` §3（22/24 后提 4 Pod → `gang`） |
 | F | 亲和性 / 冻结 | ✅ 实机（仅 `nodeSelector` 路径） | `docs/06` §3 |
@@ -196,7 +196,7 @@ Volcano 侧字段的语义（字段名与 `v1beta1.Queue.Status` 对齐）：
 **本项目只用一个数字表达"配额"：Kueue 的 `nominalQuota`（页面上的"配额"列就是它）。** Volcano 允许再设一层
 `spec.guarantee`（保底份额，reclaim 不会把队列压到它以下），但我们不用。理由是保底会和借用叠成两套账：页面要同时解释"配额内 / 保底 / 借来的"三层，
 运维改一个数字还要判断另一个数字的约束，而它带来的收益（队列被回收时的下限）可以用更简单的办法拿到——
-`ΣnominalQuota ≤ 集群总卡数` 保证不超卖（本项目 8/4/8/4 = 24/24，正好顶到边界、没有平台余量），
+`ΣnominalQuota ≤ 集群总卡数` 保证不超卖（本项目 8/4/6/4 = 22/24，留 2 卡应急余量），
 `reclaimable: true` 保证已发出去的卡在 Volcano 侧收得回来，cohort 侧则靠
 `reclaimWithinCohort=Any`（份额一要就回）。**第四版决策已删掉 `borrowingLimit`**：借入以集群上限为准，
 见 `docs/04` §5.1。少一层预算，也少一类"配额 4 保底 2 到底能跑几个"的追问。
@@ -213,7 +213,7 @@ status），而且**只回写 `root`**，叶子队列（`dept-a`…）的 `spec.
 |---|---|---|
 | dept-a 大模型应用部 | 8 | 训练主力 |
 | dept-b 智能计算平台部 | 4 | gang 型任务（feature 流水线） |
-| dept-c 视觉检索部 | 8 | OCR/检索，经常借用 |
+| dept-c 视觉检索部 | 6 | OCR/检索，经常借用 |
 | dept-d 数据平台部 | 4 | 特征/评估，被回收时的受害者或受益者 |
 
 **Volcano 自带的 `default` 队列不用、也不展示。** 准入交给 Kueue 之后，配额只认 `ClusterQueue`，
@@ -234,18 +234,19 @@ Error from server: admission webhook "validatequeue.volcano.sh" denied the reque
 它是 Volcano 的兜底队列（未指定队列的工作负载都会落进去），删不掉也不该删；能做的两件事都做了：
 提交链路不再往它里面投作业，控制台视图不再展示它。
 
-配额之和 = **24**（8+4+8+4），总卡数 24。`ΣnominalQuota = 24 = 总卡数` 是这个设计的地基：部门队列之间
-可以互相借，但**不超卖**——任何时刻四个人加起来最多就是 24 张。代价也很实际：**没有平台级余量**，
-一个部门理论上可以借满整个 cohort（所以"借入封顶"这条曾配过 `borrowingLimit`，第四版已删除，
+配额之和 = **22**（8+4+6+4），总卡数 24。`ΣnominalQuota < 总卡数` 是这个设计的地基：部门队列之间
+可以互相借，但**不超卖**——任何时刻四个人加起来最多就是 22 张，剩下 2 张是应急余量（节点抖动、
+重调度时用得上）。代价是这 2 张在配额视图里不属于任何人，出现"集群有 2 卡空闲、队列却说没额度"时
+要能解释清楚。一个部门理论上可以借满整个 cohort（所以"借入封顶"这条曾配过 `borrowingLimit`，第四版已删除，
 改为以集群上限为准：有空闲就借，不做人均硬顶）。别人要拿回自己的份额仍靠 `reclaimWithinCohort=Any`
 （不看优先级，一要就收）。实测与副作用见 `docs/04` §5.1。
 
-**如果配额之和 > 集群总卡数会怎样**：不会报错，也不会崩溃，只是"许诺过热"——每个队列都以为
-自己最多能到 8 卡，实际只有 24 卡可分，于是先到先得，后到的队列在 `allocated` 达不到自己的配额时
+**如果配额之和 > 集群总卡数会怎样**：不会报错，也不会崩溃，只是"许诺过热"——每个队列都以为自己
+最多能到配额上限，实际只有 24 卡可分，于是先到先得，后到的队列在 `allocated` 达不到自己的配额时
 表现为长时间 Pending。**这时原因不是配额不足，而是集群没有空闲卡**：控制台把它归到 `gang`
 （"整组需求 > 集群空闲"），而**不是**单列一个"集群容量"原因——早期文档曾承诺过这样一个 code，
-实际代码里从未实现，现已按实现校正。实践建议：`ΣnominalQuota ≤ 总卡数`（本项目 24/24，边界值；
-想留应急余量就把总量调到 22 左右）。
+实际代码里从未实现，现已按实现校正。实践建议：`ΣnominalQuota ≤ 总卡数`，并留几卡应急余量
+（本项目 22/24，就是这个取舍；早期是 24/24 顶满，后来把 dept-c 从 8 降到 6）。
 
 **borrowed / lendable 为什么要推导**：Volcano 只暴露 `allocated` 与 `deserved`，没有"借了多少"这个字段。
 控制台的规则是：

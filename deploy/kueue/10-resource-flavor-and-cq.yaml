@@ -119,7 +119,8 @@ spec:
             - name: "memory"
               nominalQuota: 64Gi
 ---
-# dept-c：8 卡（视觉检索部）
+# dept-c：6 卡（视觉检索部）。原先是 8，为了让 Σ=22 留 2 卡应急余量改成 6，
+# 与现场 `kubectl get clusterqueue cq-dept-c` 的读数一致；改这个数字只需 apply 本文件。
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ClusterQueue
 metadata:
@@ -143,7 +144,7 @@ spec:
         - name: gpu-flavor
           resources:
             - name: "nvidia.com/gpu"
-              nominalQuota: 8
+              nominalQuota: 6
             - name: "cpu"
               nominalQuota: 32
             - name: "memory"

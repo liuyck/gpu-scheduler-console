@@ -83,10 +83,10 @@ kubectl --kubeconfig "$KC" -n volcano-system logs deploy/volcano-scheduler --tai
 
 ---
 
-## C · 4 个队列、配额 8/4/8/4、超额只排队 【✅ 实机】
+## C · 4 个队列、配额 8/4/6/4、超额只排队 【✅ 实机】
 
-**实现**：配额的真身在 Kueue（`deploy/kueue/10-resource-flavor-and-cq.yaml` 的 `nominalQuota` 8/4/8/4，
-带 cohort `gpu-cohort`；Σ=24 正好等于集群总卡，不超卖也没有平台余量），Volcano `deploy/queues.yaml`
+**实现**：配额的真身在 Kueue（`deploy/kueue/10-resource-flavor-and-cq.yaml` 的 `nominalQuota` 8/4/6/4，
+带 cohort `gpu-cohort`；Σ=22，集群 24 卡，留 2 卡应急余量，不超卖），Volcano `deploy/queues.yaml`
 只留 `weight` / `reclaimable`（不写 `capability`），落地不设额度闸门
 （`reclaimable: true` + `weight: 1`，没有第二层保底）。基线负载让 dept-a 用满 8 卡，再提交一个 8 卡新作业。
 
