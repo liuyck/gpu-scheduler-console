@@ -271,9 +271,11 @@ REG=172.31.11.166:5000 bash scheduler-plugin/zoneaware/test-h.sh
 每次放置都有一行日志打点（`zoneaware.go:109`）：
 `zoneaware: task gpu-pool/h-soft-az2 placed on node gpu-node-03`。
 
-**边界**：打分只影响"多个满足硬约束的节点之间的选择"。如果任务声明 `az2`，但 az2 节点卡不够或
-predicates 不通过，插件不会违背硬约束去塞——这正是"软约束 vs 硬约束"的区别。
-控制台提交表单已按此拆成两栏：**可用区/网络偏好**（只写注解，走打分）与**可用区硬约束**（写 `nodeSelector`）。
+**边界**：打分只影响"多个满足 predicates 的节点之间的选择"。偏好不存在（如声明 `az9`）不会失败，
+只是所有节点都拿不到加分，最终按默认策略落一个——这正是"软偏好"的含义。
+`h-hard-az2` 那条用例是用手写 YAML 的 `nodeSelector` 做的对照组，验证「硬约束确实能锁区」；
+控制台本身**不再提供硬约束**（`zoneHard` 已删），提交表单只留**网络偏好**一栏，写
+`scheduler.zoneaware.volcano.sh/preferred-network` 注解、走 `zoneaware` 打分。
 
 ---
 

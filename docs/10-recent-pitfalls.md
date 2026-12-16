@@ -180,6 +180,24 @@ if r.LessEqualWithDimension(attr.realCapability, minReq) { ... } else {
 
 ---
 
+## 11. 「超过队列 nominal」不等于「会排队」
+
+**现象**：`dept-a` 显示已准入 8/8 张时，从控制台提交 1 卡作业，接口返回一句「超出部分会停在
+WaitingForQuota 排队（Pod 不创建）」——但十几秒后 Pod 就在 `gpu-node-01` Running 了。
+
+**根因**：这句预警是按「`quotaReserved + need > capability`」算的，而配额语义已经从
+`Any + borrowingLimit` 改成「以集群上限为准」（四个 CQ 都删了 `borrowingLimit`）。超出 nominal 的部分
+Kueue 会直接从 cohort / 集群空闲卡借，属于正常路径，不是异常。预警逻辑停留在旧语义上。
+
+**处理**：预警条件补上「集群空闲卡也不够这次最小可运行集」这一条——只有凑不出才提示，否则静默通过。
+实测 `dept-a` 8/8 时再交 1 卡作业，接口返回 `{"ok":true}` 无 warning，Pod 落 `gpu-node-01` Running；
+`regression_test.go` 里那条断言也跟着改成「需要 40 张 > 集群 24 张才预警」。
+
+**教训**：改配额语义时，所有依赖旧语义的**提示文案和测试断言**都得跟着改。它们不会编译失败，
+却会持续给用户错误预期——这类"只剩文案是错的"的地方最容易被漏掉。
+
+---
+
 ## 更早的死路（省得再走一遍）
 
 - `PodGroup.spec.priority` 不存在，`Job.spec.template` 不可变，`PriorityClass.value` 不可变；

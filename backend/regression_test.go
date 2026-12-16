@@ -29,8 +29,11 @@ func TestSubmitOverQuotaQueuesInsteadOfReject(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// dept-a 的 capability 是 8，这次要 10 Pod × 2 卡 = 20 张，必然超额
-	body := `{"name":"over-quota-probe","namespace":"gpu-pool","queue":"dept-a","replicas":10,"gpuPerPod":2,"minAvailable":10}`
+	// dept-a 的 capability 是 8，这次要 20 Pod × 2 卡 = 40 张。
+	// 光「超过 nominal」已经不足以预警了：配额改成以集群上限为准后，超出部分由 Kueue 从集群空闲卡借，
+	// 实测 8/8 的队列再交 1 卡作业照样立刻 Running。所以预警条件是「集群空闲卡也凑不出这次的最小可运行集」，
+	// 40 张 > 集群 24 张，才会真的排到 WaitingForQuota。
+	body := `{"name":"over-quota-probe","namespace":"gpu-pool","queue":"dept-a","replicas":20,"gpuPerPod":2,"minAvailable":20}`
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/jobs", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -50,7 +53,7 @@ func TestSubmitOverQuotaQueuesInsteadOfReject(t *testing.T) {
 	if warn == "" {
 		t.Fatal("超额提交应当返回非阻塞提示（warning），否则用户不知道为什么一直排队")
 	}
-	if !strings.Contains(warn, "排队") {
+	if !strings.Contains(warn, "WaitingForQuota") {
 		t.Fatalf("提示里要说清楚会排队，实际: %s", warn)
 	}
 	// 作业必须真的创建出来，否则「排队」无从谈起。

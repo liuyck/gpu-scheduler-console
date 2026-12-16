@@ -241,7 +241,7 @@
       + '<dt>优先级</dt><dd class="mono">' + j.prio + '</dd>'
       + '<dt>状态</dt><dd>' + window.stateTag(j.state) + '</dd>'
       + '<dt>绑定节点</dt><dd class="mono">' + esc(j.node || '—') + '</dd>'
-      + '<dt>落点意图</dt><dd>' + esc(placeIntentText(j)) + '</dd>'
+      + '<dt>落点偏好</dt><dd>' + esc(placeIntentText(j)) + '</dd>'
       + '<dt>提交时间</dt><dd class="mono">' + esc(j.time) + '</dd>'
       + '</dl>'
       + '<div class="reason-box"><b>' + esc(j.reasonLabel || '排队 / 调度原因') + '</b>' + esc(j.reason)
@@ -393,13 +393,12 @@
     return out;
   }
 
-  // 任务详情里的「落点意图」：把软偏好和硬约束分开写清楚。
-  // 只写「偏好 az1」而不说清是软的，用户看到作业落在 az2 就会以为调度器坏了。
+  // 任务详情里的「落点偏好」：只有软偏好一种语义（写注解、走打分），
+  // 说清是软的，用户看到作业落在别的网络面/可用区就不会以为调度器坏了。
   function placeIntentText(j) {
     var parts = [];
     if (j.zonePref) parts.push('可用区偏好 ' + j.zonePref + '（软 · 打分）');
     if (j.netPref) parts.push('网络偏好 ' + j.netPref + '（软 · 打分）');
-    if (j.zoneHard) parts.push('可用区硬约束 ' + j.zoneHard + '（nodeSelector）');
     return parts.length ? parts.join(' · ') : '未设（由 Volcano 默认策略选节点）';
   }
 

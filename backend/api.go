@@ -1398,14 +1398,11 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		MinAvailable int64  `json:"minAvailable"`
 		PriorityCls  string `json:"priorityClass"`
 		Image        string `json:"image"`
-		// 可用区/网络在调度上有两套完全不同的语义，必须分开传：
-		//   ZonePreference / NetworkPreference —— 软偏好，只写 Pod 注解，交给 zoneaware 插件打分；
-		//   ZoneHard —— 硬约束，写 nodeSelector，卡不够就一直排队。
-		// Zone 是老字段，保留兼容（按硬约束处理），控制台已经不再发它。
+		// 可用区/网络只是**软偏好**：只写 Pod 注解，交给 zoneaware 插件打分，
+		// 不产生任何 nodeSelector —— 没有硬约束这条路（理由见上文）。
 		Zone              string `json:"zone"`
 		ZonePreference    string `json:"zonePreference"`
 		NetworkPreference string `json:"networkPreference"`
-		ZoneHard          string `json:"zoneHard"`
 		// Duration 是这个模拟任务的执行时长（秒）。容器是 sleep 出来的假负载，
 		// 时长就是「任务跑多久」本身，所以它是业务参数而不是写死的常量：
 		// 演示 gang/排队要短（默认 120 秒，两分钟就该看到 Completed），
@@ -1441,39 +1438,34 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		body.Image = "busybox:1.36"
 	}
 
-	// 可用区 / 网络的三层语义（这是「偏好」与「锁死」的分界线）：
-	//   zonePreference / networkPreference → 只写 Pod 注解，由 zoneaware 插件（AddNodeOrderFn）打分，
-	//     命中区给 70 分、网络给 30 分。节点不够时作业会退到别的区照样跑起来 —— 这才是「偏好」。
-	//   zoneHard → 写 nodeSelector topology.zone，kubelet 级硬约束。命中不上就永远排队，不回落。
-	// 早期只有一个 zone 字段，两件事一起写：候选先被 nodeSelector 砍成一个区，注解那 70 分还没算
-	// 就已经没得选了，插件等于空转（实测：只写注解时 az2 偏好落 az2、写个不存在的 az9 也能调度成功）。
-	zoneHard := strings.ToLower(strings.TrimSpace(body.ZoneHard))
-	if zoneHard == "" {
-		// 兼容老字段：历史调用方把 zone 当「想去的区」，语义最接近硬约束，保持原行为。
-		zoneHard = strings.ToLower(strings.TrimSpace(body.Zone))
-	}
+	// 可用区 / 网络只有**软偏好**一种语义：只写 Pod 注解，由 zoneaware 插件（AddNodeOrderFn）打分，
+	// 可用区命中 70 分、网络命中 30 分；没有节点可放时会退到别的区照样跑起来 —— 这才是「偏好」。
+	//
+	// 这里刻意**不**再提供 nodeSelector 那条硬约束路：
+	//   - 它和打分是两层完全不同的机制，混在一个字段里时，候选先被砍成一个区，
+	//     注解那 70 分还没算就已经没得选，插件等于空转（实测：只写注解时偏好 az2 落 az2、
+	//     写个不存在的 az9 也能调度成功；一加 nodeSelector 就只剩排队）；
+	//   - 作业被硬约束卡住时，页面只能显示「等卡」，很难和「真的没卡」区分，演示和排障都被拖累。
+	// 老字段 zone 继续接受，但语义降级为「可用区软偏好」，不再产生 nodeSelector。
 	zonePref := strings.ToLower(strings.TrimSpace(body.ZonePreference))
+	if zonePref == "" {
+		zonePref = strings.ToLower(strings.TrimSpace(body.Zone))
+	}
 	netPref := strings.ToLower(strings.TrimSpace(body.NetworkPreference))
 	for _, f := range []struct{ name, val string }{
-		{"zoneHard", zoneHard}, {"zonePreference", zonePref}, {"networkPreference", netPref},
+		{"zonePreference", zonePref}, {"networkPreference", netPref},
 	} {
 		if f.val == "" {
 			continue
 		}
-		// 这三个值会原样进 annotation / nodeSelector 的 key 值，必须是合法 DNS label，
-		// 否则 apiserver 会以「invalid label value」拒绝整个 Job，错误还落在创建之后。
+		// 这两个值会原样进注解的 value，必须是合法 DNS label，
+		// 否则 apiserver 会以「invalid label value」拒绝整个 Job，而错误落在创建之后。
 		if !queueNameRe.MatchString(f.val) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{
 				"error": fmt.Sprintf("%s 取值 %q 不是合法的标签值（小写字母 / 数字 / -，如 az1、rdma）", f.name, f.val),
 			})
 			return
 		}
-	}
-	var prefNote string
-	if zoneHard != "" && zonePref != "" && zoneHard != zonePref {
-		// 两个区不一致时硬约束生效、偏好必然拿 0 分：明说一句，别让人以为插件没工作。
-		prefNote = fmt.Sprintf("硬约束已把候选锁在 topology.zone=%s，软偏好 %s 拿不到命中分（该区不在候选里）", zoneHard, zonePref)
-		zonePref = ""
 	}
 	if body.MinAvailable == 0 {
 		body.MinAvailable = body.Replicas
@@ -1564,9 +1556,19 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		if q.Admitted == 0 && reserved == 0 {
 			reserved = q.Allocated
 		}
-		if reserved+need > q.Capability {
-			quotaNote = fmt.Sprintf("队列 %s 已准入 %d/%d 张，本次需要 %d 张：超出部分不会失败，作业会停在 Kueue 的 WaitingForQuota 排队（Pod 不创建），等配额释放或别的队列被回收",
-				q.Name, reserved, q.Capability, need)
+		// 超出本队列 nominal 不等于会排队：配额已改成「以集群上限为准」（无 borrowingLimit），
+		// Kueue 会直接从 cohort / 空闲卡里借。实测 dept-a 显示 8/8 时，再提交 1 卡作业
+		// 照样在十几秒内落到 gpu-node-01 Running。
+		// 所以只有「集群空闲卡也不够这次的最小可运行集」时才预警，否则不吓人。
+		var clusterFree int64
+		for _, n := range s.Nodes {
+			if n.Ready && !n.Unschedulable {
+				clusterFree += n.freeGPU()
+			}
+		}
+		if reserved+need > q.Capability && clusterFree < need {
+			quotaNote = fmt.Sprintf("队列 %s 已准入 %d/%d 张（超出部分从集群空闲卡借），本次需要 %d 张，但集群空闲只剩 %d 张：作业会停在 WaitingForQuota / 等空闲卡（Pod 不创建），直到别的作业释放",
+				q.Name, reserved, q.Capability, need, clusterFree)
 		}
 	}
 	if _, exists := findJob(s, body.Namespace, body.Name); exists {
@@ -1594,17 +1596,15 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	podLabels := map[string]interface{}{
 		"scheduling.volcano.sh/group-name": body.Name,
 	}
-	var nodeSelector map[string]interface{}
-	// 硬约束单独一条路：只有用户明确选了「硬约束」才写 nodeSelector。
-	if zoneHard != "" {
-		nodeSelector = map[string]interface{}{"topology.zone": zoneHard}
-	}
 
 	// minResources = 整组最小资源需求（minAvailable × 单 Pod 请求）。
-	// gang 插件用它判断「这组到底要多少」，与 minMember 一起构成「要么一起放、要么都不放」的条件。
-	minRes := map[string]interface{}{
-		gpuResource: fmt.Sprintf("%d", body.MinAvailable*body.GPUPerPod),
-	}
+	// 这里**只写 cpu / memory，不写 nvidia.com/gpu**：
+	// Volcano 的 overcommit / proportion 会把 minResources 当成「入队要占的额度」，
+	// 跟队列按 weight 分到的份额比。dept-a 已分配 8 卡、份额约 6 卡时，
+	// 任何带 GPU 的 minResources 新作业都会被判 `queue resource quota insufficient`，
+	// 表现是「Kueue 说已准入、Pod 也建了，就是不落地」（详见 docs/09 §29）。
+	// 配额只由 Kueue 一处裁决；gang 的整组语义靠 minMember，节点级 GPU 靠 task 的 requests。
+	minRes := map[string]interface{}{}
 	if q, err := scaledQuantity(body.CPU, body.MinAvailable); err == nil {
 		minRes["cpu"] = q
 	}
@@ -1681,7 +1681,7 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 					// 不进模板的话每个作业的 Workload.spec.priority 都是 0，
 					// 「置顶」在同优先级里根本没有可比较的差异。
 					"priorityClassName": body.PriorityCls,
-					"nodeSelector":      nodeSelector,
+					// 落点偏好只走注解（zoneaware 打分），Pod 模板上不写 nodeSelector。
 					"containers": []interface{}{map[string]interface{}{
 						"name":  "worker",
 						"image": body.Image,
@@ -1707,7 +1707,7 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		delete(job["spec"].(map[string]interface{})["template"].(map[string]interface{})["spec"].(map[string]interface{}), "priorityClassName")
 		delete(pg["spec"].(map[string]interface{}), "priorityClassName")
 	}
-	// 把三层语义落到 Job 注解上：kubectl describe 就能分清这个作业是「偏好」还是「锁区」，
+	// 落点偏好也记到 Job 注解上：kubectl describe 就能看到这个作业当初要的是哪个区/哪种网络，
 	// 不用去翻提交时填了什么。
 	jobAnn := job["metadata"].(map[string]interface{})["annotations"].(map[string]interface{})
 	if zonePref != "" {
@@ -1715,9 +1715,6 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if netPref != "" {
 		jobAnn["console.network-preference"] = netPref
-	}
-	if zoneHard != "" {
-		jobAnn["console.zone-hard"] = zoneHard
 	}
 	jobObj, err := a.cluster.dyn.Resource(gvrBatchJob).Namespace(body.Namespace).
 		Create(ctx, &unstructured.Unstructured{Object: job}, metav1.CreateOptions{})
@@ -1749,18 +1746,11 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	if netPref != "" {
 		placeNote += "，网络偏好 " + netPref + "（软，打分）"
 	}
-	if zoneHard != "" {
-		placeNote += "，可用区硬约束 " + zoneHard + "（nodeSelector）"
-	}
 	submitDetail := fmt.Sprintf("提交作业 %s：队列 %s，%d Pod × %d 卡（minAvailable=%d，%s，执行 %d 秒%s）",
 		body.Name, body.Queue, body.Replicas, body.GPUPerPod, body.MinAvailable, priorityLabel(body.PriorityCls), body.Duration, placeNote)
 	submitResult := "ok"
 	var submitNotes []string
 	submitNotes = append(submitNotes, "作业以 suspend 状态交给 Kueue "+lqName(body.Queue)+" 排队准入")
-	if prefNote != "" {
-		submitResult = "warn"
-		submitNotes = append(submitNotes, prefNote)
-	}
 	if quotaNote != "" {
 		submitResult = "warn"
 		submitNotes = append(submitNotes, "已超出队列配额："+quotaNote)

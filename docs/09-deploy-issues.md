@@ -623,16 +623,19 @@ if r.LessEqualWithDimension(attr.realCapability, minReq) { ... } else {
 这跟之前那条「Volcano 报 `resource in cluster is overused` 但实测有空卡」是同一类问题：
 **Volcano 侧还有一层自己的额度判断（overcommit / proportion），和 Kueue 的配额打架**。
 
-**影响面**：控制台提交的作业都会写 `minResources`（含 `nvidia.com/gpu: minAvailable × gpuPerPod`）。
-只要某个队列的已分配量超过它的 weight 份额（现在 dept-a 长期如此），该队列新提交的作业就会卡在这一层，
-而 Kueue 侧显示「已准入」，两边说法矛盾。
+**影响面**：改前控制台提交的作业都会写 `minResources`（含 `nvidia.com/gpu: minAvailable × gpuPerPod`）。
+只要某个队列的已分配量超过它的 weight 份额（dept-a 长期如此），该队列新提交的作业就会卡在这一层，
+而 Kueue 侧显示「已准入」，两边说法矛盾。改后此路径消失。
 
-**待定解法**（需要决策，本次未改）：
+**已采用解法（2026-12-16 落地，方案 1）**：控制台不再往 `minResources` 写 GPU 项，只留 `cpu: 100m` /
+`memory: 64Mi` —— gang 语义由 `minMember` 负责，节点级 GPU 由 task requests 保证；配额只由 Kueue 一处决定。
 
-1. 控制台不再往 `minResources` 写 GPU 项（保留 cpu/memory）—— gang 语义由 `minMember` 负责，
-   节点级 GPU 由 task requests 保证；这是最小改动，也是「配额只由 Kueue 一处决定」的自然延伸。
-2. 调大四个 Volcano `Queue.weight` 或让比例检查失效——治标，且权重本来只用于 sorting。
-3. 把 `proportion` 从 tiers 里摘掉——会同时失去 queue 排序与 `Overused` 判断，副作用更大。
+**实测复核**：部署后提交 1 卡 + `networkPreference=rdma` 的作业，PodGroup `spec.minResources` 为
+`{"cpu":"100m","memory":"64Mi"}`，10 秒内 `Running` 于 `gpu-node-01`（rdma 节点），PodGroup 无
+`queue resource quota insufficient`；此前同样参数会被这条 `proportion` 判据挡死。
+
+另有两个候选方案（当时评估，未采用）：调大四个 Volcano `Queue.weight`（治标，权重本来只用于 sorting）；
+把 `proportion` 从 tiers 里摘掉（会同时失去 queue 排序与 `Overused` 判断，副作用更大）。
 
 **结论**：`minResources` 在 Volcano 里不只是「gang 最小资源」，还是 overcommit/proportion 的**入队额度凭证**；
 在 Kueue 管配额的前提下，它的 GPU 项等于给配额加了个第二判官。
