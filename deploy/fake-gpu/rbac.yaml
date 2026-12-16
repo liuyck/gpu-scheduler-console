@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fake-gpu-plugin
+  namespace: kube-system
+---
+# 只读分配账本 + 写一个节点注解：够用就好，不要给 nodes 的整权限。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fake-gpu-plugin
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: fake-gpu-plugin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: fake-gpu-plugin
+subjects:
+  - kind: ServiceAccount
+    name: fake-gpu-plugin
+    namespace: kube-system

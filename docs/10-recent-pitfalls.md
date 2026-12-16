@@ -336,3 +336,27 @@ for _, task := range node.Tasks {
 - Volcano 的 `preempt` 在 v1.12 没有优先级门槛，抢占完全靠 Kueue 准入与优先级；
 - 事件面板别把节点/ Pod / Job 事件混进来：调度事件只围绕 **PodGroup**（相位变化、gang 结论、被抢占回收），
   操作记录走日志（`/api/audit`）。
+
+---
+
+## 卡位要显示"第几张卡"（2026-12-16）
+
+**目的**：卡位图原来按请求数顺序占位，物理卡号是猜的。改成读 kubelet 的 PodResources 账本。
+
+- 分配事实只在 kubelet 手里：device plugin 的 `Allocate()` **收不到 Pod 身份**，Pod spec 也不可变，
+  所以"哪个 Pod 拿了哪几个 deviceID"只能问 kubelet，官方出口是 `/var/lib/kubelet/pod-resources/kubelet.sock`
+  的 `List()`（不要解析 `kubelet_internal_checkpoint`，那是内部格式）。
+- 做法：`fake-gpu` DaemonSet 里加一个 5s 只读循环 → merge patch 节点注解 `gpu-pool.fake/alloc` →
+  控制台按 deviceID 尾号落位，注解缺失就降级顺序填充。
+
+三个当场踩到的坑：
+
+1. **Windows 上 `go build` 出来的文件没有执行位**，`COPY` 进 scratch 镜像后容器报
+   `exec: "/fake-gpu": permission denied`。构建前 `chmod +x`（或 Dockerfile 里显式 `--chmod=755`）。
+2. **同 tag 覆盖推送 + `imagePullPolicy: IfNotPresent`**：node-01/02 拉到新层，node-03 继续用旧 digest，
+   表现为"两个节点正常、一个节点起不来"。本地 registry 场景直接 `Always`，或用不可变 tag。
+3. **写节点注解需要权限**：DaemonSet 原来用 default SA，patch nodes 直接 403；补
+   `deploy/fake-gpu/rbac.yaml`（nodes 的 get/list/patch）并给 Pod 指定 `serviceAccountName`。
+   另外 `NODE_NAME` 必须用 downward API 从 `spec.nodeName` 取——容器 hostname 是 Pod 名，写注解会 404。
+
+还有一个认知点：devicID 不连续是**正常的**，kubelet 给的往往是 05/06 而不是 00/01；别把它当 bug 去"修"。

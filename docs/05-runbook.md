@@ -94,6 +94,16 @@ Windows 也行，是新环境「先确认代码没问题」的第一道关口。
 
   机型为什么放注解：label 的 value 只能是字母数字和 `-_.`，「Ascend 910B 64G」带空格写不进去，
   所以 `gpu-console/model` 注解是**展示名**（优先级最高），label 只是兜底。
+- **卡位图全是 #1 开始连续亮**：说明节点注解 `gpu-pool.fake/alloc` 没写进来，控制台退回"按请求数顺序填充"。
+  正常现象是卡位经常从中间开始亮、且不连续（那就是真实 deviceID）。排查顺序：
+
+  ```bash
+  kubectl get node gpu-node-01 -o jsonpath='{.metadata.annotations.gpu-pool\.fake/alloc}'
+  kubectl -n kube-system logs ds/fake-gpu-plugin --tail=20   # 看 "allocations -> node/..." 或报错
+  kubectl get clusterrole fake-gpu-plugin -o yaml            # 需要 nodes 的 get/list/patch
+  ```
+  常见原因：`serviceAccountName` 漏了（默认 SA 没有 patch 权限）、节点上没有 `/var/lib/kubelet/pod-resources`、
+  或者 agent 没拿到 `NODE_NAME`（此时进程只做 device plugin，不写注解，日志里没有 `allocations ->` 行）。
 - **换主机名后的幽灵节点**：Node 名字不可改，重新注册就是新建对象，旧对象会以 `NotReady`
   留在集群里、`capacity` 里的卡还在，控制台会把它从卡池剔除并告警；确认上面没有业务后
   `kubectl delete node <旧名字>` 清掉。

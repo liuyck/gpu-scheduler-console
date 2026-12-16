@@ -367,6 +367,39 @@ func (a *App) recentPreempt(name string) bool {
 	return false
 }
 
+// allocAnnotationKey 是 fake-gpu 代理（DaemonSet）写回节点的注解：
+// {"<ns>/<pod>": ["fake-gpu-03","fake-gpu-05"]}，数据来自 kubelet 的 PodResources API。
+// 它不参与调度，只用来把「卡位图」画准——谁占的是第几张卡，不再靠猜。
+const allocAnnotationKey = "gpu-pool.fake/alloc"
+
+// parseAllocAnnotation 把节点注解解析成「卡位序号 → Pod」。
+// 解析失败一律返回空 map：注解是展示用的旁证，坏了不能影响页面主数据。
+func parseAllocAnnotation(raw string) map[int]string {
+	out := map[int]string{}
+	if raw == "" {
+		return out
+	}
+	var m map[string][]string
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return out
+	}
+	for pod, ids := range m {
+		for _, id := range ids {
+			// deviceID 形如 fake-gpu-03，取尾号当卡位（0 基）
+			i := strings.LastIndexByte(id, '-')
+			if i < 0 || i == len(id)-1 {
+				continue
+			}
+			n, err := strconv.Atoi(id[i+1:])
+			if err != nil {
+				continue
+			}
+			out[n] = pod
+		}
+	}
+	return out
+}
+
 func (a *App) nodeViews(s *snapshot) []apiNode {
 	var out []apiNode
 	for _, n := range s.Nodes {
@@ -376,24 +409,48 @@ func (a *App) nodeViews(s *snapshot) []apiNode {
 			RevocableZone: n.RevocableZone, Taints: n.Taints, Labels: n.Labels,
 			Annotations: n.Annotations,
 		}
-		// 卡位分配：k8s 不暴露「具体用了第几张卡」，这里按 Pod 的请求数量顺序占位，
-		// 语义是「逻辑卡位占用」，不是物理 GPU index（见 docs/02）。
-		filled := int64(0)
+		// 卡位分配：
+		//   1) 节点注解里带着 kubelet 认账的真实 deviceID → 按 deviceID 落位（可能不连续，
+		//      这正是真实集群的样子：逻辑卡位 ≠ 物理 index）；
+		//   2) 注解缺失或某个 Pod 还没进账（agent 5s 一轮，存在秒级滞后）→ 退回按 Pod
+		//      请求数顺序占位，保证页面不出现「明明有 Pod 在跑、卡位却全空」。
+		alloc := parseAllocAnnotation(n.Annotations[allocAnnotationKey])
+		total := int(n.GPU)
+		used := make([]string, total)
+		covered := make(map[string]bool, len(alloc))
+		for idx, pod := range alloc {
+			if idx < 0 || idx >= total {
+				continue
+			}
+			used[idx] = pod
+			covered[pod] = true
+		}
 		for _, p := range s.Pods {
 			if p.Node != n.Name || p.GPU <= 0 {
 				continue
 			}
-			for k := int64(0); k < p.GPU && filled < n.GPU; k++ {
-				v.Slots = append(v.Slots, apiSlot{Index: int(filled + 1), State: "used", Pod: p.Namespace + "/" + p.Name})
-				filled++
+			key := p.Namespace + "/" + p.Name
+			if covered[key] {
+				continue
 			}
+			placed := int64(0)
+			for idx := 0; idx < total && placed < p.GPU; idx++ {
+				if used[idx] != "" {
+					continue
+				}
+				used[idx] = key
+				placed++
+			}
+			covered[key] = true
 		}
-		for ; filled < n.GPU; filled++ {
-			st := "free"
-			if !n.Ready {
-				st = "fault"
+		for idx := 0; idx < total; idx++ {
+			sl := apiSlot{Index: idx + 1, State: "free"}
+			if used[idx] != "" {
+				sl.State, sl.Pod = "used", used[idx]
+			} else if !n.Ready {
+				sl.State = "fault"
 			}
-			v.Slots = append(v.Slots, apiSlot{Index: int(filled + 1), State: st})
+			v.Slots = append(v.Slots, sl)
 		}
 		out = append(out, v)
 	}

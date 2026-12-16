@@ -53,7 +53,12 @@ kube -n volcano-system logs deploy/volcano-scheduler --tail=20 2>/dev/null | gre
   || warn "日志里暂时没抓到 zoneaware 字样，稍后可复查：kubectl -n volcano-system logs deploy/volcano-scheduler | grep zoneaware"
 
 log "6/9 安装假 GPU device plugin 并等节点上报 8 张卡"
+# 清单里的镜像地址是云上 registry（172.31.11.166:5000）用的；kind 里换成刚 load 进去的本地镜像。
+kube apply -f "$ROOT/deploy/fake-gpu/rbac.yaml" >/dev/null
 kube apply -f "$ROOT/deploy/fake-gpu/daemonset.yaml" >/dev/null
+kube -n kube-system set image ds/fake-gpu-plugin fake-gpu=gpu-console/fake-gpu:dev >/dev/null
+kube -n kube-system patch ds fake-gpu-plugin --type=merge \
+  -p '{"spec":{"template":{"spec":{"containers":[{"name":"fake-gpu","imagePullPolicy":"IfNotPresent"}]}}}}' >/dev/null
 kube -n kube-system rollout status ds/fake-gpu-plugin --timeout=180s >/dev/null
 kube_wait "3 台 worker 上报 nvidia.com/gpu=8" 240 gpu_ready
 ok "集群总卡数：$(kube get nodes -o jsonpath='{range .items[*]}{.status.allocatable.nvidia\.com/gpu}{"+"}{end}' 2>/dev/null | tr -d '+')"

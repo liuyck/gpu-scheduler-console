@@ -184,3 +184,43 @@ func mustClusterWithPriorityClasses(t *testing.T) *cluster {
 	}
 	return cl
 }
+
+// 卡位图必须按节点注解里的真实 deviceID 落位：注解说 fake-gpu-05，就得画在第 6 格，
+// 不能按「按顺序占位」蒙一个第 1 格。注解缺失时才退回顺序填充（降级但不能空白）。
+func TestSlotsFollowAllocationAnnotation(t *testing.T) {
+	app := &App{}
+	s := &snapshot{
+		Nodes: []nodeInfo{{
+			Name: "gpu-node-01", GPU: 8, Ready: true,
+			Annotations: map[string]string{
+				allocAnnotationKey: `{"gpu-pool/a":["fake-gpu-05"],"gpu-pool/b":["fake-gpu-00","fake-gpu-07"]}`,
+			},
+		}, {
+			Name: "gpu-node-02", GPU: 8, Ready: true, // 没有注解 → 降级顺序填充
+		}},
+		Pods: []podSnapshot{
+			{Name: "a", Namespace: "gpu-pool", Node: "gpu-node-01", GPU: 1},
+			{Name: "b", Namespace: "gpu-pool", Node: "gpu-node-01", GPU: 2},
+			{Name: "c", Namespace: "gpu-pool", Node: "gpu-node-02", GPU: 2},
+		},
+	}
+	views := app.nodeViews(s)
+	if len(views) != 2 {
+		t.Fatalf("节点数 %d", len(views))
+	}
+	n1 := views[0]
+	if len(n1.Slots) != 8 {
+		t.Fatalf("卡位数 %d", len(n1.Slots))
+	}
+	for idx, want := range map[int]string{0: "gpu-pool/b", 5: "gpu-pool/a", 7: "gpu-pool/b"} {
+		if n1.Slots[idx].State != "used" || n1.Slots[idx].Pod != want {
+			t.Fatalf("第 %d 格应为 used/%s，实际 %s/%s", idx+1, want, n1.Slots[idx].State, n1.Slots[idx].Pod)
+		}
+	}
+	if n1.Slots[1].State != "free" {
+		t.Fatalf("第 2 格应空着，实际 %s（说明又在按顺序填充）", n1.Slots[1].State)
+	}
+	if n2 := views[1]; n2.Slots[0].State != "used" || n2.Slots[1].State != "used" || n2.Slots[2].State != "free" {
+		t.Fatalf("注解缺失时应顺序填充前 2 格，实际 %v", n2.Slots[:3])
+	}
+}

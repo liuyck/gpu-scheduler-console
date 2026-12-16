@@ -50,7 +50,8 @@ backend/                    Go 后端（单二进制，内嵌前端）
   web/live.js               数据层：轮询 /api/web → 覆盖原型数组 → 调原型 render* 重画
 deploy/
   kind/cluster.yaml         1 control-plane + 3 worker，打 topology.zone / network.class 标签
-  fake-gpu/                 假加速卡 device plugin（DaemonSet，每节点 8 个 nvidia.com/gpu）
+  fake-gpu/                 假加速卡 device plugin（DaemonSet，每节点 8 个 nvidia.com/gpu），
+                            同时把 kubelet PodResources 的分配账本写成节点注解 gpu-pool.fake/alloc
   volcano/                  scheduler 配置（含 zoneaware + tdm）+ PriorityClass
   kueue/                    ResourceFlavor / 4 个 ClusterQueue（配额真身）/ 4 个 LocalQueue / 演示作业
   queues.yaml               4 个 Volcano 部门队列（只留 weight/reclaimable，配额只在 Kueue）
@@ -211,6 +212,8 @@ pwsh -File deploy/server/deploy-to-server.ps1 -Server 180.184.175.138 -Key C:\Us
 - **控制台打开是空白/接口 503**：`.run/console.log` 看后端有没有拿到快照；`kubectl get nodes` 是否可用。
 - **节点没有 nvidia.com/gpu**：`kubectl -n kube-system logs ds/fake-gpu-plugin`，确认挂了
   `/var/lib/kubelet/device-plugins` 且 kubelet 未开启 `DevicePlugins=false`。
+- **卡位从 #1 连续亮**：节点注解 `gpu-pool.fake/alloc` 没写进来（缺 RBAC、缺 `NODE_NAME`、
+  没挂 `/var/lib/kubelet/pod-resources`），控制台退回顺序填充；排查见 `docs/05`。
 - **调度器起不来说 plugin not found**：用了官方 scheduler 镜像。必须 `make plugin` 后用
   `gpu-console/volcano-scheduler:v1.12.0-zoneaware` 覆盖 deployment 镜像（`up.sh` 会自动做）。
 - 更多见 `docs/05-runbook.md`。

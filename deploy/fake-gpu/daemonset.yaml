@@ -16,17 +16,28 @@ spec:
       labels:
         app: fake-gpu-plugin
     spec:
+      serviceAccountName: fake-gpu-plugin
       priorityClassName: system-node-critical
       tolerations:
         - operator: Exists
           effect: NoSchedule
       containers:
         - name: fake-gpu
-          image: gpu-console/fake-gpu:dev
-          imagePullPolicy: IfNotPresent
+          image: 172.31.11.166:5000/gpu-console/fake-gpu:v2
+          # 用 Always：镜像地址是本地 registry，拉取成本可忽略，而 IfNotPresent 会在
+          # 「同名 tag 覆盖推送」时让部分节点继续跑旧层（本轮就踩了一次：node-03 拉到
+          # 旧 digest，二进制没有执行位，报 exec: /fake-gpu: permission denied）。
+          imagePullPolicy: Always
           args:
             - --resource=nvidia.com/gpu
             - --count=8
+            - --watch-alloc=true
+          env:
+            # 写节点注解要知道自己是谁；hostname 等于 Pod 名，不能用。
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -40,7 +51,14 @@ spec:
           volumeMounts:
             - name: device-plugin
               mountPath: /var/lib/kubelet/device-plugins
+            # PodResources 是 kubelet 唯一的「分配账本」出口，只读挂进来即可。
+            - name: pod-resources
+              mountPath: /var/lib/kubelet/pod-resources
+              readOnly: true
       volumes:
         - name: device-plugin
           hostPath:
             path: /var/lib/kubelet/device-plugins
+        - name: pod-resources
+          hostPath:
+            path: /var/lib/kubelet/pod-resources

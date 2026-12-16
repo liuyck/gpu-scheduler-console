@@ -23,8 +23,9 @@
 - **`fault`（单卡故障）K8s 默认不建模**。K8s 只知道节点 `Ready/NotReady`；单张加速卡故障要靠
   GPU 健康检查插件上报自定义资源或 node condition。控制台的 `fault` 只在 `Node.Ready == False` 时把
   未使用槽位标成故障色，含义是"节点不可用"，不是"第 8 张卡坏了"。
-- 另外"卡位序号"本身也是虚构的：K8s 只知道剩余卡数，不知道用了第几号卡。控制台按 Pod 请求数量顺序填充，
-  并明确标注"逻辑序号，非物理 GPU index"。
+- 卡位序号**不再是虚构的**：kubelet 的 PodResources API 会如实返回"这个 Pod 拿到哪几个 deviceID"，
+  `fake-gpu` DaemonSet 每 5s 把结果写进节点注解 `gpu-pool.fake/alloc`，控制台按 deviceID 落位，
+  因此卡位可能不连续（真实集群本来就不保证从 #1 开始）。注解缺失时才退回"按请求数顺序填充"。
 
 ## 3. 事件文案里的技术错误
 
@@ -103,7 +104,7 @@
 | 任务页 置顶 / 驱逐 | 真写 API | `live.js` 接管 → `/priority`、`/evict` | patch PodGroup + 删 Pod | `03` G 段（含一次真实抢占）；置顶后弹回缺口/可抢占/可回收卡数 |
 | 任务页 状态筛选 | 全部状态可筛 | `live.js` 按真实数据补齐 `#fState` 选项 | Running/Pending/Preempted/Completed/Failed/Aborted | 原型只写死前三种（`01` §6.3） |
 | 节点页 卡位图例 | 原型有 4 态 | 运行时隐藏「预留（gang 待满足）」 | Pod 绑定结果 | `07` P2-5；K8s 没有 `reserved` 卡位状态，留着就是编状态 |
-| 事件「绑定至 gpu-node-01 卡位 #7」 | 可追溯到具体卡位 | 逻辑序号 | Pod 绑定 + 顺序占位 | 序号是**逻辑**序号，界面已标注 |
+| 事件「绑定至 gpu-node-01 卡位 #7」 | 可追溯到具体卡位 | 按节点注解 `gpu-pool.fake/alloc` 落位 | kubelet PodResources 的 deviceID | 卡位 = deviceID 尾号，可能不连续（`01` §8） |
 | 事件页 导出 JSON | 原型有按钮 | `live.js` 接管 → `exportEvents()` | 前端已拉取的 `EVENTS` 数组 | 导出 `{t, level, message, meta}`；不脱敏（含 namespace / Pod 名），可用于复盘与贴给评审 |
 | 事件页 来源区分 | 能看出是谁说的 | 每条 `meta` 尾部「来源 X」 | `podgroup-diff` / `k8s-event`（仅 PodGroup）/ `volcano-condition` / `kueue-condition`（事件只围绕 PodGroup；`kueue-status`、`console-action` 与 Job/Pod 事件均已移除，见 `01` §7） | `01` §7；合并多条时标「合并 N 条」 |
 
@@ -113,8 +114,9 @@
   占用条上这一段画斜纹。不能用 `allocated − deserved` 算：v1.12 的 proportion 只回写 `root` 的 `spec.deserved`，
   叶子队列常年为空，拿任何"份额"字段兜底都会把"配额内正常占用"误报成借用（`dept-a` 用 4/8 也会显示借用 4）。
   Volcano 不记录"从哪个队列借的"，所以只能推导、不能当事实。
-- **"卡位 #N"**：K8s 没有物理 GPU index 的语义，序号由"按 Pod 名排序后顺序占位"生成，只用于人读，
-  不能拿去和 `nvidia-smi` 的 GPU 编号对照。
+- **"卡位 #N"**：来源于节点注解 `gpu-pool.fake/alloc`（由 `fake-gpu` 读 kubelet PodResources 写入），
+  即 kubelet 真实分配的 deviceID 尾号，可以和 `kubectl describe pod` 里的设备占用对照；
+  注解缺失时才退回"按请求数顺序占位"，那种情况下的序号只能人读，不能当物理 index。
 
 ## 7. 结论：控制台的三条铁律
 
