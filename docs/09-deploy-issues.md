@@ -150,8 +150,12 @@ proportion / nodeorder`，**没有 `zoneaware`**。
 kind，构建链路缺环。README §5 已如实说明模块 H 只有设计层面证据。
 
 **待办** → **已于 2026-12-14 11:15 完成**：镜像 `v1.12.0-zoneaware2` 已推到内网仓库并上线，插件加载、
-权重 70/30 解析正确、az1/az2 偏好作业分别落 `k3s-server`/`work02`，验证记录见 `08` §11。
-执行中新踩了 #24~#27 四个坑。
+权重 70/30 解析正确（当时在 kind 集群上 az1/az2 偏好作业分别落 `k3s-server`/`work02`，执行中新踩了 #24~#27 四个坑）。
+
+**2026-12-16 在三节点真集群复核**（`gpu-node-01/02=az1·rdma`、`gpu-node-03=az2·tcp`）：
+`scheduler-plugin/zoneaware/test-h.sh` 四用例全过 —— 软偏好 az2 → `gpu-node-03`；偏好 `az9`（不存在的区）
+照样调度成功（证明 `AddNodeOrderFn` 只打分、不过滤）；偏好 rdma → 落 rdma 节点；`nodeSelector` 硬约束 az2 → `gpu-node-03`。
+日志每例一行 `zoneaware: task <ns>/<pod> placed on node <node>`（`zoneaware.go:109`）。
 
 **结论**：控制台侧已能展示 `topology.zone` 打分所需的所有标签，插件补上即可闭环。
 （现已闭环，见本条待办说明。）
@@ -577,3 +581,58 @@ job updates may not change fields other than `minAvailable`, `tasks[*].replicas 
 **结论**：Volcano Job 的可变字段被严格限制，测试脚本要先 delete 再 create，不要靠 apply 覆盖。
 另外 `minAvailable: 1` 时单个 Pod 能先跑起来，便于观察落点；设成 replicas 数量会变成 gang，
 一个卡不够就整组 Pending，反而不利于验证。
+
+---
+
+## 29. ⚠️ PodGroup 的 `minResources` 里带 GPU，会被 Volcano 的 proportion 判「队列额度不足」
+
+**现象**：集群空闲 16 张卡、1 卡作业却永远 Pending，PodGroup 事件只有一句
+`Normal Unschedulable volcano queue resource quota insufficient`，条件里写
+`1/1 tasks in gang unschedulable: pod group is not ready, 1 Pending, 1 minAvailable; Pending: 1 Unschedulable`（`NotEnoughResources`）。
+调度器日志里这个作业连 `Try to allocate resource to N tasks of Job` 都没有 —— 它根本没进入 allocate 阶段。
+页面侧表现为「Kueue 已准入、Pod 已创建，但就是不落地」，很容易被误读成「节点卡不够」。
+
+**二分定位**（同一批探针，只有 PodGroup 不同）：
+
+| 探针 | PodGroup `minResources` | 结果 |
+|---|---|---|
+| `iso-a` | 不写 | Running |
+| `iso-d` | 只有 `cpu: 100m, memory: 64Mi` | Running |
+| `iso-c` | 只有 `nvidia.com/gpu: "1"` | Pending（`queue resource quota insufficient`）|
+| `iso-b` | cpu + memory + gpu | Pending |
+| `iso-e` | `nvidia.com/gpu: "1000m"` | Pending（与数量写法无关）|
+
+**根因**：`pkg/scheduler/plugins/proportion/proportion.go` 的 `JobEnqueueable`：
+
+```go
+if job.PodGroup.Spec.MinResources == nil { return util.Permit }   // 没写 minResources 直接放行
+minReq := job.GetMinResources()
+r := minReq.Clone().Add(attr.allocated).Add(attr.inqueue).Sub(attr.elastic)
+if r.LessEqualWithDimension(attr.realCapability, minReq) { ... } else {
+    ssn.RecordPodGroupEvent(..., "queue resource quota insufficient")   // 就是这条事件
+    return util.Reject
+}
+```
+
+`attr.realCapability` 是队列按 `weight` 从集群总量里分到的份额：四个部门队列 `weight` 都是 1，
+24 卡 ÷ 4 ≈ 6 卡/队列。`dept-a` 当时已分配 8 卡 —— **已经超过自己的份额**，于是任何带
+`nvidia.com/gpu` 的 `minResources` 新作业（1 卡）都会被判 `8 + 1 > 6` 拒绝；而没写 `minResources` 的作业
+走上面那个 `return util.Permit` 短路，完全绕过检查，所以能落地。CPU / memory 那一维份额足够大（32 核/4 = 8 核），
+所以只写 cpu/memory 的 `iso-d` 也正常。
+
+这跟之前那条「Volcano 报 `resource in cluster is overused` 但实测有空卡」是同一类问题：
+**Volcano 侧还有一层自己的额度判断（overcommit / proportion），和 Kueue 的配额打架**。
+
+**影响面**：控制台提交的作业都会写 `minResources`（含 `nvidia.com/gpu: minAvailable × gpuPerPod`）。
+只要某个队列的已分配量超过它的 weight 份额（现在 dept-a 长期如此），该队列新提交的作业就会卡在这一层，
+而 Kueue 侧显示「已准入」，两边说法矛盾。
+
+**待定解法**（需要决策，本次未改）：
+
+1. 控制台不再往 `minResources` 写 GPU 项（保留 cpu/memory）—— gang 语义由 `minMember` 负责，
+   节点级 GPU 由 task requests 保证；这是最小改动，也是「配额只由 Kueue 一处决定」的自然延伸。
+2. 调大四个 Volcano `Queue.weight` 或让比例检查失效——治标，且权重本来只用于 sorting。
+3. 把 `proportion` 从 tiers 里摘掉——会同时失去 queue 排序与 `Overused` 判断，副作用更大。
+
+**结论**：`minResources` 在 Volcano 里不只是「gang 最小资源」，还是 overcommit/proportion 的**入队额度凭证**；
+在 Kueue 管配额的前提下，它的 GPU 项等于给配额加了个第二判官。

@@ -62,6 +62,11 @@ type webJob struct {
 	ReasonTag string   `json:"reasonLabel"`
 	Orphan    bool     `json:"orphan"`
 	Evidence  []string `json:"evidence"`
+	// 落点意图：软偏好走 zoneaware 打分的注解，硬约束走 nodeSelector。
+	// 页面上必须能看到这三者的区别，否则「提交时要了个 az1 却落 az2」看起来像 bug。
+	ZonePref string `json:"zonePref"`
+	NetPref  string `json:"netPref"`
+	ZoneHard string `json:"zoneHard"`
 }
 
 type webNode struct {
@@ -176,6 +181,9 @@ func (a *App) handleWeb(w http.ResponseWriter, r *http.Request) {
 			Prio: j.Priority, State: j.State, Node: node,
 			Time: j.CreatedAt, Reason: reason, ReasonTag: r2.Label,
 			Orphan: j.Orphan, Evidence: r2.Evidence,
+			ZonePref: j.Annotations["console.zone-preference"],
+			NetPref:  j.Annotations["console.network-preference"],
+			ZoneHard: j.Annotations["console.zone-hard"],
 		})
 	}
 

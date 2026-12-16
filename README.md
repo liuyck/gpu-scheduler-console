@@ -75,7 +75,7 @@ Scheduler/                  原始作业包（index.html + README.md），只读
 | E | minMember=4 仅 2 卡空闲时全 Pending | `demo/09-fill-22.yaml` + `demo/03-gang-pending.yaml` | `demo.sh e` |
 | F | 4 类排队原因区分 | `backend/reason.go` + 控制台任务「任务详情」弹窗（附证据） | `demo.sh f` |
 | G | 置顶 / 驱逐 / 冻结真实生效 | `backend/api.go` 三个写接口，直接 patch PodGroup / 删 Pod / patch Queue | `demo.sh g` |
-| H | 自定义插件一个打分钩子生效 | `scheduler-plugin/zoneaware`（zone 60 + network 40，可撤销节点 -50） | `demo.sh h` |
+| H | 自定义插件一个打分钩子生效（✅ 2026-12-16 真集群四用例通过） | `scheduler-plugin/zoneaware`（zone 70 + network 30，可撤销节点 -50）；提交表单把「偏好」（只写注解、走打分）与「硬约束」（`nodeSelector`）拆成两栏 | `REG=172.31.11.166:5000 bash scheduler-plugin/zoneaware/test-h.sh` |
 | I | TDM 白天推理优先 / 夜间训练优先 | `deploy/volcano/scheduler-configmap.yaml` 的 tdm 段 + `scripts/tdm.sh` | `bash scripts/tdm.sh on/close/off` |
 | J | Kueue + Volcano 共存，准入与放置分离 | `deploy/kueue/*`：Kueue 管准入，Pod 交给 `schedulerName: volcano` | `demo.sh j` |
 
@@ -163,8 +163,10 @@ pwsh -File deploy/server/deploy-to-server.ps1 -Server 180.184.175.138 -Key C:\Us
 见手册 §10。
 
 **模块 H 已在真集群上线**：`volcano-scheduler` 跑自建镜像
-`172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware2`，`zoneaware` 插件权重 70/30，
-偏好 `az1+rdma` 的作业落 `k3s-server`、偏好 `az2+rdma` 的落 `work02`（实测，见手册 §11）。
+`172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware2`，`zoneaware` 插件权重 70/30。
+最近一次复核（2026-12-16，三节点 `gpu-node-01/02=az1·rdma`、`gpu-node-03=az2·tcp`）：
+四用例全过 —— 偏好 az2 落 `gpu-node-03`、偏好不存在的 `az9` 仍能调度（证明只打分不过滤）、
+偏好 rdma 落 rdma 节点、`nodeSelector` 锁 az2 落 `gpu-node-03`。
 一键体检：`sudo bash deploy/server/health-check.sh`；打分验证：`bash scheduler-plugin/zoneaware/test-h.sh`。
 
 ---

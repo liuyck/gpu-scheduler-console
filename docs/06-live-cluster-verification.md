@@ -140,7 +140,7 @@ tier2 `overcommit(1.0)/drf/predicates/proportion/nodeorder`）。
 | D | 借出 → 回收 | `06` 造出 24/24 全满（dept-c 用 6 张、其中 3 张是借的）→ `07` 提 dept-d 3 卡 → dept-c 被回收掉 3 个 Pod（每个 1 卡，6→3）、`d-reclaim` 3 个 Pod 全部 Running |
 | G | 手动干预 | 控制台「置顶」把 `ocr-batch-01` 提到 `gpu-urgent` → Volcano 下一轮真的抢占：`train-llm-01`（6 卡）被驱逐并回到 Pending |
 | J | Kueue 准入 | `kueue-infer-4p`（4×2=8 卡 = 配额上限）被准入，4 个 Pod 交给 Volcano 放置成功；`kueue-overquota`（16 卡）Workload 拿不到 flavor 分配、Job 一直 `suspend: true`、**集群里连 Pod 都不存在** |
-| H | zoneaware 打分 | **未实机验证**（见下节） |
+| H | zoneaware 打分 | **2026-12-16 已验证**：`test-h.sh` 四用例（软偏好 az2 / 软偏好不存在的 az9 仍调度成功 / 偏好 rdma / `nodeSelector` 锁 az2）全部符合期望，日志有 `zoneaware: task … placed on node …` 打点。旧 kind 集群那次记录见 `09` §7 |
 | I | TDM 借出/驱逐 | **未实机验证**（见下节） |
 
 模块 G 那次抢占是这次验证里最有说服力的一条：控制台点一下 → 改 `priorityClassName` → Volcano 触发抢占 →
@@ -157,17 +157,19 @@ tier2 `overcommit(1.0)/drf/predicates/proportion/nodeorder`）。
 
 ---
 
-## 5. 两个没能实机跑通的模块（老实说）
+## 5. 两个没能实机跑通的模块（H 已补齐，I 仍未验证）
 
-### H · zoneaware 自定义插件
+### H · zoneaware 自定义插件 → **2026-12-16 已补齐实机证据**
 
-- 这个插件是我们自己写的 scheduler extender 插件，要编进 `volcano-scheduler` 镜像才生效；
-- 现场没有 Docker / 镜像仓库，无法 build & push；直接用官方镜像启动会报 `plugin not found` 并让调度器起不来；
-- 所以现场配置**剔除了 zoneaware**，`01-baseline.yaml` 里那些
-  `scheduler.zoneaware.volcano.sh/preferred-zone` 注解此时是**无害但无效**的
-  （可以看到 `data-prep` 声明偏好 az2 却落在 work01，正好反证插件没在起作用）；
-- 代码和镜像构建脚本（`scheduler-plugin/zoneaware/build.sh`）都在仓库里，在有 Docker 的机器上
-  `make plugin` 即可验证。
+- 早期这台服务器没有 Docker / 镜像仓库，编不出带插件的 scheduler，配置里只能剔除 `zoneaware`；
+- 后来用 `scheduler-plugin/zoneaware/build.sh` 打出 `v1.12.0-zoneaware2` 推到内网仓库
+  `172.31.11.166:5000`，configmap 以 `zoneWeight=70 / networkWeight=30` 加载，插件生效；
+- 三节点集群（`gpu-node-01/02=az1·rdma`、`gpu-node-03=az2·tcp`）上跑
+  `REG=172.31.11.166:5000 bash scheduler-plugin/zoneaware/test-h.sh`，四用例全过：
+  偏好 az2 → `gpu-node-03`；偏好不存在的 `az9` → 仍调度成功（证明只打分不过滤）；
+  偏好 rdma → 落 rdma 节点；`nodeSelector` 锁 az2 → `gpu-node-03`；
+- 每次放置有 `zoneaware: task <ns>/<pod> placed on node <node>` 日志（`zoneaware.go:109`）；
+- 完整记录见 `03` 模块 H 与 `09` §7。
 
 ### I · TDM（借出可撤销 zone）
 

@@ -241,6 +241,7 @@
       + '<dt>优先级</dt><dd class="mono">' + j.prio + '</dd>'
       + '<dt>状态</dt><dd>' + window.stateTag(j.state) + '</dd>'
       + '<dt>绑定节点</dt><dd class="mono">' + esc(j.node || '—') + '</dd>'
+      + '<dt>落点意图</dt><dd>' + esc(placeIntentText(j)) + '</dd>'
       + '<dt>提交时间</dt><dd class="mono">' + esc(j.time) + '</dd>'
       + '</dl>'
       + '<div class="reason-box"><b>' + esc(j.reasonLabel || '排队 / 调度原因') + '</b>' + esc(j.reason)
@@ -374,6 +375,34 @@
       .catch(function (e) { fail(e.message); });
   }
 
+  // 可用区 / 网络的下拉项从真实节点推导：集群改了标签，选项跟着变，
+  // 不会出现「下拉里有 az3、集群里一台都没有」这种一提交就排队的坑。
+  function placeOptions(kind) {
+    var stat = {};
+    (window.NODES || []).forEach(function (n) {
+      var v = (kind === 'net' ? n.net : n.zone) || '';
+      if (!v || v === '未标注') return;
+      if (!stat[v]) stat[v] = { nodes: 0, free: 0 };
+      stat[v].nodes++;
+      stat[v].free += (n.free || 0);
+    });
+    var out = [{ value: '', label: '不限制' }];
+    Object.keys(stat).sort().forEach(function (v) {
+      out.push({ value: v, label: v + ' · ' + stat[v].nodes + ' 节点 / ' + stat[v].free + ' 张空闲' });
+    });
+    return out;
+  }
+
+  // 任务详情里的「落点意图」：把软偏好和硬约束分开写清楚。
+  // 只写「偏好 az1」而不说清是软的，用户看到作业落在 az2 就会以为调度器坏了。
+  function placeIntentText(j) {
+    var parts = [];
+    if (j.zonePref) parts.push('可用区偏好 ' + j.zonePref + '（软 · 打分）');
+    if (j.netPref) parts.push('网络偏好 ' + j.netPref + '（软 · 打分）');
+    if (j.zoneHard) parts.push('可用区硬约束 ' + j.zoneHard + '（nodeSelector）');
+    return parts.length ? parts.join(' · ') : '未设（由 Volcano 默认策略选节点）';
+  }
+
   function submitJob() {
     // 队列下拉只用真实存在的队列（含 default），别让人手打一个不存在的名字再吃 404
     var queues = window.QUEUES.map(function (q) { return q.name; });
@@ -388,6 +417,23 @@
         hint: 'Volcano 的 gang 语义：凑不满这个数，整组都不启动；一般填 Pod 数量'
       },
       {
+        // 软偏好 = 只写注解，交给自研插件 zoneaware（AddNodeOrderFn）打分：命中 +70 分。
+        // 偏好区没卡时作业会退到别的区跑起来——这才是「偏好」，而不是「锁死」。
+        key: 'zonePreference', label: '可用区偏好（软 · zoneaware 打分，命中 +70）', value: '',
+        options: placeOptions('zone'),
+        hint: '只写注解 preferred-zone，不排除其他区；该区没空闲卡时会落到别的可用区照样跑起来'
+      },
+      {
+        key: 'networkPreference', label: '网络偏好（软 · zoneaware 打分，命中 +30）', value: '',
+        options: placeOptions('net'),
+        hint: '只写注解 preferred-network；训练类任务偏好 rdma，推理类 tcp 也够用'
+      },
+      {
+        key: 'zoneHard', label: '可用区硬约束（nodeSelector · 不满足就排队）', value: '',
+        options: placeOptions('zone'),
+        hint: '写 nodeSelector topology.zone：只在指定区落地，卡不够就一直排队，永远不会退到其他区'
+      },
+      {
         // 容器是 sleep 出来的模拟负载，所以「跑多久」就是任务本身的参数，默认 2 分钟。
         key: 'duration', label: '执行时长（秒）', value: '120', numeric: true,
         hint: '模拟负载的 sleep 秒数，跑完作业即 Completed；想看长跑占卡效果再调大'
@@ -400,7 +446,12 @@
         name: v.name, queue: v.queue,
         gpuPerPod: parseInt(v.gpuPerPod, 10) || 1,
         replicas: replicas, minAvailable: minAvailable,
-        duration: parseInt(v.duration, 10) || 120
+        duration: parseInt(v.duration, 10) || 120,
+        // 软偏好（注解，打分）和硬约束（nodeSelector）分开传：后端不再用同一个字段
+        // 同时干两件事，否则注解那 70 分还没算，候选就已经被锁成一个区了。
+        zonePreference: v.zonePreference || '',
+        networkPreference: v.networkPreference || '',
+        zoneHard: v.zoneHard || ''
       }).then(function () {
         // 超额不再拒绝、也不弹窗提示：作业照常创建，会排队与否由调度器决定，
         // 页面上队列条的 queued 和事件时间线里那条 warn 记录足够说明情况。

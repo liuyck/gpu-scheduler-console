@@ -194,6 +194,10 @@ type apiJob struct {
 	Reason        string   `json:"reason"`
 	ReasonCode    string   `json:"reasonCode"`
 	ReasonLabel   string   `json:"reasonLabel"`
+	// Annotations 透传 Job 上的注解：落点意图（console.zone-preference /
+	// console.network-preference / console.zone-hard）就记在这里，
+	// 页面要显示「这个作业当初要的是软偏好还是硬约束」，只能从这里取。
+	Annotations map[string]string `json:"annotations"`
 }
 
 type apiSlot struct {
@@ -316,6 +320,7 @@ func (a *App) jobViews(s *snapshot, reasons map[string]reasonResult) []apiJob {
 			CreatedAt: j.CreatedAt.Format("01-02 15:04"), CreatedISO: j.CreatedAt.Format(time.RFC3339),
 			AgeSeconds: int64(time.Since(j.CreatedAt).Seconds()),
 			Reason:     r.Detail, ReasonCode: r.Code, ReasonLabel: r.Label,
+			Annotations: j.Annotations,
 		})
 	}
 	// 任务列表按「生效优先级」从高到低排——这就是 Kueue 看准入顺序的口径，
@@ -1393,7 +1398,14 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		MinAvailable int64  `json:"minAvailable"`
 		PriorityCls  string `json:"priorityClass"`
 		Image        string `json:"image"`
-		Zone         string `json:"zone"`
+		// 可用区/网络在调度上有两套完全不同的语义，必须分开传：
+		//   ZonePreference / NetworkPreference —— 软偏好，只写 Pod 注解，交给 zoneaware 插件打分；
+		//   ZoneHard —— 硬约束，写 nodeSelector，卡不够就一直排队。
+		// Zone 是老字段，保留兼容（按硬约束处理），控制台已经不再发它。
+		Zone              string `json:"zone"`
+		ZonePreference    string `json:"zonePreference"`
+		NetworkPreference string `json:"networkPreference"`
+		ZoneHard          string `json:"zoneHard"`
 		// Duration 是这个模拟任务的执行时长（秒）。容器是 sleep 出来的假负载，
 		// 时长就是「任务跑多久」本身，所以它是业务参数而不是写死的常量：
 		// 演示 gang/排队要短（默认 120 秒，两分钟就该看到 Completed），
@@ -1427,6 +1439,41 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Image == "" {
 		body.Image = "busybox:1.36"
+	}
+
+	// 可用区 / 网络的三层语义（这是「偏好」与「锁死」的分界线）：
+	//   zonePreference / networkPreference → 只写 Pod 注解，由 zoneaware 插件（AddNodeOrderFn）打分，
+	//     命中区给 70 分、网络给 30 分。节点不够时作业会退到别的区照样跑起来 —— 这才是「偏好」。
+	//   zoneHard → 写 nodeSelector topology.zone，kubelet 级硬约束。命中不上就永远排队，不回落。
+	// 早期只有一个 zone 字段，两件事一起写：候选先被 nodeSelector 砍成一个区，注解那 70 分还没算
+	// 就已经没得选了，插件等于空转（实测：只写注解时 az2 偏好落 az2、写个不存在的 az9 也能调度成功）。
+	zoneHard := strings.ToLower(strings.TrimSpace(body.ZoneHard))
+	if zoneHard == "" {
+		// 兼容老字段：历史调用方把 zone 当「想去的区」，语义最接近硬约束，保持原行为。
+		zoneHard = strings.ToLower(strings.TrimSpace(body.Zone))
+	}
+	zonePref := strings.ToLower(strings.TrimSpace(body.ZonePreference))
+	netPref := strings.ToLower(strings.TrimSpace(body.NetworkPreference))
+	for _, f := range []struct{ name, val string }{
+		{"zoneHard", zoneHard}, {"zonePreference", zonePref}, {"networkPreference", netPref},
+	} {
+		if f.val == "" {
+			continue
+		}
+		// 这三个值会原样进 annotation / nodeSelector 的 key 值，必须是合法 DNS label，
+		// 否则 apiserver 会以「invalid label value」拒绝整个 Job，错误还落在创建之后。
+		if !queueNameRe.MatchString(f.val) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": fmt.Sprintf("%s 取值 %q 不是合法的标签值（小写字母 / 数字 / -，如 az1、rdma）", f.name, f.val),
+			})
+			return
+		}
+	}
+	var prefNote string
+	if zoneHard != "" && zonePref != "" && zoneHard != zonePref {
+		// 两个区不一致时硬约束生效、偏好必然拿 0 分：明说一句，别让人以为插件没工作。
+		prefNote = fmt.Sprintf("硬约束已把候选锁在 topology.zone=%s，软偏好 %s 拿不到命中分（该区不在候选里）", zoneHard, zonePref)
+		zonePref = ""
 	}
 	if body.MinAvailable == 0 {
 		body.MinAvailable = body.Replicas
@@ -1537,15 +1584,20 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	podAnn := map[string]interface{}{
 		"scheduling.k8s.io/group-name": body.Name,
 	}
-	if body.Zone != "" {
-		podAnn["scheduler.zoneaware.volcano.sh/preferred-zone"] = body.Zone
+	// 软偏好只写注解：这是 zoneaware 插件的唯一输入，不参与任何过滤。
+	if zonePref != "" {
+		podAnn["scheduler.zoneaware.volcano.sh/preferred-zone"] = zonePref
+	}
+	if netPref != "" {
+		podAnn["scheduler.zoneaware.volcano.sh/preferred-network"] = netPref
 	}
 	podLabels := map[string]interface{}{
 		"scheduling.volcano.sh/group-name": body.Name,
 	}
 	var nodeSelector map[string]interface{}
-	if body.Zone != "" {
-		nodeSelector = map[string]interface{}{"topology.zone": body.Zone}
+	// 硬约束单独一条路：只有用户明确选了「硬约束」才写 nodeSelector。
+	if zoneHard != "" {
+		nodeSelector = map[string]interface{}{"topology.zone": zoneHard}
 	}
 
 	// minResources = 整组最小资源需求（minAvailable × 单 Pod 请求）。
@@ -1655,6 +1707,18 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		delete(job["spec"].(map[string]interface{})["template"].(map[string]interface{})["spec"].(map[string]interface{}), "priorityClassName")
 		delete(pg["spec"].(map[string]interface{}), "priorityClassName")
 	}
+	// 把三层语义落到 Job 注解上：kubectl describe 就能分清这个作业是「偏好」还是「锁区」，
+	// 不用去翻提交时填了什么。
+	jobAnn := job["metadata"].(map[string]interface{})["annotations"].(map[string]interface{})
+	if zonePref != "" {
+		jobAnn["console.zone-preference"] = zonePref
+	}
+	if netPref != "" {
+		jobAnn["console.network-preference"] = netPref
+	}
+	if zoneHard != "" {
+		jobAnn["console.zone-hard"] = zoneHard
+	}
 	jobObj, err := a.cluster.dyn.Resource(gvrBatchJob).Namespace(body.Namespace).
 		Create(ctx, &unstructured.Unstructured{Object: job}, metav1.CreateOptions{})
 	if err != nil {
@@ -1677,11 +1741,26 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 			Patch(ctx, body.Name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
 	}
 
-	submitDetail := fmt.Sprintf("提交作业 %s：队列 %s，%d Pod × %d 卡（minAvailable=%d，%s，执行 %d 秒）",
-		body.Name, body.Queue, body.Replicas, body.GPUPerPod, body.MinAvailable, priorityLabel(body.PriorityCls), body.Duration)
+	// 落点意图也写进审计：出现「为什么落在这个区」的疑问时，这行就是答案。
+	var placeNote string
+	if zonePref != "" {
+		placeNote += "，可用区偏好 " + zonePref + "（软，打分）"
+	}
+	if netPref != "" {
+		placeNote += "，网络偏好 " + netPref + "（软，打分）"
+	}
+	if zoneHard != "" {
+		placeNote += "，可用区硬约束 " + zoneHard + "（nodeSelector）"
+	}
+	submitDetail := fmt.Sprintf("提交作业 %s：队列 %s，%d Pod × %d 卡（minAvailable=%d，%s，执行 %d 秒%s）",
+		body.Name, body.Queue, body.Replicas, body.GPUPerPod, body.MinAvailable, priorityLabel(body.PriorityCls), body.Duration, placeNote)
 	submitResult := "ok"
 	var submitNotes []string
 	submitNotes = append(submitNotes, "作业以 suspend 状态交给 Kueue "+lqName(body.Queue)+" 排队准入")
+	if prefNote != "" {
+		submitResult = "warn"
+		submitNotes = append(submitNotes, prefNote)
+	}
 	if quotaNote != "" {
 		submitResult = "warn"
 		submitNotes = append(submitNotes, "已超出队列配额："+quotaNote)

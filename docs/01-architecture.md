@@ -83,7 +83,7 @@
 | E | gang 调度 | ✅ 实机 | `docs/06` §3（22/24 后提 4 Pod → `gang`） |
 | F | 亲和性 / 冻结 | ✅ 实机（仅 `nodeSelector` 路径） | `docs/06` §3 |
 | G | 置顶 / 驱逐 / 冻结三项手动干预 | ✅ 实机（含一次真实抢占） | `docs/06` §3、§4 |
-| H | `zoneaware` 自定义插件打分 | ⚪ 仅设计 | 无实机证据，原因见 `09` §7 |
+| H | `zoneaware` 自定义插件打分 | ✅ 实机（2026-12-16 四用例） | `docs/03` H 章节、`09` §7 |
 | I | TDM 时间窗内借出 / 分批驱逐 | ⚪ 仅设计 | 无实机证据，原因见 `06` §5 |
 | J | Kueue 准入（admitted / suspend） | ✅ 实机 | `evidence/live-after-fix.json`（`/api/workloads`） |
 | 控制台全链路 | 接口语义、事件链、写操作 | 🟡 本地自测 + ✅ 实机复测 | `localtest_test.go`、`docs/07` §4 |
@@ -500,7 +500,7 @@ k8s Event 会说"被抢占、驱逐了几个 Pod"，PodGroup condition 会说 `U
 | 冻结 / 解冻 | patch `Queue.status.state`（v1.12 起 `spec.state` 已移除） | 原生语义：拦新任务，不动已在跑的 |
 | 新建队列 | `POST /api/queues` | 部门名进 annotation（label 值必须 ASCII，真 apiserver 会拒绝中文） |
 | 改配额 | `POST /api/queues/{name}/capability` | 用实时 Get 校验存在性，避免刚建的队列还没进快照就 404 |
-| 提交作业 | `POST /api/jobs`：先建 `PodGroup`（minMember/queue/priorityClassName），再建 `batch/v1 Job(spec.suspend=true)`（label `kueue.x-k8s.io/queue-name=lq-<queue>`、Pod 注解 `scheduling.k8s.io/group-name`、`schedulerName=volcano`），最后把 PodGroup 的 `ownerReferences` 指回 Job | 准入交给 Kueue：Job 一落地就是 suspend，拿不到配额就不会有 Pod |
+| 提交作业 | `POST /api/jobs`：先建 `PodGroup`（minMember/queue/priorityClassName），再建 `batch/v1 Job(spec.suspend=true)`（label `kueue.x-k8s.io/queue-name=lq-<queue>`、Pod 注解 `scheduling.k8s.io/group-name`、`schedulerName=volcano`），最后把 PodGroup 的 `ownerReferences` 指回 Job。落点意图分三档：`zonePreference`/`networkPreference` = 只写注解（交给 `zoneaware` 打分，软），`zoneHard` = 写 `nodeSelector topology.zone`（硬，不满足就排队），老字段 `zone` 兼容为硬约束 | 准入交给 Kueue：Job 一落地就是 suspend，拿不到配额就不会有 Pod；软的归打分、硬的归 `nodeSelector`，两者不能混在一个字段里（混了就出现「注解 70 分还没算，候选已被砍成一个区」） |
 
 错误语义统一：参数非法 400、对象不存在 404、状态冲突（队列冻结 / 无 Pod 可删）409、
 真实故障 500。评审抓到过 `{"state":"Bogus"}` 被原样写进集群（200），现在有白名单。

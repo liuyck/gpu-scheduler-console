@@ -236,35 +236,44 @@ curl -X POST localhost:8080/api/queues/dept-c/state -d '{"state":"Closed"}'
 
 ---
 
-## H · 自定义 Volcano 插件（一个打分钩子真实生效） 【⚪ 仅设计】
+## H · 自定义 Volcano 插件（一个打分钩子真实生效） 【✅ 真集群已验证 · 2026-12-16】
 
-> **本段没有实机证据，以下命令与期望输出是按设计推的。** 实机用的是官方 `vc-scheduler:v1.12.0`，
-> tiers 里没有 `zoneaware`，照下面敲会得到 `plugin not found` 或 `grep -c` 为 0——这是预期内的失败，
-> 不是环境坏了。原因与补齐路径见 `docs/09` §7。
+> 线上镜像是自研的 `172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware2`，
+> configmap 里以 `zoneWeight=70 / networkWeight=30` 加载（解析生效的证据：每轮 session 一行
+> `zoneaware: session open, zoneWeight=70.0 networkWeight=30.0`）。
+> 验证脚本：`scheduler-plugin/zoneaware/test-h.sh`（四用例，含「偏好不存在的区仍能调度」这一否定用例）。
 
 **实现**（`scheduler-plugin/zoneaware/zoneaware.go`）
 - `OnSessionOpen` 里 `ssn.AddNodeOrderFn("zoneaware", fn)`，对每个 `(task, node)` 打分：
-  `zone` 命中 +60、`network.class` 命中 +40，都不命中给 50（中性，避免全塞一台），
+  `zone` 命中 +70、`network.class` 命中 +30（默认 60/40，线上覆盖为 70/30），都不命中给 50（中性，避免全塞一台），
   节点带 `volcano.sh/revocable-zone` 或 `revocable-node=true` 再 −50（分时借出的机器不适合长期任务）；
-- 任务用 annotation 声明偏好：`scheduler.zoneaware.volcano.sh/preferred-zone` / `preferred-network`；
-- 权重可用 `arguments: zoneaware.zoneWeight / networkWeight` 覆盖，默认 60/40。
+- **它是纯打分，不过滤**：偏好不命中只是拿 0 分，Pod 照样能落在别的区；
+- 任务用 annotation 声明偏好：`scheduler.zoneaware.volcano.sh/preferred-zone` / `preferred-network`。
 
 **为什么必须重编译 scheduler**：Volcano 的插件表是 `pkg/scheduler/plugins/factory.go` 里编译期
 `RegisterPluginBuilder` 注册的，且 volcano 依赖 `k8s.io/kubernetes` 的 staging 包（`v0.0.0`），
 **不能作为独立 module 引入**。`build.sh` 的做法：clone 对应 tag → 注入插件 → 幂等 patch factory.go →
 `go build ./cmd/scheduler` → 覆盖官方镜像的 `/vc-scheduler`。
 
-**验证**
+**验证（2026-12-16，三节点集群 `gpu-node-01/02=az1·rdma`、`gpu-node-03=az2·tcp`）**
 ```bash
-bash scripts/demo.sh h
-kubectl --kubeconfig "$KC" get nodes -L topology.zone -L network.class
-kubectl --kubeconfig "$KC" -n volcano-system logs deploy/volcano-scheduler | grep -c zoneaware     # > 0
-kubectl --kubeconfig "$KC" -n gpu-pool get pods -l volcano.sh/job-name=data-prep -o wide          # 落在 az2
-kubectl --kubeconfig "$KC" -n gpu-pool get pods -l volcano.sh/job-name=ft-0918 -o wide            # 落在 az1/rdma
+REG=172.31.11.166:5000 bash scheduler-plugin/zoneaware/test-h.sh
 ```
+实测结果：
+
+| 用例 | 期望 | 实测 |
+|---|---|---|
+| `h-soft-az2` 偏好 az2 | 落 `gpu-node-03` | ✅ `gpu-node-03` |
+| `h-soft-az9` 偏好不存在的 az9 | **照样调度成功**（证明只打分不过滤） | ✅ `gpu-node-02` |
+| `h-soft-rdma` 偏好 rdma | 落 rdma 节点 | ✅ `gpu-node-01` |
+| `h-hard-az2` `nodeSelector` 锁 az2 | 落 `gpu-node-03` | ✅ `gpu-node-03` |
+
+每次放置都有一行日志打点（`zoneaware.go:109`）：
+`zoneaware: task gpu-pool/h-soft-az2 placed on node gpu-node-03`。
 
 **边界**：打分只影响"多个满足硬约束的节点之间的选择"。如果任务声明 `az2`，但 az2 节点卡不够或
-predicates 不通过，插件也不会违背硬约束去塞——这正是要现场说明的"软约束 vs 硬约束"区别。
+predicates 不通过，插件不会违背硬约束去塞——这正是"软约束 vs 硬约束"的区别。
+控制台提交表单已按此拆成两栏：**可用区/网络偏好**（只写注解，走打分）与**可用区硬约束**（写 `nodeSelector`）。
 
 ---
 
