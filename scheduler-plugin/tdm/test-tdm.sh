@@ -79,8 +79,8 @@ tiers:
       - name: proportion
       - name: zoneaware
         arguments:
-          zoneaware.zoneWeight: "70"
-          zoneaware.networkWeight: "30"
+          zoneaware.zoneWeight: "100"
+          zoneaware.networkWeight: "100"
       - name: tdm
         arguments:
           tdm.revocable-zone.$ZONE: $1-$2

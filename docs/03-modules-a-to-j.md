@@ -240,8 +240,8 @@ curl -X POST localhost:8080/api/queues/dept-c/state -d '{"state":"Closed"}'
 ## H · 自定义 Volcano 插件（一个打分钩子真实生效） 【✅ 真集群已验证 · 2026-12-16】
 
 > 线上镜像是自研的 `172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware2`，
-> configmap 里以 `zoneWeight=70 / networkWeight=30` 加载（解析生效的证据：每轮 session 一行
-> `zoneaware: session open, zoneWeight=70.0 networkWeight=30.0`）。
+> configmap 里以 `zoneWeight=100 / networkWeight=100` 加载（解析生效的证据：每轮 session 一行
+> `zoneaware: session open, zoneWeight=100.0 networkWeight=100.0`）。
 > 验证脚本：`scheduler-plugin/zoneaware/test-h.sh`（四用例，含「偏好不存在的区仍能调度」这一否定用例）。
 
 **实现**（`scheduler-plugin/zoneaware/zoneaware.go`）

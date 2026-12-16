@@ -165,7 +165,7 @@ tier2 `overcommit(1.0)/drf/predicates/proportion/nodeorder`）。
 
 - 早期这台服务器没有 Docker / 镜像仓库，编不出带插件的 scheduler，配置里只能剔除 `zoneaware`；
 - 后来用 `scheduler-plugin/zoneaware/build.sh` 打出 `v1.12.0-zoneaware2` 推到内网仓库
-  `172.31.11.166:5000`，configmap 以 `zoneWeight=70 / networkWeight=30` 加载，插件生效；
+  `172.31.11.166:5000`，configmap 以 `zoneWeight=100 / networkWeight=100` 加载，插件生效；
 - 三节点集群（`gpu-node-01/02=az1·rdma`、`gpu-node-03=az2·tcp`）上跑
   `REG=172.31.11.166:5000 bash scheduler-plugin/zoneaware/test-h.sh`，四用例全过：
   偏好 az2 → `gpu-node-03`；偏好不存在的 `az9` → 仍调度成功（证明只打分不过滤）；

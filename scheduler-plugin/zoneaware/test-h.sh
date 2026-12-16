@@ -7,7 +7,7 @@
 #   gpu-node-03  az2 · tcp
 #
 # 插件规则（scheduler-plugin/zoneaware/zoneaware.go）：
-#   zone 命中 +70（线上 zoneWeight=70）/ network 命中 +30（networkWeight=30）/ 无偏好给中性 50
+#   zone 命中 +100（线上 zoneWeight=100）/ network 命中 +100（networkWeight=100）/ 无偏好给中性 50
 #   它是**纯打分**：AddNodeOrderFn 不过滤节点，偏好不命中只是拿 0 分，不会把 Pod 卡住。
 #
 # 用例：

@@ -548,8 +548,8 @@ docker logs --tail 50 registry
 |---|---|
 | 镜像 | `172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware2`（244 MB） |
 | Deployment | `volcano-system/volcano-scheduler`，1/1 Ready |
-| 插件配置 | `volcano-scheduler-configmap` → `volcano-scheduler.conf` 的 tiers 中新增 `- name: zoneaware`，权重 `zoneWeight: "70"` / `networkWeight: "30"` |
-| 验证日志 | `zoneaware: session open, zoneWeight=70.0 networkWeight=30.0`、`zoneaware: task gpu-pool/h-pin-az1-probe-0 placed on node k3s-server` |
+| 插件配置 | `volcano-scheduler-configmap` → `volcano-scheduler.conf` 的 tiers 中新增 `- name: zoneaware`，权重 `zoneWeight: "100"` / `networkWeight: "100"` |
+| 验证日志 | `zoneaware: session open, zoneWeight=100.0 networkWeight=100.0`、`zoneaware: task gpu-pool/h-pin-az1-probe-0 placed on node k3s-server` |
 
 ### 11.2 插件做了什么
 
@@ -619,8 +619,8 @@ kubectl -n volcano-system get deploy volcano-scheduler -o yaml > .build/backup/d
 #      - plugins:
 #          - name: zoneaware
 #            arguments:
-#              zoneaware.zoneWeight: "70"
-#              zoneaware.networkWeight: "30"
+#              zoneaware.zoneWeight: "100"
+#              zoneaware.networkWeight: "100"
 #          - name: nodeorder
 kubectl -n volcano-system create configmap volcano-scheduler-configmap \
   --from-file=volcano-scheduler.conf=.build/volcano-scheduler-zoneaware.conf \
@@ -643,7 +643,7 @@ kubectl -n volcano-system logs deploy/volcano-scheduler --tail=200 | grep -i zon
 | 验证项 | 命令/现象 | 结果 |
 |---|---|---|
 | 插件已加载 | 日志 `zoneaware: session open` | ✅ |
-| 参数真解析（修 bug 后） | `zoneWeight=70.0 networkWeight=30.0`（与 configmap 一致，非默认 60/40） | ✅ |
+| 参数真解析（修 bug 后） | `zoneWeight=100.0 networkWeight=100.0`（与 configmap 一致，非默认 60/40） | ✅ |
 | 打分留痕 | 日志 `zoneaware: task … placed on node …` 持续输出 | ✅ |
 | 偏好 az1+rdma | `h-pin-az1` 的 Pod → `k3s-server`（az1/rdma，满分 100） | ✅ |
 | 偏好 az2+rdma | `h-pin-az2` 的 2 个 Pod → `work02`（az2/rdma，满分 100） | ✅ |

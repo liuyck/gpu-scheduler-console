@@ -36,8 +36,8 @@ tiers:
       - name: proportion
       - name: zoneaware
         arguments:
-          zoneaware.zoneWeight: "60"
-          zoneaware.networkWeight: "40"
+          zoneaware.zoneWeight: "100"
+          zoneaware.networkWeight: "100"
       - name: nodeorder
       - name: tdm
         arguments:

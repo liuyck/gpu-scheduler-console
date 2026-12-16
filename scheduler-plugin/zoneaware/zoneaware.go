@@ -10,7 +10,10 @@
 //	  scheduler.zoneaware.volcano.sh/preferred-zone: az1
 //	  scheduler.zoneaware.volcano.sh/preferred-network: rdma
 //
-// 打分规则（满分由权重参数决定，默认 zone=60 / network=40）：
+// 打分规则（满分由权重参数决定，默认 zone=60 / network=40，线上 configmap 用 100/100）：
+// 注意：这些分是**直接加到 nodeorder 的分数上**的，Volcano 不做归一化，而 nodeorder 一个插件内部就把
+// leastAllocated 与 balancedAllocation 两个 0–100 子分相加（量级 0–200）。所以权重给小了（比如 30）
+// 就会被 nodeorder 的 30+ 分差直接盖掉，偏好形同不存在；线上统一用 100 与之对齐。
 //   - zone 命中 + 网络命中：100
 //   - 只命中 zone：60
 //   - 只命中网络：40

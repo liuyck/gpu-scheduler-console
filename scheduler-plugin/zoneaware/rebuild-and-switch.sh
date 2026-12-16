@@ -24,8 +24,8 @@ docker push "$REG/gpu-console/volcano-scheduler:v1.12.0-zoneaware2"
 
 echo
 echo "==> 3 把权重改成非默认值（70/30），验证参数解析真的生效"
-sed -e 's/zoneaware.zoneWeight: "60"/zoneaware.zoneWeight: "70"/' \
-    -e 's/zoneaware.networkWeight: "40"/zoneaware.networkWeight: "30"/' \
+sed -e 's/zoneaware.zoneWeight: "60"/zoneaware.zoneWeight: "100"/' \
+    -e 's/zoneaware.networkWeight: "40"/zoneaware.networkWeight: "100"/' \
     .build/volcano-scheduler-zoneaware.conf > .build/volcano-scheduler-zoneaware.conf.new
 mv .build/volcano-scheduler-zoneaware.conf.new .build/volcano-scheduler-zoneaware.conf
 grep -A3 zoneaware .build/volcano-scheduler-zoneaware.conf
@@ -40,7 +40,7 @@ kubectl -n volcano-system set image deploy/volcano-scheduler \
 kubectl -n volcano-system rollout status deploy/volcano-scheduler --timeout=180s
 
 echo
-echo "==> 5 验证：日志里应出现 zoneWeight=70.0 networkWeight=30.0，且不再有 Could not parse"
+echo "==> 5 验证：日志里应出现 zoneWeight=100.0 networkWeight=100.0，且不再有 Could not parse"
 sleep 12
 kubectl -n volcano-system logs deploy/volcano-scheduler --tail=400 | grep -i zoneaware | tail -6
 echo "--- 还有解析告警吗:"

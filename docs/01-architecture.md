@@ -49,7 +49,7 @@
 
 | 项 | 设计里写的 | 实机是 | 影响 |
 |---|---|---|---|
-| 调度器镜像 | 自建 `volcano-scheduler:v1.12.0-zoneaware` | 自建 `172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware2`，tiers 里**有** `zoneaware`（zoneWeight 70 / networkWeight 30） | 模块 H 走自建镜像，见 `03` H 章、`08` §5、`09` §7 |
+| 调度器镜像 | 自建 `volcano-scheduler:v1.12.0-zoneaware` | 自建 `172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware2`，tiers 里**有** `zoneaware`（zoneWeight 100 / networkWeight 100） | 模块 H 走自建镜像，见 `03` H 章、`08` §5、`09` §7 |
 | 集群搭建 | `make up`（docker + kind 现场造） | 服务器上没有 docker/go/git，且有既有 k3s → 只部署控制台本体 | 集群侧一行没动，`08` §3 有取舍理由 |
 | 控制台位置 | 宿主机跑 `:8080` | systemd 托管在服务器上，公网 `:8080` | 无鉴权写接口直接暴露，见 `09` §9 |
 

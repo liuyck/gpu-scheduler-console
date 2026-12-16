@@ -14,6 +14,8 @@
 | 8 | 把 `minMember=1` 说成「整组 8 张必须同时落地」 | gang 规模读 `PodGroup.spec.minMember`，不是 `replicas` |
 | 9 | 把 `PodsReadyTimeout` 写成「被队列抢占」 | `Evicted=True` 不等于被抢占，要认 `preempt` / `reclamation` 语义 |
 | 10 | 队列显示 24、KPI 显示 16 | 两个口径：Kueue 准入即记账 vs 已绑定 Pod 实算 |
+| 11 | 选了 rdma 却落到 tcp | zoneaware 的 30 分被 
+odeorder 的双 0–100 相加压过，权重提到 100 |
 
 ---
 
@@ -24,7 +26,7 @@
 **事实**：
 - `scheduler-plugin/zoneaware/zoneaware.go`：`ssn.AddNodeOrderFn(PluginName, ...)`，纯打分钩子；
 - 线上镜像 `172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware2`（不是官方镜像）；
-- configmap `zoneaware.zoneWeight=70 / networkWeight=30`，日志每轮 `zoneaware: session open, zoneWeight=70.0 networkWeight=30.0`；
+- configmap `zoneaware.zoneWeight=100 / networkWeight=100`，日志每轮 `zoneaware: session open, zoneWeight=100.0 networkWeight=100.0`；
 - 还有 `build.sh` / `rebuild-and-switch.sh` / `test-h.sh` 一整套构建与验证脚本。
 
 **根因**：判断「有没有某个能力」时只看运行时配置（configmap / 日志 / 镜像 tag 的一行），没看代码仓库。「配置里出现某个插件名」和「这个插件是本仓库自研的」是两件事。
@@ -409,3 +411,43 @@ allocatable 摘掉，节点可用卡数 8→7，卡位图当场少一格。也�
 kubectl annotate node gpu-node-01 gpu-pool.fake/unhealthy='["fake-gpu-05"]' --overwrite  # 第 6 格红
 kubectl annotate node gpu-node-01 gpu-pool.fake/unhealthy-                               # 恢复空闲
 ```
+
+---
+
+## 网络偏好"选了 rdma 却落到 tcp"：权重被 nodeorder 压过（2026-12-16）
+
+**现象**：作业 `at1`／`at2` 都在提交时选了网络偏好 `rdma`，`at2` 的 8 个 Pod 却有 3 个落在 tcp 节点
+`gpu-node-03`（01×3 / 02×2 / 03×3）。
+
+**根因不是键名、不是插件没加载、也不是容量不够**：Volcano 汇总节点分是**各插件原始分直接相加、不做归一化**
+（`util/scheduler_helper.go` 的 `PrioritizeNodes`：`reduceScore + orderScore + batchScore`），而
+`nodeorder` 一个插件内部就把 `leastAllocated(0–100)` 与 `balancedAllocation(0–100)` **相加**返回
+（`plugins/nodeorder/nodeorder.go`），分值量级 0–200；`zoneaware` 当时的 `networkWeight=30` 只有一个 30 分的筹码。
+
+按 k8s 原公式用真实容量复算第一颗 Pod（节点 `cpu=2`、`memory≈7.6Gi`、`gpu=8`）：
+
+| 节点 | 网络 | LeastAllocated | BalancedAllocation | nodeorder 小计 | zoneaware | 合计 |
+|---|---|---|---|---|---|---|
+| gpu-node-01 | rdma | 79.2 | 77.0 | 156.2 | +30 | 186.2 |
+| gpu-node-02 | rdma | 69.2 | 78.0 | 147.2 | +30 | 177.2 |
+| gpu-node-03 | tcp | 93.3 | 95.9 | 189.2 | 0 | **189.2** |
+
+nodeorder 的 33 分差距把网络偏好的 30 分抵掉还倒亏 3 分。两个放大器：节点只有 **2 核**，一颗 Pod 请求
+100m 就占 5%，`leastAllocated` 里 cpu:memory=50:50，空机直接领先 14–24 分；`balancedAllocation` 里
+GPU 按 1/8 步进，被占一半的节点再亏 18–19 分。
+
+**处理**：把两个权重都提到 `100`（`zoneaware.zoneWeight=100 / networkWeight=100`），让偏好分和 nodeorder
+同量级。演示项目只要求证明插件生效，不做归一化改造。
+
+**验证**（清空作业后连续提交两个对照作业）：
+
+| 作业 | 偏好 | 期望 | 实测落点 |
+|---|---|---|---|
+| `at4`（dept-a，8×1 卡）| `rdma` | 只落 az1 的 rdma 节点 | 01×4 + 02×4，tcp 节点 0 |
+| `at5`（dept-b，4×1 卡）| `tcp` | 只落 tcp 节点 | 03×4 |
+
+日志对照：`zoneaware: session open, zoneWeight=100.0 networkWeight=100.0`，
+`Binding Task <gpu-pool/at4-xxx> to node <gpu-node-01>` + `zoneaware: task gpu-pool/at4-xxx placed on node gpu-node-01`。
+
+**教训**：软偏好的权重不是"百分比"，是"跟别的插件比大小"。上游 `nodeorder` 是双 0–100 相加，
+任何想生效的偏好分都必须先对齐到这个量级。
