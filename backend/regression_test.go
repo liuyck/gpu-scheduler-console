@@ -343,3 +343,89 @@ func TestDiffEmitsCardsOnPhaseChange(t *testing.T) {
 		t.Fatalf("存量作业不应补记事件，实际 %d 条", n)
 	}
 }
+
+// 事件正文要写清"占了哪几张卡"：卡位号来自节点注解里的真实 deviceID，连续段压成 #1-#4。
+func TestJobSlotTextRanges(t *testing.T) {
+	s := &snapshot{
+		Nodes: []nodeInfo{{
+			Name: "gpu-node-01", GPU: 8, Ready: true,
+			Annotations: map[string]string{allocAnnotationKey: `{"gpu-pool/a":["fake-gpu-00","fake-gpu-01","fake-gpu-04"],"gpu-pool/other":["fake-gpu-07"]}`},
+		}},
+	}
+	got := jobSlotText(s, jobInfo{Name: "a", Pods: []string{"a"}})
+	if got != "gpu-node-01 卡位 #1-#2、#5" {
+		t.Fatalf("卡位文案应为 gpu-node-01 卡位 #1-#2、#5，实际：%s", got)
+	}
+
+	// 注解缺失时按 Pod 顺序占位，跳过坏卡；两种来源都不该把别人的卡算进来
+	s2 := &snapshot{
+		Nodes: []nodeInfo{{
+			Name: "gpu-node-02", GPU: 8, Ready: true,
+			Annotations: map[string]string{unhealthyAnnotationKey: `["fake-gpu-00"]`},
+		}},
+		Pods: []podSnapshot{{Name: "b", Namespace: "gpu-pool", Node: "gpu-node-02", GPU: 2}},
+	}
+	if got := jobSlotText(s2, jobInfo{Name: "b", Pods: []string{"b"}}); got != "gpu-node-02 卡位 #2-#3" {
+		t.Fatalf("兜底占位应跳过坏卡得到 #2-#3，实际：%s", got)
+	}
+
+	// 没有 Pod 就没有卡位，返回空串（调用方回退为只写节点）
+	if got := jobSlotText(s, jobInfo{Name: "c"}); got != "" {
+		t.Fatalf("没有 Pod 时应返回空串，实际：%s", got)
+	}
+}
+
+// 落地事件必须带卡位号；整组结束时即使 Pod 已经不在了，也要用上次的卡位写"回收"。
+func TestDiffEventCarriesSlots(t *testing.T) {
+	a := &App{events: newEventStore(), startedAt: time.Now().Add(-2 * time.Minute)}
+	nodes := []nodeInfo{
+		{Name: "gpu-node-01", GPU: 8, Ready: true, Annotations: map[string]string{
+			allocAnnotationKey: `{"gpu-pool/at9-1":["fake-gpu-00"],"gpu-pool/at9-2":["fake-gpu-01"]}`}},
+		{Name: "gpu-node-02", GPU: 8, Ready: true, Annotations: map[string]string{
+			allocAnnotationKey: `{"gpu-pool/at9-3":["fake-gpu-06"]}`}},
+	}
+	base := jobInfo{
+		Name: "at9", Namespace: "gpu-pool", PodGroup: "at9", Queue: "dept-a",
+		MinMember: 3, GPUPerPod: 1, Replicas: 3, Running: 3, GPUTotal: 3,
+		CreatedAt: time.Now().Add(-time.Minute),
+		Pods:      []string{"at9-1", "at9-2", "at9-3"},
+		NodeNames: []string{"gpu-node-01", "gpu-node-02"},
+	}
+	s := &snapshot{Nodes: nodes, Jobs: []jobInfo{func() jobInfo { j := base; j.PodGroupPhase = "Running"; return j }()}}
+	a.diff(s)
+	evs := a.events.list(0)
+	if len(evs) != 1 {
+		t.Fatalf("期望 1 条落地事件，实际 %d 条", len(evs))
+	}
+	if !strings.Contains(evs[0].Message, "gpu-node-01 卡位 #1-#2") || !strings.Contains(evs[0].Message, "gpu-node-02 卡位 #7") {
+		t.Fatalf("落地事件应写清两台节点的卡位，实际：%s", evs[0].Message)
+	}
+	if !strings.Contains(evs[0].Message, "占用 3 张卡") {
+		t.Fatalf("落地事件仍须带卡数，实际：%s", evs[0].Message)
+	}
+
+	// 整组结束：Pod 消失、注解清空，仍要按上次卡位写回收
+	s2 := &snapshot{Nodes: []nodeInfo{
+		{Name: "gpu-node-01", GPU: 8, Ready: true},
+		{Name: "gpu-node-02", GPU: 8, Ready: true},
+	}, Jobs: []jobInfo{func() jobInfo {
+		j := base
+		j.PodGroupPhase = "Completed"
+		j.Pods, j.Running, j.GPUTotal = nil, 0, 0
+		return j
+	}()}}
+	a.diff(s2)
+	evs = a.events.list(0)
+	if len(evs) != 2 {
+		t.Fatalf("期望 2 条事件，实际 %d 条", len(evs))
+	}
+	var recycled string
+	for _, ev := range evs {
+		if strings.Contains(ev.Message, "回收") {
+			recycled = ev.Message
+		}
+	}
+	if !strings.Contains(recycled, "回收 3 张卡") || !strings.Contains(recycled, "原占 gpu-node-01 卡位 #1-#2") {
+		t.Fatalf("回收事件应带上原占卡位，实际：%s", recycled)
+	}
+}

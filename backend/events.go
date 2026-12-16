@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +30,10 @@ type eventStore struct {
 	events []Event
 	seen   map[string]bool
 	state  map[string]string
+	// slotText 记每个 PodGroup 最近一次「落地时占了哪几张卡」的文案。
+	// 用途只有一个：整组结束/失败时 Pod 已经没了、注解也清了，但事件正文仍要能说出回收的是哪几张卡——
+	// 拿上一次落地时的真实卡位来写，而不是含糊成「回收 8 张卡」。
+	slotText map[string]string
 	// seq 只用来生成唯一 ID。不能拿时间戳当唯一性来源：Windows 上 time.Now() 的
 	// 分辨率粗糙（同一次快照里连发两条常拿到相同纳秒值），Subject 又相同，ID 就会撞，
 	// 第二条被 seen 挡掉——表现成「同一轮的两条事件只剩一条」。
@@ -36,7 +41,23 @@ type eventStore struct {
 }
 
 func newEventStore() *eventStore {
-	return &eventStore{seen: map[string]bool{}, state: map[string]string{}}
+	return &eventStore{seen: map[string]bool{}, state: map[string]string{}, slotText: map[string]string{}}
+}
+
+// setSlotText / getSlotText 是「落地卡位」的旁路缓存（见 eventStore.slotText）。
+func (e *eventStore) setSlotText(key, val string) {
+	if val == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.slotText[key] = val
+}
+
+func (e *eventStore) getSlotText(key string) string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.slotText[key]
 }
 
 // jobScoped 决定一条事件要不要进时间线：**只留任务（作业）自己的事件**。
@@ -149,6 +170,138 @@ func jobCards(j jobInfo) int64 {
 	return n
 }
 
+// ---------------------------------------------------------------- 卡位落点
+
+// slotRangeText 把一组 1 基卡位号压成「#4-#5」「#1-#2、#6」这种写法，
+// 与原型事件里的排版一致（`绑定至 gpu-node-01 卡位 #4-#5`）。
+func slotRangeText(idx []int) string {
+	if len(idx) == 0 {
+		return ""
+	}
+	sort.Ints(idx)
+	var parts []string
+	start, prev := idx[0], idx[0]
+	flush := func() {
+		if start == prev {
+			parts = append(parts, fmt.Sprintf("#%d", start))
+		} else {
+			parts = append(parts, fmt.Sprintf("#%d-#%d", start, prev))
+		}
+	}
+	for _, v := range idx[1:] {
+		if v == prev+1 {
+			prev = v
+			continue
+		}
+		flush()
+		start, prev = v, v
+	}
+	flush()
+	return strings.Join(parts, "、")
+}
+
+// jsimPodName 取注解里的 "ns/pod" 的 pod 段：alloc 注解按 ns/pod 记，而 jobInfo.Pods 只存 Pod 名。
+func jobPodName(key string) string {
+	if i := strings.LastIndexByte(key, '/'); i >= 0 && i < len(key)-1 {
+		return key[i+1:]
+	}
+	return key
+}
+
+// jobSlotText 写出这个作业**实际占到的卡位**，形如
+//
+//	gpu-node-01 卡位 #1-#4、gpu-node-02 卡位 #1-#4
+//
+// 数据源和卡位图完全一致：节点注解 gpu-pool.fake/alloc（kubelet PodResources 的真实 deviceID，
+// 由 fake-gpu 代理写回）。注解还没跟上（代理 5s 一轮）时退回按 Pod 顺序占位、跳过故障卡，
+// 这样事件正文和页面卡位图不会互相打脸。拿不到任何卡位时返回空串，调用方回退成只写节点名。
+func jobSlotText(s *snapshot, j jobInfo) string {
+	if s == nil || len(j.Pods) == 0 {
+		return ""
+	}
+	owned := make(map[string]bool, len(j.Pods))
+	for _, p := range j.Pods {
+		owned[p] = true
+	}
+
+	// 本作业在各节点上的 Pod（用于兜底占位）：节点 → Pod 名
+	podsByNode := map[string][]string{}
+	for _, p := range s.Pods {
+		if p.Node == "" || p.GPU <= 0 || !owned[p.Name] {
+			continue
+		}
+		podsByNode[p.Node] = append(podsByNode[p.Node], p.Name)
+	}
+
+	var out []string
+	for _, n := range s.Nodes {
+		total := int(n.GPU)
+		if total <= 0 {
+			continue
+		}
+		alloc := parseAllocAnnotation(n.Annotations[allocAnnotationKey])
+		bad := parseUnhealthyAnnotation(n.Annotations[unhealthyAnnotationKey])
+		used := make([]string, total)
+		covered := map[string]bool{}
+		var mine []int
+		for idx, key := range alloc {
+			if idx < 0 || idx >= total {
+				continue
+			}
+			used[idx] = key
+			name := jobPodName(key)
+			covered[name] = true
+			if owned[name] {
+				mine = append(mine, idx+1)
+			}
+		}
+		// 注解缺这一格的 Pod：顺序占位补上（与 api.go 的 nodeViews 同规则，跳过已被占和坏卡）
+		for _, name := range podsByNode[n.Name] {
+			if covered[name] {
+				continue
+			}
+			want := int64(1) // 演示里每 Pod 一张卡；多卡 Pod 也按格数补齐
+			for _, p := range s.Pods {
+				if p.Name == name && p.Node == n.Name && p.GPU > want {
+					want = p.GPU
+				}
+			}
+			for idx := 0; idx < total && want > 0; idx++ {
+				if used[idx] != "" || bad[idx] {
+					continue
+				}
+				used[idx] = n.Name + "/" + name
+				mine = append(mine, idx+1)
+				want--
+			}
+			covered[name] = true
+		}
+		if len(mine) == 0 {
+			continue
+		}
+		out = append(out, n.Name+" 卡位 "+slotRangeText(mine))
+	}
+	return strings.Join(out, "、")
+}
+
+// queueBorrowNote 给事件补一句借用情况，对齐原型里 `queue=dept-c · 未借用` 的写法：
+// 队列占用超过自身 nominal 配额就是借用（超额部分），否则未借用。
+func queueBorrowNote(s *snapshot, name string) string {
+	if s == nil || name == "" {
+		return ""
+	}
+	for _, q := range s.Queues {
+		if q.Name != name {
+			continue
+		}
+		if q.Capability > 0 && q.Allocated > q.Capability {
+			return fmt.Sprintf("借用 %d 张", q.Allocated-q.Capability)
+		}
+		return "未借用"
+	}
+	return ""
+}
+
 // ---------------------------------------------------------------- 快照 diff
 
 // diff 把两次快照之间的变化翻译成调度事件。
@@ -193,23 +346,49 @@ func (a *App) diff(s *snapshot) {
 		}
 		cards := jobCards(j)
 		meta := fmt.Sprintf("PodGroup %s · queue=%s · minMember=%d · %d 卡/Pod · 合计 %d 张卡", pgName, j.Queue, j.MinMember, j.GPUPerPod, cards)
+		// 「占了哪几张卡」是调度事件里最该说清的一件事：只说「8 张卡」读者还得自己去卡位图上数。
+		// 卡位文案落地时算一次并缓存，整组结束时用上一次的真实卡位写「回收」。
+		slots := jobSlotText(s, j)
 		switch pg {
 		case "Running":
 			lv = "ok"
-			// 卡数是调度事件里最常被追问的一项（"这次吃了一整台还是半台"），
-			// 所以正文必须写出来，不能只在 meta 里放 minMember × GPUPerPod 让人自己算。
-			msg = fmt.Sprintf("<b>%s</b> PodGroup 满足 gang：%d 个 Pod 落地，占用 %d 张卡", j.Name, j.Running, cards)
+			// 正文对齐原型写法：`at4 绑定至 gpu-node-01 卡位 #1-#4、gpu-node-02 卡位 #1-#4，占用 8 张卡`
+			if slots != "" {
+				msg = fmt.Sprintf("<b>%s</b> 绑定至 %s，占用 %d 张卡", j.Name, slots, cards)
+				a.events.setSlotText(key, slots)
+			} else {
+				// 注解还没跟上（代理 5s 一轮）：先按节点写，不编造卡位号
+				msg = fmt.Sprintf("<b>%s</b> 绑定至 %s，占用 %d 张卡", j.Name, strings.Join(j.NodeNames, "、"), cards)
+			}
+			meta = fmt.Sprintf("queue=%s · 占用 %d 张卡", j.Queue, cards)
+			if note := queueBorrowNote(s, j.Queue); note != "" {
+				meta += " · " + note
+			}
 			if len(j.NodeNames) > 0 {
 				meta += " · 节点 " + strings.Join(j.NodeNames, ",")
 			}
 		case "Inqueue":
-			msg = fmt.Sprintf("<b>%s</b> PodGroup 进入队列：需 %d 张卡，等 gang 满足与卡位空出", j.Name, cards)
+			msg = fmt.Sprintf("<b>%s</b> 进入队列：需 %d 张卡，等 gang 满足与卡位空出", j.Name, cards)
+			meta = fmt.Sprintf("queue=%s · 需 %d 张卡", j.Queue, cards)
+			if note := queueBorrowNote(s, j.Queue); note != "" {
+				meta += " · " + note
+			}
 		case "Completed", "Succeeded":
 			lv = "ok"
-			msg = fmt.Sprintf("<b>%s</b> PodGroup 整组结束，回收 %d 张卡", j.Name, cards)
+			if last := a.events.getSlotText(key); last != "" {
+				msg = fmt.Sprintf("<b>%s</b> 整组结束，回收 %d 张卡（原占 %s）", j.Name, cards, last)
+			} else {
+				msg = fmt.Sprintf("<b>%s</b> 整组结束，回收 %d 张卡", j.Name, cards)
+			}
+			meta = fmt.Sprintf("queue=%s · 回收 %d 张卡", j.Queue, cards)
 		case "Failed", "Aborted":
 			lv = "err"
-			msg = fmt.Sprintf("<b>%s</b> PodGroup 以失败结束，回收 %d 张卡", j.Name, cards)
+			if last := a.events.getSlotText(key); last != "" {
+				msg = fmt.Sprintf("<b>%s</b> 以失败结束，回收 %d 张卡（原占 %s）", j.Name, cards, last)
+			} else {
+				msg = fmt.Sprintf("<b>%s</b> 以失败结束，回收 %d 张卡", j.Name, cards)
+			}
+			meta = fmt.Sprintf("queue=%s · 回收 %d 张卡", j.Queue, cards)
 		}
 		a.events.add(Event{Time: time.Now(), Level: lv, Kind: "podgroup", Subject: j.Name, Message: msg, Meta: meta, Source: "podgroup-diff"})
 	}

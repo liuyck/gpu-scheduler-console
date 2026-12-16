@@ -439,7 +439,7 @@ Volcano 没有事件流 API，时间线由多路合并（每条带 `source`，�
 
 | source | 来源 | 例子 |
 |---|---|---|
-| `podgroup-diff` | 每轮快照里 `PodGroup.status.phase` 的变化 | "train-llm-01 PodGroup 进入队列：需 8 张卡"、"PodGroup 满足 gang：4 个 Pod 落地，占用 8 张卡"、"整组结束，回收 8 张卡" |
+| `podgroup-diff` | 每轮快照里 `PodGroup.status.phase` 的变化 | "at6 进入队列：需 4 张卡，等 gang 满足与卡位空出"、"at6 绑定至 gpu-node-01 卡位 #1、#3-#4、gpu-node-02 卡位 #6，占用 4 张卡"、"at7 整组结束，回收 2 张卡（原占 gpu-node-02 卡位 #1-#2）" |
 | `volcano-condition` | PodGroup condition 变化（Unschedulable） | "train-b gang 无法满足：缺 4 张" |
 | `k8s-event` | 原生 `events.k8s.io` 中 **InvolvedObject.Kind=PodGroup** 的事件 | "gang 状态：整组还没凑齐" |
 | `kueue-condition` | Workload 的 `Evicted` / `Preempted` 条件（落点为「PodGroup 被收回」） | "trrain-test-2 的 PodGroup 被队列 dept-b 抢占（cohort 内回收）：回收 8 张卡…" |
