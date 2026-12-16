@@ -1403,6 +1403,9 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		Zone              string `json:"zone"`
 		ZonePreference    string `json:"zonePreference"`
 		NetworkPreference string `json:"networkPreference"`
+		// NetworkHard 是页面上那个勾选框：勾了就真的写 nodeSelector（硬过滤），
+		// 不勾就只写注解（软打分）。默认 false。
+		NetworkHard bool `json:"networkHard"`
 		// Duration 是这个模拟任务的执行时长（秒）。容器是 sleep 出来的假负载，
 		// 时长就是「任务跑多久」本身，所以它是业务参数而不是写死的常量：
 		// 演示 gang/排队要短（默认 120 秒，两分钟就该看到 Completed），
@@ -1438,20 +1441,29 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		body.Image = "busybox:1.36"
 	}
 
-	// 可用区 / 网络只有**软偏好**一种语义：只写 Pod 注解，由 zoneaware 插件（AddNodeOrderFn）打分，
+	// 可用区 / 网络默认是**软偏好**：只写 Pod 注解，由 zoneaware 插件（AddNodeOrderFn）打分，
 	// 可用区命中 70 分、网络命中 30 分；没有节点可放时会退到别的区照样跑起来 —— 这才是「偏好」。
 	//
-	// 这里刻意**不**再提供 nodeSelector 那条硬约束路：
-	//   - 它和打分是两层完全不同的机制，混在一个字段里时，候选先被砍成一个区，
-	//     注解那 70 分还没算就已经没得选，插件等于空转（实测：只写注解时偏好 az2 落 az2、
-	//     写个不存在的 az9 也能调度成功；一加 nodeSelector 就只剩排队）；
-	//   - 作业被硬约束卡住时，页面只能显示「等卡」，很难和「真的没卡」区分，演示和排障都被拖累。
-	// 老字段 zone 继续接受，但语义降级为「可用区软偏好」，不再产生 nodeSelector。
+	// 硬约束是**独立的勾选框**（networkHard），不是偏好的隐含语义：勾了才写
+	// `nodeSelector network.class=<值>`，候选节点在打分之前就被砍到该网络面。
+	// 两者必须分开表达，因为混在一个字段里时「注解 30 分还没算，候选已经只剩一半」，
+	// 插件等于空转（实测：只写注解时偏好 az2 落 az2、写不存在的 az9 也能调度成功；
+	// 一加 nodeSelector 就只剩排队）。页面上默认不勾，演示打分用软、演示过滤器用硬。
 	zonePref := strings.ToLower(strings.TrimSpace(body.ZonePreference))
 	if zonePref == "" {
 		zonePref = strings.ToLower(strings.TrimSpace(body.Zone))
 	}
 	netPref := strings.ToLower(strings.TrimSpace(body.NetworkPreference))
+	netHard := ""
+	if body.NetworkHard {
+		if netPref == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": "勾选了「网络硬约束」但没选网络：硬约束需要一个具体的 network.class 值才能写 nodeSelector",
+			})
+			return
+		}
+		netHard = netPref
+	}
 	for _, f := range []struct{ name, val string }{
 		{"zonePreference", zonePref}, {"networkPreference", netPref},
 	} {
@@ -1707,6 +1719,12 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		delete(job["spec"].(map[string]interface{})["template"].(map[string]interface{})["spec"].(map[string]interface{}), "priorityClassName")
 		delete(pg["spec"].(map[string]interface{}), "priorityClassName")
 	}
+	// 勾了「网络硬约束」才写 nodeSelector —— 这是真过滤，predicates 阶段就把别的网络面排掉，
+	// 位于 zoneaware 打分之前。不勾时 Pod 模板上一律不写，保证演示打分那条路径不被意外砍窄。
+	if netHard != "" {
+		podSpec := job["spec"].(map[string]interface{})["template"].(map[string]interface{})["spec"].(map[string]interface{})
+		podSpec["nodeSelector"] = map[string]interface{}{"network.class": netHard}
+	}
 	// 落点偏好也记到 Job 注解上：kubectl describe 就能看到这个作业当初要的是哪个区/哪种网络，
 	// 不用去翻提交时填了什么。
 	jobAnn := job["metadata"].(map[string]interface{})["annotations"].(map[string]interface{})
@@ -1715,6 +1733,9 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if netPref != "" {
 		jobAnn["console.network-preference"] = netPref
+	}
+	if netHard != "" {
+		jobAnn["console.network-hard"] = netHard
 	}
 	jobObj, err := a.cluster.dyn.Resource(gvrBatchJob).Namespace(body.Namespace).
 		Create(ctx, &unstructured.Unstructured{Object: job}, metav1.CreateOptions{})
@@ -1745,6 +1766,9 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if netPref != "" {
 		placeNote += "，网络偏好 " + netPref + "（软，打分）"
+	}
+	if netHard != "" {
+		placeNote += "，网络硬约束 " + netHard + "（nodeSelector network.class）"
 	}
 	submitDetail := fmt.Sprintf("提交作业 %s：队列 %s，%d Pod × %d 卡（minAvailable=%d，%s，执行 %d 秒%s）",
 		body.Name, body.Queue, body.Replicas, body.GPUPerPod, body.MinAvailable, priorityLabel(body.PriorityCls), body.Duration, placeNote)

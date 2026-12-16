@@ -272,7 +272,12 @@
     var body = fields.map(function (f, i) {
       var id = 'fmField' + i;
       var ctl;
-      if (f.options) {
+      if (f.check) {
+        // 勾选框：同一行里左边方框、右边说明。用原型样式表里已有的字号/颜色，不新增 CSS。
+        ctl = '<label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-body);cursor:pointer">'
+          + '<input type="checkbox" id="' + id + '"' + (f.value ? ' checked' : '') + ' style="width:16px;height:16px">'
+          + '<span>' + esc(f.check) + '</span></label>';
+      } else if (f.options) {
         ctl = '<select class="select" id="' + id + '" style="width:100%">'
           + f.options.map(function (o) {
             return '<option value="' + esc(o.value) + '"' + (String(o.value) === String(f.value) ? ' selected' : '') + '>'
@@ -297,7 +302,9 @@
       var values = {};
       fields.forEach(function (f, i) {
         var el = document.getElementById('fmField' + i);
-        values[f.key] = el ? el.value.trim() : '';
+        if (!el) { values[f.key] = ''; return; }
+        if (f.check) { values[f.key] = el.checked ? 'true' : ''; return; }
+        values[f.key] = el.value.trim();
       });
       onSubmit(values, document.getElementById('fmSubmit'));
     };
@@ -393,12 +400,14 @@
     return out;
   }
 
-  // 任务详情里的「落点偏好」：只有软偏好一种语义（写注解、走打分），
-  // 说清是软的，用户看到作业落在别的网络面/可用区就不会以为调度器坏了。
+  // 任务详情里的「落点偏好」：软偏好与硬约束分开写。
+  // 只写「偏好 rdma」而不说清软硬，用户看到作业停在排队会以为调度器坏了；
+  // 反过来硬约束只写「rdma」，也会让人以为它会退让。
   function placeIntentText(j) {
     var parts = [];
     if (j.zonePref) parts.push('可用区偏好 ' + j.zonePref + '（软 · 打分）');
     if (j.netPref) parts.push('网络偏好 ' + j.netPref + '（软 · 打分）');
+    if (j.netHard) parts.push('网络硬约束 ' + j.netHard + '（nodeSelector，不可退让）');
     return parts.length ? parts.join(' · ') : '未设（由 Volcano 默认策略选节点）';
   }
 
@@ -428,6 +437,12 @@
         hint: '只写注解 preferred-network，命中 +30 分；rdma 没卡时会落到 tcp 节点照样跑起来，不是硬约束'
       },
       {
+        // 硬约束是**独立勾选**，不是偏好的隐含语义：勾了才写 nodeSelector network.class，
+        // 在 predicates 阶段就把别的网络面排掉（位于打分之前）。默认不勾，保证演示打分那条路径是软的。
+        key: 'networkHard', check: '作为硬约束（写 nodeSelector，必须落在这个网络面）', value: '',
+        hint: '勾上后作业只能落在该网络面的节点：卡不够就排队（原因显示「亲和性不满足」），不会退让到别的网络'
+      },
+      {
         // 容器是 sleep 出来的模拟负载，所以「跑多久」就是任务本身的参数，默认 2 分钟。
         key: 'duration', label: '执行时长（秒）', value: '120', numeric: true,
         hint: '模拟负载的 sleep 秒数，跑完作业即 Completed；想看长跑占卡效果再调大'
@@ -441,9 +456,10 @@
         gpuPerPod: parseInt(v.gpuPerPod, 10) || 1,
         replicas: replicas, minAvailable: minAvailable,
         duration: parseInt(v.duration, 10) || 120,
-        // 页面只暴露网络偏好（软，只写注解）。zonePreference / zoneHard 后端仍支持，
-        // 需要时用 API 直接传，不占演示表单的位置。
-        networkPreference: v.networkPreference || ''
+        // 页面只暴露网络偏好（软，只写注解）+ 一个「作为硬约束」的勾选（写 nodeSelector）。
+        // zonePreference 后端仍支持，需要时用 API 直接传，不占演示表单的位置。
+        networkPreference: v.networkPreference || '',
+        networkHard: v.networkHard === 'true'
       }).then(function () {
         // 超额不再拒绝、也不弹窗提示：作业照常创建，会排队与否由调度器决定，
         // 页面上队列条的 queued 和事件时间线里那条 warn 记录足够说明情况。

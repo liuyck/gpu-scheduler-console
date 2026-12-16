@@ -62,10 +62,12 @@ type webJob struct {
 	ReasonTag string   `json:"reasonLabel"`
 	Orphan    bool     `json:"orphan"`
 	Evidence  []string `json:"evidence"`
-	// 落点偏好：只写注解，由 zoneaware 插件打分。
-	// 页面上要能看到作业当初要的是哪个区 / 哪种网络，否则「要了 az1 却落 az2」看起来像 bug。
+	// 落点偏好：软偏好只写注解，由 zoneaware 打分；netHard（勾选框）是真 nodeSelector。
+	// 页面上必须能区分这两者，否则「勾了硬约束却一直排队」看起来像调度器坏了。
 	ZonePref string `json:"zonePref"`
 	NetPref  string `json:"netPref"`
+	// NetHard 是网络硬约束的值（命中才有值），等价于 Pod 模板里的 nodeSelector network.class
+	NetHard string `json:"netHard"`
 }
 
 type webNode struct {
@@ -182,6 +184,7 @@ func (a *App) handleWeb(w http.ResponseWriter, r *http.Request) {
 			Orphan: j.Orphan, Evidence: r2.Evidence,
 			ZonePref: j.Annotations["console.zone-preference"],
 			NetPref:  j.Annotations["console.network-preference"],
+			NetHard:  j.Annotations["console.network-hard"],
 		})
 	}
 

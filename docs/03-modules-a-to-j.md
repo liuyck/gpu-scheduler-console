@@ -274,8 +274,8 @@ REG=172.31.11.166:5000 bash scheduler-plugin/zoneaware/test-h.sh
 **边界**：打分只影响"多个满足 predicates 的节点之间的选择"。偏好不存在（如声明 `az9`）不会失败，
 只是所有节点都拿不到加分，最终按默认策略落一个——这正是"软偏好"的含义。
 `h-hard-az2` 那条用例是用手写 YAML 的 `nodeSelector` 做的对照组，验证「硬约束确实能锁区」；
-控制台本身**不再提供硬约束**（`zoneHard` 已删），提交表单只留**网络偏好**一栏，写
-`scheduler.zoneaware.volcano.sh/preferred-network` 注解、走 `zoneaware` 打分。
+控制台里同一件事由提交表单的**勾选框**表达：网络偏好选好后，勾上「作为硬约束」才写
+`nodeSelector network.class`，不勾就只写注解走打分。默认不勾。
 
 ---
 
