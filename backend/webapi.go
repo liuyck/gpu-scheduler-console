@@ -66,6 +66,9 @@ type webJob struct {
 	// 页面上要能看到作业当初要的是哪个区 / 哪种网络，否则「要了 az1 却落 az2」看起来像 bug。
 	ZonePref string `json:"zonePref"`
 	NetPref  string `json:"netPref"`
+	// ZoneHard 是硬亲和（required nodeAffinity 到 topology.zone），和上面两个软偏好不是一种东西：
+	// 软偏好落错区仍会跑起来，硬亲和落不下就排队，页面必须能分开说。
+	ZoneHard string `json:"zoneHard"`
 }
 
 type webNode struct {
@@ -182,6 +185,7 @@ func (a *App) handleWeb(w http.ResponseWriter, r *http.Request) {
 			Orphan: j.Orphan, Evidence: r2.Evidence,
 			ZonePref: j.Annotations["console.zone-preference"],
 			NetPref:  j.Annotations["console.network-preference"],
+			ZoneHard: j.Annotations["console.zone-hard"],
 		})
 	}
 

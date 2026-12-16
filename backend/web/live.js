@@ -397,6 +397,7 @@
   // 说清是软的，用户看到作业落在别的网络面/可用区就不会以为调度器坏了。
   function placeIntentText(j) {
     var parts = [];
+    if (j.zoneHard) parts.push('区域硬亲和 ' + j.zoneHard + '（硬 · nodeAffinity，只落该区）');
     if (j.zonePref) parts.push('可用区偏好 ' + j.zonePref + '（软 · 打分）');
     if (j.netPref) parts.push('网络偏好 ' + j.netPref + '（软 · 打分）');
     return parts.length ? parts.join(' · ') : '未设（由 Volcano 默认策略选节点）';
@@ -416,16 +417,18 @@
         hint: 'Volcano 的 gang 语义：凑不满这个数，整组都不启动；一般填 Pod 数量'
       },
       {
-        // 演示只留这一项偏好：网络面是唯一「三个节点被分成两拨」的维度
-        // （gpu-node-01/02=rdma，gpu-node-03=tcp），选 rdma 就能看到落点被拉走；
-        // 而且它天然是软的——rdma 没卡时任务照样落在 tcp 节点跑起来，正好用来讲「打分不是过滤」。
-        //
-        // 可用区偏好（zonePreference）后端仍支持（只写注解、软偏好），但页面上不暴露：
-        // 三台机器里 az2 只有一台，选了几乎必然命中，看不出打分的作用。
-        // 可用区硬约束（zoneHard）**已从后端删除**，不再支持，不要再传。
+        // 软偏好：只写注解，zoneaware 打分。rdma 没卡时会落到 tcp 照样跑起来。
         key: 'networkPreference', label: '网络偏好（软 · zoneaware 打分）', value: '',
         options: placeOptions('net'),
         hint: '只写注解 preferred-network，命中 +30 分；rdma 没卡时会落到 tcp 节点照样跑起来，不是硬约束'
+      },
+      {
+        // 硬亲和：写 required nodeAffinity（topology.zone），是过滤而不是打分。
+        // 演示亲和性就看这一项：选了 az1，Pod 只可能出现在 gpu-node-01/02；
+        // 该区没卡时不是「换到别的区跑」，而是整组排队等卡——这正是硬约束和软偏好的区别。
+        key: 'zoneHard', label: '区域硬亲和（硬 · nodeAffinity）', value: '',
+        options: placeOptions('zone'),
+        hint: '写 required nodeAffinity，别的可用区一律不调度；该区没卡就整组排队，不会降级到别的区'
       },
       {
         // 容器是 sleep 出来的模拟负载，所以「跑多久」就是任务本身的参数，默认 2 分钟。
@@ -441,9 +444,9 @@
         gpuPerPod: parseInt(v.gpuPerPod, 10) || 1,
         replicas: replicas, minAvailable: minAvailable,
         duration: parseInt(v.duration, 10) || 120,
-        // 页面只暴露网络偏好（软，只写注解）。zonePreference 后端仍支持、需要时用 API 直接传；
-        // zoneHard 已从后端删除（用户明确"不要硬约束"），不要再传。
-        networkPreference: v.networkPreference || ''
+        // 软偏好 + 硬亲和分开传：前者进注解打分，后者落成 required nodeAffinity。
+        networkPreference: v.networkPreference || '',
+        zoneHard: v.zoneHard || ''
       }).then(function () {
         // 超额不再拒绝、也不弹窗提示：作业照常创建，会排队与否由调度器决定，
         // 页面上队列条的 queued 和事件时间线里那条 warn 记录足够说明情况。

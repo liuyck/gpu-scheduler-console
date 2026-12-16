@@ -64,6 +64,13 @@ nodeSelector = map[string]interface{}{"topology.zone": body.Zone}    // 硬过�
 > → "不需要硬约束" → "去掉这个硬约束勾选"。落地结果是：`zoneHard` 字段与 `nodeSelector` 写入**全部删除**
 > （提交 `8eb16fc`），`POST /api/jobs` 只收 `zone` / `zonePreference` / `networkPreference` 三个兼容字段，
 > 表单只剩**一个网络偏好下拉**。本节记录的是当时的诊断与首版修法，不代表当前接口形状。
+>
+> **再回补（2026-12-16 晚）：只回补"区域硬亲和"，形态换了**。用户要演示亲和性，要求表单里加回硬约束。
+> 这次不再用 `nodeSelector`，而是 `requiredDuringSchedulingIgnoredDuringExecution` 的
+> `nodeAffinity`（`topology.zone In [值]`）：语义同样是"不满足就不调度"，但对象类型不同——
+> 页面和事件能引到「亲和性不满足」，而 `nodeSelector` 会和其它 `matchLabels` 混在一起说不清。
+> 另外 `zoneHard` 的取值必须落在**真实存在且 Ready 的节点**所属可用区上，否则提交即 400（列出可选可区），
+> 不留死作业。软偏好 `networkPreference` 保持原样：一软一硬，两个下拉，演示时正好对照。
 
 **教训**：一个字段同时表达「偏好」和「约束」时，弱的那层永远不起作用。调度类参数要么软要么硬，必须显式区分。
 

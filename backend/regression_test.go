@@ -462,6 +462,68 @@ func TestSlotPendingEmitsFirmSetEvent(t *testing.T) {
 	}
 }
 
+// 区域硬亲和是**过滤**，不是打分：必须落成 Pod 模板上的 required nodeAffinity，
+// 并且取值只能落在真实可用区上（写个 az9 会留下一个永远 Pending 的死作业）。
+func TestSubmitZoneHardAffinity(t *testing.T) {
+	w := newWorld(t)
+	cl := w.build(t)
+	a := newApp(cl)
+	mustSnapshot(t, a)
+	mux, err := routes(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/jobs", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := post(`{"name":"hard-az1","namespace":"gpu-pool","queue":"dept-a","replicas":2,"gpuPerPod":1,"zoneHard":"az1"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("硬亲和提交应成功，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	obj, err := cl.dyn.Resource(gvrBatchJob).Namespace("gpu-pool").Get(context.Background(), "hard-az1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("作业没建出来: %v", err)
+	}
+	terms, _, _ := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "affinity",
+		"nodeAffinity", "requiredDuringSchedulingIgnoredDuringExecution", "nodeSelectorTerms")
+	if len(terms) != 1 {
+		t.Fatalf("应写一组 required nodeAffinity，实际 %v", terms)
+	}
+	exprs, _ := terms[0].(map[string]interface{})["matchExpressions"].([]interface{})
+	if len(exprs) != 1 {
+		t.Fatalf("应只有一条 matchExpressions，实际 %v", exprs)
+	}
+	e := exprs[0].(map[string]interface{})
+	vals, _ := e["values"].([]interface{})
+	if e["key"] != "topology.zone" || e["operator"] != "In" || len(vals) != 1 || vals[0] != "az1" {
+		t.Fatalf("硬亲和应是 topology.zone In [az1]，实际 %v", e)
+	}
+	if got := obj.GetAnnotations()["console.zone-hard"]; got != "az1" {
+		t.Fatalf("Job 注解应记下硬亲和 az1，实际 %q", got)
+	}
+	// 硬亲和与软偏好是两种机制：硬亲和生效时不该再写「偏好某个区」的注解去和它打架。
+	ann, _, _ := unstructured.NestedStringMap(obj.Object, "spec", "template", "metadata", "annotations")
+	if _, ok := ann["scheduler.zoneaware.volcano.sh/preferred-zone"]; ok {
+		t.Fatalf("硬亲和不该同时写 preferred-zone 注解，实际 %v", ann)
+	}
+
+	// 不存在的可用区：直接 400，不建对象。
+	if rec := post(`{"name":"hard-az9","namespace":"gpu-pool","queue":"dept-a","replicas":1,"gpuPerPod":1,"zoneHard":"az9"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("不存在的可用区应 400，实际 %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "az1") {
+		t.Fatalf("报错里要列出可用区，实际 %s", rec.Body.String())
+	}
+	if _, err := cl.dyn.Resource(gvrBatchJob).Namespace("gpu-pool").Get(context.Background(), "hard-az9", metav1.GetOptions{}); err == nil {
+		t.Fatal("被拒绝的提交不该留下 Job 对象")
+	}
+}
+
 // 控制台改配额会把 ClusterQueue.spec.preemption 整块 merge patch 覆盖掉，
 // 之前覆盖进去的 reclaimWithinCohort 写死成 LowerPriority，把 YAML 里建好的 Any
 // 悄悄降级了（cq-dept-c 就这么漂移的）。全员 priority=0 时 LowerPriority 抢不动平级，

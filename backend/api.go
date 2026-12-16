@@ -1492,6 +1492,10 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		Zone              string `json:"zone"`
 		ZonePreference    string `json:"zonePreference"`
 		NetworkPreference string `json:"networkPreference"`
+		// ZoneHard 是**硬亲和**：写进 Pod 模板的 required nodeAffinity（topology.zone In [值]），
+		// 不满足就排队，绝不会落到别的区。和上面两个软偏好是两种机制，必须分开表达：
+		// 软偏好只影响打分，硬亲和直接过滤候选节点。
+		ZoneHard string `json:"zoneHard"`
 		// Duration 是这个模拟任务的执行时长（秒）。容器是 sleep 出来的假负载，
 		// 时长就是「任务跑多久」本身，所以它是业务参数而不是写死的常量：
 		// 演示 gang/排队要短（默认 120 秒，两分钟就该看到 Completed），
@@ -1541,8 +1545,11 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		zonePref = strings.ToLower(strings.TrimSpace(body.Zone))
 	}
 	netPref := strings.ToLower(strings.TrimSpace(body.NetworkPreference))
+	// 硬亲和：只接受集群里真实存在的可用区，避免演示时提交一个 az9 当场变成
+	// 「永远 Pending、事件只有一句亲和性不满足」——那种失败是输入错误，不该让调度器背锅。
+	zoneHard := strings.ToLower(strings.TrimSpace(body.ZoneHard))
 	for _, f := range []struct{ name, val string }{
-		{"zonePreference", zonePref}, {"networkPreference", netPref},
+		{"zonePreference", zonePref}, {"networkPreference", netPref}, {"zoneHard", zoneHard},
 	} {
 		if f.val == "" {
 			continue
@@ -1590,6 +1597,27 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	if s == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "快照未就绪"})
 		return
+	}
+	// 硬亲和的取值必须落在真实可用区上：required nodeAffinity 没有兜底，
+	// 写错一个 az9 就是整组 Pod 永远 Pending。宁可提交时 400，也不要留一个死作业在演示里。
+	if zoneHard != "" {
+		zones := map[string]int{}
+		for _, n := range s.Nodes {
+			if n.Zone != "" && n.Ready {
+				zones[n.Zone]++
+			}
+		}
+		if zones[zoneHard] == 0 {
+			var have []string
+			for z, c := range zones {
+				have = append(have, fmt.Sprintf("%s（%d 节点）", z, c))
+			}
+			sort.Strings(have)
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": fmt.Sprintf("区域硬亲和 %q 在集群里没有可用节点；现有可用区：%s", zoneHard, strings.Join(have, " / ")),
+			})
+			return
+		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
@@ -1676,7 +1704,8 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		"scheduling.k8s.io/group-name": body.Name,
 	}
 	// 软偏好只写注解：这是 zoneaware 插件的唯一输入，不参与任何过滤。
-	if zonePref != "" {
+	// 硬亲和优先：它已经把候选砍到一个区，再写「偏好另一个区」只会让日志和页面互相矛盾。
+	if zonePref != "" && zoneHard == "" {
 		podAnn["scheduler.zoneaware.volcano.sh/preferred-zone"] = zonePref
 	}
 	if netPref != "" {
@@ -1790,6 +1819,24 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 			},
 		},
 	}
+	// 硬亲和落在 Pod 模板的 required nodeAffinity 上（不是 nodeSelector）：
+	// 语义一样是「不满足就不调度」，但 nodeAffinity 会被页面/事件识别成「亲和性不满足」，
+	// 和「节点不满足 nodeSelector」区分得开，排障时一眼能看出是用户自己加的条件。
+	if zoneHard != "" {
+		_ = unstructured.SetNestedMap(job, map[string]interface{}{
+			"nodeAffinity": map[string]interface{}{
+				"requiredDuringSchedulingIgnoredDuringExecution": map[string]interface{}{
+					"nodeSelectorTerms": []interface{}{map[string]interface{}{
+						"matchExpressions": []interface{}{map[string]interface{}{
+							"key":      "topology.zone",
+							"operator": "In",
+							"values":   []interface{}{zoneHard},
+						}},
+					}},
+				},
+			},
+		}, "spec", "template", "spec", "affinity")
+	}
 	// 没指定优先级时把 priorityClassName 摘掉（空字符串会让 apiserver 校验失败，
 	// 写 "gpu-normal" 又会让新作业默认高于老作业、一提交就抢占）。
 	if body.PriorityCls == "" {
@@ -1804,6 +1851,10 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if netPref != "" {
 		jobAnn["console.network-preference"] = netPref
+	}
+	if zoneHard != "" {
+		// 硬亲和是「作业自己的约束」，不只写偏好：页面要靠它把软硬两种落点意图分开显示。
+		jobAnn["console.zone-hard"] = zoneHard
 	}
 	jobObj, err := a.cluster.dyn.Resource(gvrBatchJob).Namespace(body.Namespace).
 		Create(ctx, &unstructured.Unstructured{Object: job}, metav1.CreateOptions{})
@@ -1829,7 +1880,10 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 
 	// 落点意图也写进审计：出现「为什么落在这个区」的疑问时，这行就是答案。
 	var placeNote string
-	if zonePref != "" {
+	if zoneHard != "" {
+		placeNote += "，可用区硬亲和 " + zoneHard + "（required nodeAffinity，别的区一律不调度）"
+	}
+	if zonePref != "" && zoneHard == "" {
 		placeNote += "，可用区偏好 " + zonePref + "（软，打分）"
 	}
 	if netPref != "" {

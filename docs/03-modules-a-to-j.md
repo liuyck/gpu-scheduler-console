@@ -278,9 +278,18 @@ REG=172.31.11.166:5000 bash scheduler-plugin/zoneaware/test-h.sh
 
 **边界**：打分只影响"多个满足 predicates 的节点之间的选择"。偏好不存在（如声明 `az9`）不会失败，
 只是所有节点都拿不到加分，最终按默认策略落一个——这正是"软偏好"的含义。
-`h-hard-az2` 那条用例是用手写 YAML 的 `nodeSelector` 做的对照组，验证「硬约束确实能锁区」；
-控制台本身**不再提供硬约束**（`zoneHard` 已删），提交表单只留**网络偏好**一栏，写
-`scheduler.zoneaware.volcano.sh/preferred-network` 注解、走 `zoneaware` 打分。
+`h-hard-az2` 那条用例是用手写 YAML 的 `nodeSelector` 做的对照组，验证「硬约束确实能锁区」。
+
+**控制台侧的硬亲和（2026-12-16 晚加回）**：提交表单现在有两栏，一软一硬，正好拿来做对照：
+
+| 表单字段 | 落到 Pod 上是什么 | 语义 |
+|---|---|---|
+| 网络偏好（软） | 注解 `scheduler.zoneaware.volcano.sh/preferred-network` | 只打分；rdma 没卡时照样落到 tcp 节点跑起来 |
+| 区域硬亲和（硬） | `affinity.nodeAffinity.required...nodeSelectorTerms[].matchExpressions`（`topology.zone In [值]`） | 过滤；该区没卡就整组排队，绝不降级到别的区 |
+
+实测（真集群，`az-hard1` 硬亲和 az1 / `az-hard2` 硬亲和 az2，各 1 Pod × 1 卡）：
+两个 Pod 分别落在 `gpu-node-01`（az1）与 `gpu-node-03`（az2），Pod 上的
+`nodeAffinity` 与提交值一致；提交 `az9` 直接 400 并列出可选可用区。
 
 ---
 
