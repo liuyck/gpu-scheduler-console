@@ -276,8 +276,8 @@
         {
           key: 'enable', label: '启用潮汐调度', value: cur.enabled ? 'yes' : 'no',
           options: [
-            { value: 'no', label: '关闭 · 撤掉标签和插件，所有节点全时段可用' },
-            { value: 'yes', label: '开启 · 按时间窗把 tcp 节点分时借给训练' }
+            { value: 'no', label: '关闭' },
+            { value: 'yes', label: '开启' }
           ],
           hint: '状态：' + (cur.enabled ? '已启用' : '未启用') + '；' + inWin
             + '；下次切换 ' + (cur.nextSwitch || '—')
