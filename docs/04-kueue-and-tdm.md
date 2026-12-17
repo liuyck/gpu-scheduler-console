@@ -149,14 +149,25 @@
 
   子命令 `setup / day / night / real / train / infer / status / restore`；`day`、`night` 是
   「演示加速」——把窗口临时改成已过期 / 含当前时刻，语义与真实 08:00、20:00 一致，讲完用 `real` 回口径。
-  **只装 `tdm`、不装 `shuffle`**：本场景靠 tdm 自己的 `victimsFn` 按窗口驱逐，不需要 shuffle
-  （`shuffle` 曾在脏节点账本上触发 `Resource.Sub` 断言 panic，这里刻意不引入）。
+  **`tdm` 与 `shuffle` 必须同时装**：tdm 的 `victimsFn` 只负责「报候选」，真正执行删除的是
+  `shuffle` action（v1.12.0 里 `ssn.VictimTasks()` 的唯一调用者，见 `actions/shuffle/shuffle.go`）。
+  缺 `shuffle` 时窗口外一个 Pod 都不会被驱逐，日志里连一条 `will be evicted` 都没有
+  （2026-12-17 在 gpu-node-03 上实测：4 个 preemptable Pod 越过 11:20 窗口后一直 Running，
+  直到 11:40 手动删作业才走）。
 
-**一个必须讲清的实现事实（源码 `pkg/scheduler/plugins/tdm/tdm.go` + 实测）**：TDM 的窗口关闭驱逐
-挂在 `ssn.AddVictimTasksFns` 上，**只有 `preempt` 动作在找 victim 时才会被调用**，每轮每个作业最多
-`maxUnavailable/minAvailable` 推出来的数量（默认 1 个 Pod），并被 `tdm.evict.period`（演示值 20s）节流。
-所以「窗口一到点就把节点清空」并不会发生：**没有排队作业在抢资源时，窗口外节点上的潮汐 Pod 会继续跑**，
-只是新任务再也进不去。演示时要把这一条讲在前面，别承诺「到点自动清场」。
+**一个必须讲清的实现事实（源码 `pkg/scheduler/plugins/tdm/tdm.go` + `actions/shuffle/shuffle.go`）**：
+TDM 的驱逐挂在 `ssn.AddVictimTasksFns` 上，而这个扩展点**只被 `shuffle` action 消费**——
+`preempt` / `reclaim` 都不调用它，它们走的是 `PreemptableFn` / `ReclaimableFn`。`shuffle` 每个调度
+周期把 `Running` 任务整批交给 tdm，tdm 按窗口与 `tdm.evict.period`（演示值 20s）节流、每轮每个作业
+默认只挑 1 个 Pod（`maxVictims`，除非 PodGroup 上带 `volcano.sh/jdb-*` 注解改预算）。
+
+实测（2026-12-17）：开窗 12:00-13:30 让 2 Pod × 1 卡落在 `gpu-node-03`，把窗口改成 `03:00-03:05`
+（已过期）后 **10 秒内两个 Pod 进入 Terminating**，40 秒内变 Pending 并报
+`current time beyond revocable zone az2:03:00-03:05`；窗口重开后 30 秒内自动恢复 Running。
+
+一个已知副作用：`shuffle` 驱逐时会在 `Session.Evict → NodeInfo.RemoveTask → Resource.Sub` 上偶发
+`panic: resource is not sufficient to do operation`（缓存那边已因 Pod 删除事件扣过一次账，session 再扣一次），
+调度器会 CrashLoop 一次后自愈、驱逐继续完成。演示前先确认集群干净（无残留 Pod），能显著降低触发概率。
 - `scheduler-plugin/tdm/test-tdm.sh`：自包含 A→B→C（窗口内落地 / 越窗被驱逐并 Pending / 窗口重开
   自动恢复），窗口按当前 CST ±5 分钟自动算，退出时 trap 还原节点标签与调度器配置。
 - `scripts/tdm.sh on|close|off`：`close` 把该 zone 的窗口临时改成"已过期"并重启调度器，几十秒内

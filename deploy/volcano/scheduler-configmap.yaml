@@ -18,7 +18,10 @@ metadata:
   namespace: volcano-system
 data:
   volcano-scheduler.conf: |
-    actions: "enqueue, allocate, backfill, preempt, reclaim"
+    # shuffle 不能少：tdm 插件只在 VictimTasksFn 里「报候选」，真正执行删除的是
+    # shuffle action（v1.12.0 里 ssn.VictimTasks() 的唯一调用者）。没有 shuffle，
+    # 窗口外的 preemptable Pod 会一直 Running，一条驱逐记录都不会有。
+    actions: "enqueue, allocate, backfill, preempt, reclaim, shuffle"
     tiers:
       - plugins:
           - name: priority

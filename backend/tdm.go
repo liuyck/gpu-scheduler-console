@@ -226,6 +226,24 @@ func applyTDM(doc map[string]interface{}, zone, win string, enable bool) (string
 	return win, nil
 }
 
+// ensureShuffle 保证 actions 里带 shuffle。TDM 的 victimsFn 只负责"报候选"，
+// v1.12.0 里真正把候选删掉的是 shuffle action（ssn.VictimTasks() 的唯一调用者）。
+// 少了它，窗口外 preemptable Pod 会一直 Running，页面显示窗口已关但机器没空出来，
+// 所以启用 TDM 时顺手补上——用户看到的开关和实际行为才一致。
+func ensureShuffle(doc map[string]interface{}) (changed bool) {
+	raw, _ := doc["actions"].(string)
+	if strings.TrimSpace(raw) == "" {
+		return false
+	}
+	for _, a := range strings.Split(raw, ",") {
+		if strings.TrimSpace(a) == "shuffle" {
+			return false
+		}
+	}
+	doc["actions"] = strings.TrimSpace(raw) + ", shuffle"
+	return true
+}
+
 // tdmRestart 滚动重启调度器：配置只在启动时读一次，不重启等于白改。
 func (a *App) tdmRestart(ctx context.Context) error {
 	patch := fmt.Sprintf(`{"spec":{"template":{"metadata":{"annotations":{"gpu-console/restartedAt":%q}}}}}`,
@@ -438,6 +456,9 @@ func (a *App) handleTDMSet(w http.ResponseWriter, r *http.Request) {
 			winNote = fmt.Sprintf("窗口 %s 跨夜：%s 到次日 %s 开放", win, w2.Start, w2.End)
 		} else {
 			winNote = fmt.Sprintf("窗口 %s：%s-%s 开放，其余时间关闭", win, w2.Start, w2.End)
+		}
+		if ensureShuffle(doc) {
+			winNote += "；actions 里原本没有 shuffle，已补上（TDM 的越窗驱逐靠它执行）"
 		}
 	} else {
 		if _, err := applyTDM(doc, zone, "", false); err != nil {

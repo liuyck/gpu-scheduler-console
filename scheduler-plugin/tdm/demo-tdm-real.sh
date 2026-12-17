@@ -17,9 +17,11 @@
 # 用法：bash demo-tdm-real.sh setup|day|night|real|train|infer|status|restore
 # 依赖：kubectl 能直连集群（服务器上 root 直接可用）
 #
-# 只装 tdm、**不装 shuffle**：本场景靠 tdm 自己的 victimsFn 按窗口驱逐，
-# 不需要 shuffle 参与。之前那版加 shuffle 后曾在 9 卡脏账本上触发
-# Resource.Sub 断言 panic，这里刻意不引入。
+# 必须同时装 tdm 与 shuffle：tdm 只在 VictimTasksFn 里「报候选」，真正删 Pod 的是
+# shuffle action（v1.12.0 里 ssn.VictimTasks() 的唯一调用者）。缺 shuffle 时窗口外
+# 的 preemptable Pod 会一直 Running，日志里一条驱逐记录都没有（2026-12-17 实测过）。
+# 历史坑：11 月那版 shuffle 曾在 9 卡脏账本上触发 Resource.Sub 断言 panic，
+# 所以跑之前先把集群清干净，别在残留 Pod 上开 shuffle。
 set -uo pipefail
 NS=gpu-pool
 ZONE=tcp-night                             # 借用方视角：夜间训练机房

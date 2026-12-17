@@ -21,7 +21,7 @@ apply_conf() { # apply_conf <train-pool window> <infer-pool window>
   local train_win="$1" infer_win="$2"
   mkdir -p "$RUN_DIR"
   cat >"$CONF" <<EOF
-actions: "enqueue, allocate, backfill, preempt, reclaim"
+actions: "enqueue, allocate, backfill, preempt, reclaim, shuffle"
 tiers:
   - plugins:
       - name: priority
