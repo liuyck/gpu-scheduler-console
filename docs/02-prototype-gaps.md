@@ -11,7 +11,6 @@
 | 1 | `dept-a cap=8, used=10, borrow=2` | 借用这件事真实存在，但归属换了层：超额**准入**由 Kueue 的 cohort 判（`borrowWithinCohort`），Volcano 的 `capability` 只是本队列的落地上限。集群里能构造出 `used > cap`（从 cohort 借来的卡记在本队列名下） | 状态本身合理，口径必须写清：`borrow = max(used - cap, 0)`，多出来的那一段画斜纹；不能说"不可能存在" |
 | 2 | `dept-d used=2, lend=2`，同时 dept-a `borrow=2` | Volcano **没有 lend/borrow 字段**，只有 `allocated` 和 `deserved`。"借出"是 deserved 层面的概念：deserved 大于 allocated 的部分代表"我本该有但没用"，不是某个具体对象被谁拿走了 | "借出 2 张"没法直接读出来，只能按 `deserved - allocated` 推导，且必须标注为推导值 |
 | 3 | 三台节点 used 合计 18 张，KPI 18/24=75% | 节点槽位与 KPI 自洽（5+5+8=18） | 但 `dept-a used=10` 与 `dept-b 4 + dept-c 2 + dept-d 2` 相加也是 18 —— 与"dept-d 借出 2 张"重复计数：借出的卡既算在借方 used，又被算进自己 used。真实账本里一张卡**只能算一次** |
-| 4 | `nightly-train` 被 `train-multimodal` 抢占，而后者状态是 Pending（配额不足） | 抢占的先决条件是抢占者**已经被 enqueue 且能拿到资源**；一个卡在队列 capability 上的作业连 session 都进不去，不可能驱逐任何 Pod | "Pending 作业抢占别人"这个事件是假的 |
 
 ## 2. 状态机里不存在的两个槽位
 
@@ -47,8 +46,6 @@
 
 | 原型字段 | 问题 | 后端对应 |
 |---|---|---|
-| `JOBS[].gpu` | 语义混用：`train-llm-01 gpu:8 pods:1` 是"每 Pod 8 卡"，`ft-0918 gpu:4 pods:4` 是"总 4 卡" | 拆成 `gpuPerPod` + `gpuRequired (= minMember × gpuPerPod)`，界面同时展示 |
-| `JOBS[].min` | 只有数字，没有对应实体 | 映射到 `PodGroup.spec.minMember`（真实对象），详情页可直接 `kubectl get podgroup` 核对 |
 | `JOBS[].min / pods`（列表第 4 列） | 原型画的是 `min / pods`，两个都是提交时的配置值，整页永远是 `8 / 8`、`4 / 4`，**不回答 gang 有没有满足** | 换成 `running` 与 `minMember` 比：`已满足 4/4` / `未满足 0/8`；已结束的作业显示 `已结束（末次 N/M）`，因为 Pod 早退了，running 必然是 0。后端 `webJob` 为此补了 `running` 字段 |
 | `QUEUES[].state` | 只有"正常" | 映射到队列 `status.state ∈ {Open, Closed}`（v1.12 起 `spec.state` 已从 CRD 移除），冻结时前端整条变灰并标注"冻结中" |
 | `QUEUES[].queued` | 手填数字 | 由快照统计：`State ∈ {Pending, Preempted}` 的作业数（含 Kueue 里 `suspend` 的 batch Job），整组需求求和进 `queuedGpu` |

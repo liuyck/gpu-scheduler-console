@@ -52,8 +52,6 @@
 | 卡位 `fault`（单卡故障） | K8s 只知道节点 Ready/NotReady；单卡健康要靠厂商健康检查上报自定义 condition，假 device plugin 从不上报 | 2026-12-16 起整块删除，红格既不反映事实，还让"已分配 N/8"漏数 |
 | 队列"借出 N 张" | Volcano 没有 lend/borrow 字段，只有 `allocated` 与 `deserved`，且 v1.12 只回写 `root` 的 deserved，叶子队列常年为空 | 表头从「借出」改成「可借出」，值取 `max(cap − used, 0)`，并标注是推导值 |
 | 队列"借用 N 张" | 借用真实存在，但归属换了层（Kueue cohort 借入的卡记在本队列名下） | `borrow = max(used − cap, 0)`，占用条上这一段画斜纹 |
-| `Pending` 作业抢占别人（原型事件） | 不可能。抢占者必须先被 enqueue 且能拿到资源，连 session 都进不去的作业不可能是抢占方 | 这类事件不实现；真实抢占只认 Kueue 的 `Workload` 条件 |
-| `JOBS[].gpu` 与 `JOBS[].min` | 原型里 `gpu:8 pods:1` 是"每 Pod 8 卡"，`gpu:4 pods:4` 是"总 4 卡"，语义混用；`min` 没有对应实体 | 拆成 `gpuPerPod` + 整组需求，`min` 映射到 `PodGroup.spec.minMember` |
 
 连"卡位 #N"也不是编的：kubelet 的 PodResources API 会返回每个 Pod 拿到哪几个 deviceID，`fake-gpu` 每 5 秒把结果写进节点注解 `gpu-pool.fake/alloc`，控制台按 deviceID 落位。所以卡位号可能不连续——真实集群本来也不保证从 #1 开始。
 

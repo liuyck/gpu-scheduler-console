@@ -196,7 +196,7 @@ nodes / pods（一次全量 List）
 ## 11. 读这份代码最容易误解的五个口径
 
 1. `q.Capability` 在页面上一律是 **Kueue 的 `nominalQuota`**，不是 Volcano Queue 的 `capability`（那个字段已经不写了）。
-2. `JOBS[].gpu` 是**每 Pod 卡数**，整组需求要乘 `min`。看代码时别把 `GPUTotal` 和 `GPUPerPod` 弄反。
+2. `JOBS[].gpu` 是**整组总卡数**（`GPUTotal`），每 Pod 卡数看 `gpuPerPod`；原型里的 `gpu` 同样一直是总卡数（各队列 `used` 能被同队列在跑作业的 `gpu` 求和整除对上），别拿 `pods` 去乘。
 3. `borrow` / `lend` 都是**推导值**，不是集群字段。
 4. `Paused`（已驱逐）的判据是 `Job.suspend && !Workload.active`，单独的 suspend 只是「还没准入」。
 5. 事件流里没有 Pod 级事实，**不是漏了**，是 `jobScoped()` 在入口就挡掉了；要看 Pod 流水请 `kubectl describe`。
