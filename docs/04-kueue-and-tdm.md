@@ -149,25 +149,40 @@
 
   子命令 `setup / day / night / real / train / infer / status / restore`；`day`、`night` 是
   「演示加速」——把窗口临时改成已过期 / 含当前时刻，语义与真实 08:00、20:00 一致，讲完用 `real` 回口径。
-  **`tdm` 与 `shuffle` 必须同时装**：tdm 的 `victimsFn` 只负责「报候选」，真正执行删除的是
-  `shuffle` action（v1.12.0 里 `ssn.VictimTasks()` 的唯一调用者，见 `actions/shuffle/shuffle.go`）。
-  缺 `shuffle` 时窗口外一个 Pod 都不会被驱逐，日志里连一条 `will be evicted` 都没有
-  （2026-12-17 在 gpu-node-03 上实测：4 个 preemptable Pod 越过 11:20 窗口后一直 Running，
-  直到 11:40 手动删作业才走）。
+  **只装 `tdm`、不装 `shuffle`；越窗驱逐由控制台自己执行**（`backend/tidewatch.go`）。
+  原因是一条走不通的上游路径：tdm 的 `victimsFn` 只负责「报候选」，真正删 Pod 的只有
+  `shuffle` action（v1.12.0 里 `ssn.VictimTasks()` 的唯一调用者）。缺 `shuffle` 时窗口外
+  一个 Pod 都不会被驱逐（2026-12-17 在 gpu-node-03 上实测：4 个 preemptable Pod 越过
+  11:20 窗口后一直 Running，直到 11:40 手动删作业才走）；补上 `shuffle` 后驱逐确实恢复，
+  但每次驱逐都可能撞下面那个 panic，所以最终改成控制台侧驱逐。
 
-**一个必须讲清的实现事实（源码 `pkg/scheduler/plugins/tdm/tdm.go` + `actions/shuffle/shuffle.go`）**：
-TDM 的驱逐挂在 `ssn.AddVictimTasksFns` 上，而这个扩展点**只被 `shuffle` action 消费**——
-`preempt` / `reclaim` 都不调用它，它们走的是 `PreemptableFn` / `ReclaimableFn`。`shuffle` 每个调度
-周期把 `Running` 任务整批交给 tdm，tdm 按窗口与 `tdm.evict.period`（演示值 20s）节流、每轮每个作业
-默认只挑 1 个 Pod（`maxVictims`，除非 PodGroup 上带 `volcano.sh/jdb-*` 注解改预算）。
+**为什么不用 `shuffle`（源码 + 实测）**：TDM 的驱逐挂在 `ssn.AddVictimTasksFns` 上，这个扩展点
+只被 `shuffle` action 消费，`preempt` / `reclaim` 都不调用它。把 `shuffle` 加回 `actions` 后，
+2026-12-17 三次关闭窗口的试验里两次撞到：
 
-实测（2026-12-17）：开窗 12:00-13:30 让 2 Pod × 1 卡落在 `gpu-node-03`，把窗口改成 `03:00-03:05`
-（已过期）后 **10 秒内两个 Pod 进入 Terminating**，40 秒内变 Pending 并报
-`current time beyond revocable zone az2:03:00-03:05`；窗口重开后 30 秒内自动恢复 Running。
+```
+panic: resource is not sufficient to do operation: <cpu 0.00, memory 0.00> sub <... pods 1.00>
+  shuffle.Action.Execute → Session.Evict → NodeInfo.RemoveTask → Resource.Sub
+```
 
-一个已知副作用：`shuffle` 驱逐时会在 `Session.Evict → NodeInfo.RemoveTask → Resource.Sub` 上偶发
-`panic: resource is not sufficient to do operation`（缓存那边已因 Pod 删除事件扣过一次账，session 再扣一次），
-调度器会 CrashLoop 一次后自愈、驱逐继续完成。演示前先确认集群干净（无残留 Pod），能显著降低触发概率。
+即 cache 已因 Pod 删除事件扣过一次账，session 再扣一次就断言失败。调度器 CrashLoop 一轮
+（约 30 秒调度停摆）后自愈、驱逐由新 session 补完。所以 `actions` 里明确不带 `shuffle`。
+
+**控制台侧驱逐的口径**（`backend/tidewatch.go`）：
+
+| 项 | 值 |
+|---|---|
+| 扫描周期 | 10 秒一轮 |
+| 触发条件 | TDM 已启用、当前在窗口外、节点带 `volcano.sh/revocable-zone` |
+| 驱逐对象 | 该节点上带 `volcano.sh/preemptable: "true"` 且 Running/Pending 的 Pod（系统组件与普通 Pod 不碰） |
+| 批量 | 每轮最多 2 个，每个作业最多 1 个（避免整组被同时打散后反复重建） |
+| 删除方式 | `Pods.Delete`，`gracePeriodSeconds=0` |
+| 记账 | 操作记录里一条 `tdm-evict`，写明窗口、驱逐数量与 Pod 名 |
+
+实测（2026-12-17，改成控制台驱逐后）：开窗 12:00-13:30 让 2 Pod × 1 卡落在 `gpu-node-03`，
+把窗口改成已过期后首轮扫描（≤10 秒）即删 Pod，重建出来的 Pod 报
+`current time beyond revocable zone az2:…` 停在 Pending；窗口重开后自动恢复 Running**，
+且调度器 `restartCount` 全程为 0**。
 - `scheduler-plugin/tdm/test-tdm.sh`：自包含 A→B→C（窗口内落地 / 越窗被驱逐并 Pending / 窗口重开
   自动恢复），窗口按当前 CST ±5 分钟自动算，退出时 trap 还原节点标签与调度器配置。
 - `scripts/tdm.sh on|close|off`：`close` 把该 zone 的窗口临时改成"已过期"并重启调度器，几十秒内

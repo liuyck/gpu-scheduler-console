@@ -18,10 +18,10 @@ metadata:
   namespace: volcano-system
 data:
   volcano-scheduler.conf: |
-    # shuffle 不能少：tdm 插件只在 VictimTasksFn 里「报候选」，真正执行删除的是
-    # shuffle action（v1.12.0 里 ssn.VictimTasks() 的唯一调用者）。没有 shuffle，
-    # 窗口外的 preemptable Pod 会一直 Running，一条驱逐记录都不会有。
-    actions: "enqueue, allocate, backfill, preempt, reclaim, shuffle"
+    # 这里刻意**不带 shuffle**：越窗驱逐由控制台自己的 ticker 执行（backend/tidewatch.go）。
+    # v1.12.0 的 shuffle 每次 Evict 都可能撞 `panic: resource is not sufficient`，
+    # 实测三次驱逐崩两次，调度器要 CrashLoop 一轮才自愈。
+    actions: "enqueue, allocate, backfill, preempt, reclaim"
     tiers:
       - plugins:
           - name: priority

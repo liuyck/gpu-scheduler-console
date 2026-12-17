@@ -40,6 +40,8 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go app.run(ctx, *interval)
+	// 潮汐窗口的「到点清场」：控制台自己删 preemptable Pod，不依赖 Volcano 的 shuffle。
+	go app.runTideWatch(ctx)
 
 	mux, err := routes(app)
 	if err != nil {

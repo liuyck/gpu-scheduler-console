@@ -69,7 +69,7 @@
 | 准入超时 | `waitForPodsReady{timeout:3m, blockAdmission:false, recoveryTimeout:0s}` | `blockAdmission:true` 会让一个卡在 gang 的作业把整条队列堵死 |
 | 失败额度 | `backoffLimit: 20`（原 0） | 0 意味着抢占/越窗一次就终态，演示时作业"莫名其妙就 Failed" |
 | 潮汐范围 | 只动 `network.class=tcp` 的 `gpu-node-03` | 动 az1 整组会在窗口外把整个环境打瘫（早期 demo 就这么干过） |
-| 调度器插件 | `tdm` 与 `shuffle` 一起装 | tdm 只在 `VictimTasksFn` 里报候选，真正删 Pod 的是 `shuffle`（v1.12.0 里 `ssn.VictimTasks()` 的唯一调用者）；缺 `shuffle` 时越窗 Pod 会一直 Running。代价是 shuffle 偶发 `Resource.Sub` panic（调度器自愈一次），演示前先清场 |
+| 调度器插件 | 只装 `tdm`，**不装 `shuffle`**；越窗驱逐由控制台执行 | tdm 的 `VictimTasksFn` 只报候选，执行删除的只有 `shuffle`（v1.12.0 里 `ssn.VictimTasks()` 的唯一调用者）；但 shuffle 每次 `Evict` 都可能撞 `panic: resource is not sufficient`（实测三次崩两次，调度器 CrashLoop 一轮）。所以 `backend/tidewatch.go` 自己每 10 秒扫一次，窗口外删 revocable 节点上的 preemptable Pod |
 
 ## 5. 模块 A–J：实现、证据、边界
 
@@ -83,7 +83,7 @@
 | F 排队原因 | `reason.go` 单一判定入口 | 四类原因各有独立证据链：配额缺口 / 亲和性 / gang / 队列冻结 | 亲和性只覆盖 nodeSelector / nodeAffinity 路径 |
 | G 手动干预 | 置顶写 `Workload.spec.priority`，驱逐见上，冻结 patch `Queue.status.state` | 置顶后真发生一次抢占（6 卡作业被赶走）；冻结后提交被拒、已在跑的不受影响 | 冻结的拦截点在准入层 |
 | H 自定义插件 | `zoneaware` 打分钩子：`topology.zone` + `network.class` 两个标签，annotation 声明偏好 | 四用例全过：偏好 az2 落 node-03、偏好不存在的 az9 仍能调度（只打分不过滤）、偏好 rdma 落 rdma 节点、nodeSelector 锁 az2 | 权重固定 100/100，未做多维打分 |
-| I 潮汐 | TDM 窗口写进调度器配置，只对 tcp 节点生效；提交侧 `volcano.sh/preemptable` 标记潮汐负载 | 窗口外：`current time beyond revocable zone`；窗口内潮汐 Pod 正常落地；窗口内普通 Pod：`not allow to dispatch to revocable node` | 越窗驱逐由 `shuffle` 执行（tdm 只报候选）：实测关窗 10 秒内 Pod 转 Terminating、40 秒内 Pending，窗口重开后 30 秒恢复 |
+| I 潮汐 | TDM 窗口写进调度器配置，只对 tcp 节点生效；提交侧 `volcano.sh/preemptable` 标记潮汐负载；越窗驱逐由控制台 `tidewatch` 每 10 秒执行 | 窗口外：`current time beyond revocable zone`；窗口内潮汐 Pod 正常落地；窗口内普通 Pod：`not allow to dispatch to revocable node` | 关窗后首轮扫描即删 Pod（≤10s），作业回 Pending；窗口重开自动恢复 Running；全程不触发 Volcano shuffle，调度器不重启 |
 | J Kueue × Volcano | 准入与放置分层 | 见下节三个问题的实测结论 | 非生产可用 |
 
 模块 J 的三个问题，实测结论：

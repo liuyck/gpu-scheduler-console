@@ -226,22 +226,31 @@ func applyTDM(doc map[string]interface{}, zone, win string, enable bool) (string
 	return win, nil
 }
 
-// ensureShuffle 保证 actions 里带 shuffle。TDM 的 victimsFn 只负责"报候选"，
-// v1.12.0 里真正把候选删掉的是 shuffle action（ssn.VictimTasks() 的唯一调用者）。
-// 少了它，窗口外 preemptable Pod 会一直 Running，页面显示窗口已关但机器没空出来，
-// 所以启用 TDM 时顺手补上——用户看到的开关和实际行为才一致。
-func ensureShuffle(doc map[string]interface{}) (changed bool) {
+// dropShuffle 从 actions 里摘掉 shuffle。越窗驱逐由控制台自己的 tidewatch 执行，
+// 不再走 Volcano：shuffle 在 v1.12.0 上每次 Evict 都可能撞
+// `panic: resource is not sufficient to do operation`（NodeInfo.RemoveTask 里
+// 二次扣账），实测三次驱逐崩两次。留着它只会和控制台抢着删同一批 Pod。
+func dropShuffle(doc map[string]interface{}) (changed bool) {
 	raw, _ := doc["actions"].(string)
 	if strings.TrimSpace(raw) == "" {
 		return false
 	}
+	kept := []string{}
 	for _, a := range strings.Split(raw, ",") {
-		if strings.TrimSpace(a) == "shuffle" {
-			return false
+		a = strings.TrimSpace(a)
+		if a == "" {
+			continue
 		}
+		if a == "shuffle" {
+			changed = true
+			continue
+		}
+		kept = append(kept, a)
 	}
-	doc["actions"] = strings.TrimSpace(raw) + ", shuffle"
-	return true
+	if changed {
+		doc["actions"] = strings.Join(kept, ", ")
+	}
+	return changed
 }
 
 // tdmRestart 滚动重启调度器：配置只在启动时读一次，不重启等于白改。
@@ -333,7 +342,7 @@ func (a *App) tdmCurrentState(ctx context.Context, selector string) (*tdmState, 
 		if state.InWindow {
 			state.Note = "窗口内：tcp 节点开放给带 preemptable（潮汐）标记的作业"
 		} else {
-			state.Note = "窗口外：tcp 节点对所有作业关闭，上面的潮汐 Pod 会被分批驱逐"
+			state.Note = "窗口外：tcp 节点对所有作业关闭，上面的潮汐 Pod 由控制台每 10 秒检查并分批驱逐"
 		}
 	}
 	labeled, candidates, err := a.tdmNodes(ctx, selector)
@@ -457,8 +466,8 @@ func (a *App) handleTDMSet(w http.ResponseWriter, r *http.Request) {
 		} else {
 			winNote = fmt.Sprintf("窗口 %s：%s-%s 开放，其余时间关闭", win, w2.Start, w2.End)
 		}
-		if ensureShuffle(doc) {
-			winNote += "；actions 里原本没有 shuffle，已补上（TDM 的越窗驱逐靠它执行）"
+		if dropShuffle(doc) {
+			winNote += "；actions 里原本带 shuffle，已摘掉（越窗驱逐改由控制台执行，避免 Volcano 的双重扣账 panic）"
 		}
 	} else {
 		if _, err := applyTDM(doc, zone, "", false); err != nil {

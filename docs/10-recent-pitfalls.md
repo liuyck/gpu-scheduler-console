@@ -246,6 +246,14 @@ Pending 作业时才跑，不会因为「窗口到点」去驱逐。我们原 ac
 `enqueue, allocate, backfill, preempt, reclaim`，越窗后 Pod 一直 Running、日志里一条驱逐记录都没有；
 补上 `shuffle` 后 30 秒内 Pod 被删、Job 重建、新 Pod Pending。
 
+**坑二续（2026-12-17 的结论：最终不用 `shuffle`）**：把 `shuffle` 加回 actions 后驱逐确实恢复，
+但每次 `Evict` 都可能撞 `panic: resource is not sufficient to do operation`（
+`Session.Evict → NodeInfo.RemoveTask → Resource.Sub`，cache 已因 Pod 删除事件扣过一次账，
+session 再扣一次），三次关闭窗口的试验里崩了两次，调度器 CrashLoop 一轮才自愈。所以现在
+actions 里**明确不带 `shuffle`**，越窗驱逐改由控制台 `backend/tidewatch.go` 每 10 秒执行：
+窗口外删 revocable 节点上带 `volcano.sh/preemptable: "true"` 的 Pod，实测关窗后 ≤10 秒触发、
+调度器 `restartCount` 全程为 0。代价是控制台必须活着——它停了就只剩准入闸门。
+
 **坑三（顺带）**：调度器容器是 UTC（宿主 CST，差 8 小时）。窗口按本地时间写，等于整体错窗。
 
 **实测结论（A→B→C 全绿）**：

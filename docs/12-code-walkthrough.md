@@ -11,7 +11,8 @@
 | `backend/audit.go` | 105 | 人的写操作记一条，落 JSON Lines |
 | `backend/api.go` | 2060 | 视图模型 + 12 个写接口 |
 | `backend/webapi.go` | 300 | 把快照翻译成原型那四个数组 |
-| `backend/tdm.go` | 525 | 潮汐窗口的读、写、算 |
+| `backend/tdm.go` | 555 | 潮汐窗口的读、写、算 |
+| `backend/tidewatch.go` | 200 | 窗口外自己驱逐 preemptable Pod，替代 Volcano 的 shuffle |
 | `backend/web/live.js` | 850 | 覆盖原型数组、调原型渲染、接管占位按钮 |
 | `scheduler-plugin/zoneaware/zoneaware.go` | 160 | 一个 nodeOrderFn 打分钩子 |
 
@@ -158,6 +159,18 @@ nodes / pods（一次全量 List）
 配置只在调度器启动时读一次，所以 `tdmRestart()` 给 Deployment 的 Pod 模板打一个 `gpu-console/restartedAt` 注解触发滚动重启——不重启等于白改。
 
 `tdmCurrentState()` 全部实时读，不缓存：网关状态、窗口、当前是否在窗内、下一次切换时刻、哪些节点被标了 `volcano.sh/revocable-zone`。
+
+`dropShuffle()` 在启用时把 `actions` 里的 `shuffle` 摘掉——越窗驱逐改由 `tidewatch.go` 自己执行，留着 shuffle 会和控制台抢着删同一批 Pod，还会撞它那个 `Resource.Sub` panic（见第 8 节后的「潮汐驱逐」）。
+
+## 7.1 潮汐驱逐 `tidewatch.go`：为什么不用 Volcano 的 shuffle
+
+`runTideWatch()` 是 `main()` 里起的第二个 goroutine，10 秒一跳，`tideTick()` 每轮做四件事：读 `tdmCurrentState()` → 不在「已启用且窗口外」就直接返回 → 列出带 `volcano.sh/revocable-zone` 的节点 → 从全量 Pod 里挑出这些节点上带 `volcano.sh/preemptable: "true"` 且非 Terminating 的 Pod。
+
+挑选逻辑抽成了纯函数 `pickTideVictims()`：按作业分组、组内按名字排序、每轮最多 2 个且每个作业只删 1 个。这样单测可以不碰集群，直接把「排序稳定 / 每作业一个 / 受 limit 约束」三条钉死。
+
+删除用 `Pods.Delete` + `gracePeriodSeconds=0`，删完写一条 `tdm-evict` 审计。Pod 被删后由作业控制器重建，新 Pod 因窗口外进不了 revocable 节点，回到 Pending——「整组让位」的效果就是这么来的。
+
+为什么不用 Volcano：tdm 插件的 `victimsFn` 只报候选，执行删除的只有 `shuffle`（v1.12.0 里 `ssn.VictimTasks()` 的唯一调用者），而它每次 `Evict` 都可能撞 `panic: resource is not sufficient to do operation`（`NodeInfo.RemoveTask` 二次扣账），实测三次驱逐崩两次、调度器 CrashLoop 一轮。放到控制台侧执行后，同一套场景 `restartCount` 全程为 0。
 
 ## 8. 调度插件 `zoneaware.go`：一个函数和两个坑
 
