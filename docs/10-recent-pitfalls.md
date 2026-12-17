@@ -705,3 +705,38 @@ t+3m    Evicted=True/PodsReadyTimeout  Admitted=False/NoReservation  suspend=tru
 
 **残留问题**：这条路只是「及时止损」，不解决碎片。`dt1` 会在退避后重新准入、再等 3 分钟、再被退回，循环往复；
 真正的解要么提交前做形状预检（量节点侧整组可放），要么调度侧做 bin-pack 减少碎片。
+
+## 调度事件「被抢 2 秒后又报 gang 不满足」：判定不许有两份（2026-12-17）
+
+现象（dt2）：
+
+```
+10:08:18  err   dt2 的 PodGroup 被队列 dept-a 抢占（被更高优先级的作业抢占）：回收 2 张卡
+10:08:20  warn  dt2 gang 无法满足：最少需 2 张卡，集群空闲 2 张（全局够，但落不到允许的节点上）
+```
+
+两条相隔 2 秒，前者才是真相（`kubectl get job dt2`：`suspend: True`、`ready: 0`、pods=0）。
+后者的证据是 PodGroup 上 `2/2 tasks ... 2 Releasing` —— 抢占时 Pod 还没删完，Volcano 顺手写的一条短句。
+
+三处原因叠在一起：
+
+1. **闸门看错了信号**：原来的判定是 `Phase 非终态 && Running == 0`。被抢的那一瞬间 `Running` 归零，
+   于是「上一轮落地失败」的旧条件被当成了现状；
+2. **时间戳是 `time.Now()`**：旧条件被盖上「刚刚」的时间，在时间线上排到了抢占事件**之后**；
+3. **同一件事两个来源**：`volcano-condition`（PodGroup 条件）与 `ingestKubeEvents`（PodGroup 原生 Event）
+   各写一条，两条互相印证了一个错的说法。
+
+根因是**判定有两份**：任务行的原因走 `reason.go` 的 `explain()`（早已能正确区分「被抢占 / 待准入 /
+准入超时退回」），调度事件却自己又判一遍，两边必然分叉。
+
+修法（方案 A）：事件不再自己判，直接采信 `reason.go`。
+
+- 新增 `reasonsOf(s)` 作为「作业为什么没跑起来」的唯一入口，`refresh`、`diff`、`ingestKubeEvents` 共用；
+- gang 事件只在 `Admitted=true && len(Pods)>0 && Running<MinMember` 时成立，这才是「已准入、Pod 真建出来了、
+  整组落不下」；`preempted / ready-timeout / suspend / quota / frozen / orphan` 一律不报 gang；
+- 事件时间改用条件的 `lastTransitionTime`，历史条件不会冒充当下；
+- 原生 `Unschedulable` 事件保留（它是唯一能拿去和 `kubectl` 对照的原文），但正文加「（上一轮遗留）」、
+  级别从 `warn` 降到 `info`，meta 里写明「作业当前未在落地：被抢占后重新排队」。
+
+验收：`dt2` 时间线只剩「被抢占」一条 + 标注过来源的遗留条目；`TestGangEventOnlyWhileLanding` 同时断言
+「被抢的作业不报 gang」和「已准入且 Pod 已建的作业必须照旧报 gang」——只挡误报，不连带把真故障也过滤掉。

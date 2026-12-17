@@ -325,6 +325,55 @@ func TestDiffEmitsCardsOnPhaseChange(t *testing.T) {
 }
 
 // 事件正文要写清"占了哪几张卡"：卡位号来自节点注解里的真实 deviceID，连续段压成 #1-#4。
+// dt2 那次误报：被抢占 2 秒后，PodGroup 上那条「2 Releasing」的 Unschedulable 被写成
+// 「gang 无法满足」，同一条时间线里前后两条事件互相打架。
+// 反过来，真卡在落地阶段的作业（已准入、Pod 已建、整组落不下）必须照旧报 gang——不能一锅端。
+func TestGangEventOnlyWhileLanding(t *testing.T) {
+	unsched := []conditionInfo{{Type: "Unschedulable", Status: "True", Reason: "NotEnoughResources",
+		Message: "2/2 tasks in gang unschedulable: pod group is not ready, 2 Releasing, 2 minAvailable"}}
+
+	// 1) 被抢占后重新排队：suspend、Pod 已删、PodGroup 还挂着旧条件 → 不许报 gang
+	a := &App{events: newEventStore(), startedAt: time.Now().Add(-time.Hour)}
+	s := &snapshot{Jobs: []jobInfo{{
+		Name: "dt2", Namespace: "gpu-pool", Kind: "Job", PodGroup: "dt2", Queue: "dept-a",
+		Phase: "Pending", PodGroupPhase: "Pending", Suspended: true, MinMember: 2, Replicas: 2, GPUPerPod: 1,
+		LastPreemptAt: time.Now().Add(-2 * time.Second), Preemptor: "dept-a",
+		Conditions: unsched, CreatedAt: time.Now().Add(-time.Hour),
+	}}}
+	a.diff(s)
+	for _, e := range a.events.list(0) {
+		if strings.Contains(e.Message, "gang 无法满足") {
+			t.Fatalf("被抢占的作业不该报 gang，实际事件：%s", e.Message)
+		}
+	}
+
+	// 2) 准入成功、2 个 Pod 已建但整组落不下 → 必须报 gang，且时间取条件自己的时刻
+	b := &App{events: newEventStore(), startedAt: time.Now().Add(-time.Hour)}
+	since := time.Now().Add(-90 * time.Second).Truncate(time.Second)
+	s2 := &snapshot{Jobs: []jobInfo{{
+		Name: "dt1", Namespace: "gpu-pool", Kind: "Job", PodGroup: "dt1", Queue: "dept-d",
+		Phase: "Pending", PodGroupPhase: "Pending", Admitted: true, MinMember: 2, Replicas: 2, GPUPerPod: 2,
+		Pods: []string{"dt1-a", "dt1-b"},
+		Conditions: []conditionInfo{{Type: "Unschedulable", Status: "True", Reason: "NotEnoughResources",
+			Message: "2/2 tasks in gang unschedulable", Since: since}},
+		CreatedAt: time.Now().Add(-time.Hour),
+	}}}
+	b.diff(s2)
+	var found *Event
+	for _, e := range b.events.list(0) {
+		if strings.Contains(e.Message, "gang 无法满足") {
+			ev := e
+			found = &ev
+		}
+	}
+	if found == nil {
+		t.Fatalf("已准入且 Pod 已创建的作业必须报 gang，实际事件：%+v", b.events.list(0))
+	}
+	if !found.Time.Equal(since) {
+		t.Fatalf("事件时间应取条件的 lastTransitionTime=%s，实际 %s", since, found.Time)
+	}
+}
+
 func TestJobSlotTextRanges(t *testing.T) {
 	s := &snapshot{
 		Nodes: []nodeInfo{{

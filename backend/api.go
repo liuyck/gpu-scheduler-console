@@ -125,10 +125,7 @@ func (a *App) refresh(ctx context.Context) {
 		log.Printf("snapshot: %v", err)
 		return
 	}
-	reasons := map[string]reasonResult{}
-	for _, j := range s.Jobs {
-		reasons[j.Namespace+"/"+j.Name] = explain(j, s)
-	}
+	reasons := reasonsOf(s)
 	a.mu.Lock()
 	a.snap = s
 	a.reasons = reasons
@@ -136,6 +133,19 @@ func (a *App) refresh(ctx context.Context) {
 	a.mu.Unlock()
 	a.diff(s)
 	a.ingestKubeEvents(ctx)
+}
+
+// reasonsOf 是「这个作业为什么没跑起来」的**唯一**判定入口。
+//
+// 任务行、任务详情、调度事件三处都必须用它返回的结论，不允许任何一处再自己判一遍。
+// dt2 那次误报就是两份判定分叉的结果：reason.go 已经正确说「被抢占」，调度事件那一段
+// 却只看 Pod 数自己判成「gang 无法满足」，同一条时间线上前后两条事件互相打架。
+func reasonsOf(s *snapshot) map[string]reasonResult {
+	out := make(map[string]reasonResult, len(s.Jobs))
+	for _, j := range s.Jobs {
+		out[j.Namespace+"/"+j.Name] = explain(j, s)
+	}
+	return out
 }
 
 func (a *App) current() (*snapshot, map[string]reasonResult, string) {

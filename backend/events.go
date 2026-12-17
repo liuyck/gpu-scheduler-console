@@ -729,6 +729,12 @@ func (a *App) diff(s *snapshot) {
 		})
 	}
 
+	// 方案 A（2026-12-17）：这里不再自己判「为什么没跑起来」，直接采信 reason.go 的结论。
+	// 只有「已准入 + Pod 真的建出来了 + 整组落不下」才是 gang 问题；被抢占、准入超时退回、
+	// 还在准入队列里等配额的作业，PodGroup 上的 Unschedulable 是上一轮留下的旧账。
+	// dt2 就是这么被误报的：10:08:18 被 dept-a 抢走，2 秒后「2 Releasing」那条条件被写成
+	// 「gang 无法满足」，读起来像刚抢完又放不下。
+	reasons := reasonsOf(s)
 	for _, j := range s.Jobs {
 		// 已结束的作业不再产出「gang 无法满足」：PodGroup 上的 Unschedulable 是它当初排队时留下的，
 		// 作业已经 Completed 还往时间线上刷一条「整组放不下」，等于把历史当成现状。
@@ -739,6 +745,14 @@ func (a *App) diff(s *snapshot) {
 		// 已经有 Pod 跑起来的作业同理：PodGroup 上可能还挂着排队阶段的 Unschedulable，
 		// 拿它当「此刻整组放不下」就是在讲历史（而且会配上「集群空闲 16 张却放不下」这种自相矛盾的话）。
 		if j.Running > 0 {
+			continue
+		}
+		if r, ok := reasons[j.Namespace+"/"+j.Name]; ok && gangNotApplicable(r.Code) {
+			continue
+		}
+		// 准入都没拿到（或者 Pod 还没建出来）时，Pod 侧根本没有「等卡」这回事：
+		// 此刻真相是「在 Kueue 队列里等配额 / 被退回 / 已暂停」，由抢占与退回事件负责讲。
+		if !j.Admitted || len(j.Pods) == 0 {
 			continue
 		}
 		for _, c := range j.Conditions {
@@ -777,8 +791,14 @@ func (a *App) diff(s *snapshot) {
 				concl += fmt.Sprintf("；当前 %d 个 Pod 已运行、%d 个待放置", j.Running, j.Pending)
 			}
 			concl += fmt.Sprintf("；队列 %s（已分配 %d 张）", j.Queue, queueAllocated(s, j.Queue))
+			// 时间用条件自己的 lastTransitionTime：拿「发现它的那一刻」当事件时间，
+			// 会让一条几分钟前的旧条件在时间线上排到抢占事件**之后**，读起来就是「刚抢完又放不下」。
+			ts := c.Since
+			if ts.IsZero() {
+				ts = time.Now()
+			}
 			a.events.add(Event{
-				Time: time.Now(), Level: "warn", Kind: "podgroup", Subject: j.Name,
+				Time: ts, Level: "warn", Kind: "podgroup", Subject: j.Name,
 				Message: concl,
 				Meta:    fmt.Sprintf("PodGroup condition reason=%s · 原文：%s · 队列 %s", c.Reason, c.Message, j.Queue),
 				Source:  "volcano-condition",
@@ -798,10 +818,53 @@ func (a *App) diff(s *snapshot) {
 // 只收 InvolvedObject.Kind == PodGroup 的事件：Pod 的绑定/启停/驱逐、Job 的 Created/Completed、
 // VolcanoJob 的流水都不属于「调度事件」，它们要么在作业行里（状态 + 原因），要么是 kubectl describe
 // 的事。这里保留 PodGroup 原文是为了能拿去和 kubectl 对照（中文进正文、原文进 meta）。
+// gangNotApplicable：这些结论下，「整组放不下」不是当前要解释的事。
+//
+// 被抢占 / 准入超时退回 / 待准入 / 配额不足 / 队列冻结——问题都发生在 Kueue 那一层，
+// 结论各自有专门的事件和任务行原因，再补一句「gang 无法满足」只会把两件事混成一件。
+func gangNotApplicable(code string) bool {
+	switch code {
+	case ReasonPreempted, ReasonReadyTimeout, ReasonSuspend, ReasonQuota, ReasonFrozen, ReasonOrphan:
+		return true
+	}
+	return false
+}
+
+// staleGangEvent 判断一条 PodGroup 原生「gang 未就绪」事件是不是上一轮遗留。
+//
+// 原生事件是按 UID 去重入库的，历史事件会一直留在时间线上；但作业此刻若已经不在落地阶段
+// （没准入 / 被抢 / 被退回），这句话描述的是过去，中文结论必须标明来源，不能说成现状。
+func staleGangEvent(s *snapshot, reasons map[string]reasonResult, pgName string) (bool, string) {
+	if s == nil {
+		return false, ""
+	}
+	for _, j := range s.Jobs {
+		if j.PodGroup != pgName {
+			continue
+		}
+		r, ok := reasons[j.Namespace+"/"+j.Name]
+		if ok && gangNotApplicable(r.Code) {
+			return true, "上一轮遗留（作业当前未在落地：" + r.Label + "）"
+		}
+		if !j.Admitted || len(j.Pods) == 0 {
+			return true, "上一轮遗留（作业当前不在落地阶段）"
+		}
+		return false, ""
+	}
+	return false, ""
+}
+
 func (a *App) ingestKubeEvents(ctx context.Context) {
 	list, err := a.cluster.cs.CoreV1().Events("").List(ctx, metav1ListAll)
 	if err != nil {
 		return
+	}
+	// 原生事件是按 UID 去重入库的，历史条目会一直留在时间线上。
+	// 判「这条是不是在讲过去」必须看作业此刻的状态，所以先取一份快照与结论。
+	s, _, _ := a.current()
+	var reasons map[string]reasonResult
+	if s != nil {
+		reasons = reasonsOf(s)
 	}
 
 	for _, ev := range list.Items {
@@ -819,7 +882,18 @@ func (a *App) ingestKubeEvents(ctx context.Context) {
 		case strings.Contains(ev.Reason, "Scheduled"), strings.Contains(ev.Reason, "Ready"):
 			lv = "ok"
 		}
+		// gang 未就绪的原生事件：作业此刻若已经不在落地阶段（被抢占 / 被超时退回 / 还在等配额），
+		// 这句话描述的是上一轮，正文必须标出来，否则会和抢占事件排在一起、互相矛盾。
+		staleNote := ""
+		if strings.Contains(ev.Reason, "Unschedulable") {
+			if stale, note := staleGangEvent(s, reasons, ev.InvolvedObject.Name); stale {
+				staleNote = note
+			}
+		}
 		meta := fmt.Sprintf("%s/%s · reason=%s · source=%s · 原文：%s", kind, ev.InvolvedObject.Name, ev.Reason, comp, oneLine(ev.Message))
+		if staleNote != "" {
+			meta = staleNote + " · " + meta
+		}
 		msg, ok := zhKubeEvent(kind, ev.Reason, ev.Message)
 		if !ok {
 			// 没有把握翻译的就不硬翻，保留原文但仍然加上中文主语，避免整屏英文
@@ -829,6 +903,10 @@ func (a *App) ingestKubeEvents(ctx context.Context) {
 		// 否则会看到「容器已启动（Admitted by clusterQueue cq-dept-b）」这种不知道在说谁的句子。
 		if !strings.Contains(msg, ev.InvolvedObject.Name) {
 			msg = fmt.Sprintf("<b>%s</b> %s", ev.InvolvedObject.Name, msg)
+		}
+		if staleNote != "" {
+			msg = "（上一轮遗留）" + msg
+			lv = "info" // 陈述历史，不再是当下的告警
 		}
 		a.events.add(Event{
 			ID:      "k8s-" + string(ev.UID),
