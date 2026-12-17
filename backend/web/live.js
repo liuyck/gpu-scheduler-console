@@ -244,6 +244,82 @@
         el.onclick = function () { evict(rowName(el)); };
       }
     });
+    injectTidalButton();
+  }
+
+  // 原型里没有「潮汐设置」这个按钮，也不改 index.html：在「提交任务」左边插一个，
+  // 样式复用原型的 .btn，行为挂到 /api/tdm（窗口写调度器配置 + 给节点打 revocable 标签）。
+  function injectTidalButton() {
+    if (document.getElementById('tdmBtn')) return;
+    var anchor = null;
+    $$('button').forEach(function (b) {
+      var code = b.getAttribute('onclick') || '';
+      if (!anchor && (code.indexOf('提交任务') >= 0 || (b.textContent || '').trim() === '提交任务')) anchor = b;
+    });
+    if (!anchor) return;
+    var btn = document.createElement('button');
+    btn.id = 'tdmBtn';
+    btn.className = 'btn';
+    btn.type = 'button';
+    btn.textContent = '潮汐设置';
+    btn.onclick = tidalSettings;
+    anchor.parentNode.insertBefore(btn, anchor);
+  }
+
+  // 潮汐设置：把「白天不可用 / 晚上可用」这件事做成可编辑的时间窗。
+  // 语义只有一条：窗口内 tcp 节点对外借出（只收潮汐负载），窗口外这些节点对所有人不可用。
+  function tidalSettings() {
+    api('GET', '/api/tdm').then(function (st) {
+      var cur = st.state || st;
+      var inWin = cur.inWindow ? '当前在窗口内（节点已借出）' : '当前在窗口外（节点不可调度）';
+      formModal('潮汐调度设置（TDM）', [
+        {
+          key: 'enable', label: '启用潮汐调度', value: cur.enabled ? 'yes' : 'no',
+          options: [
+            { value: 'no', label: '关闭 · 撤掉标签和插件，所有节点全时段可用' },
+            { value: 'yes', label: '开启 · 按时间窗把 tcp 节点分时借给训练' }
+          ],
+          hint: '状态：' + (cur.enabled ? '已启用' : '未启用') + '；' + inWin
+            + '；下次切换 ' + (cur.nextSwitch || '—')
+        },
+        {
+          key: 'start', label: '夜间开始（可用）', value: (cur.window && cur.window.start) || '20:00',
+          hint: 'HH:MM。这个时刻起 tcp 节点对外可用（只收潮汐负载）'
+        },
+        {
+          key: 'end', label: '夜间结束（收回）', value: (cur.window && cur.window.end) || '08:00',
+          hint: 'HH:MM。到点后驱逐窗口外的潮汐负载，tcp 节点退回「不可用」。开始晚于结束表示跨夜'
+        },
+        {
+          key: 'zone', label: '借用区名（zone）', value: cur.zone || 'tcp-night',
+          hint: '节点标签 volcano.sh/revocable-zone 的取值，也是调度器配置里的键名；改名等于重建借用区'
+        }
+      ], '保存', function (v, btn) {
+        btn.disabled = true;
+        btn.textContent = '保存中…';
+        api('POST', '/api/tdm', {
+          enable: v.enable === 'yes',
+          zone: v.zone || 'tcp-night',
+          start: v.start || '20:00',
+          end: v.end || '08:00',
+          selector: 'network.class=tcp',
+          restart: true
+        }).then(function (r) {
+          window.closeModal();
+          window.openModal('潮汐调度已更新', '<div class="reason-box"><b>'
+            + (v.enable === 'yes' ? '已开启' : '已关闭') + '</b>'
+            + esc(r.note || '')
+            + (r.restarted ? '；Volcano 调度器已重启（新窗口约 20~40 秒后生效）' : '')
+            + '；涉及节点：' + esc((r.state && r.state.nodes || []).join('、') || '（无匹配节点）')
+            + '</div>');
+          refresh(true);
+        }).catch(function (e) {
+          btn.disabled = false;
+          btn.textContent = '保存';
+          fail(e.message || String(e));
+        });
+      });
+    }).catch(function (e) { fail(e.message || String(e)); });
   }
 
   /* ---------- 3. 任务详情：把证据链填进原型自己的弹窗 ---------- */
@@ -263,6 +339,10 @@
       + '<dt>状态</dt><dd>' + window.stateTag(j.state) + '</dd>'
       + '<dt>绑定节点</dt><dd class="mono">' + esc(j.node || '—') + '</dd>'
       + '<dt>落点偏好</dt><dd>' + esc(placeIntentText(j)) + '</dd>'
+      // 潮汐负载要能自证身份：否则窗口外被驱逐时，看起来像调度器自己乱杀任务。
+      + (j.annotations && j.annotations['console.tidal'] === 'true'
+        ? '<dt>潮汐调度</dt><dd>支持（preemptable，可上分时节点，窗口外会被 TDM 驱逐）</dd>'
+        : '')
       + '<dt>提交时间</dt><dd class="mono">' + esc(j.time) + '</dd>'
       + '</dl>'
       + '<div class="reason-box"><b>' + esc(j.reasonLabel || '排队 / 调度原因') + '</b>' + esc(j.reason)
@@ -486,6 +566,16 @@
         // 容器是 sleep 出来的模拟负载，所以「跑多久」就是任务本身的参数，默认 2 分钟。
         key: 'duration', label: '执行时长（秒）', value: '120', numeric: true,
         hint: '模拟负载的 sleep 秒数，跑完作业即 Completed；想看长跑占卡效果再调大'
+      },
+      {
+        // 潮汐负载 = 愿意让位：Volcano 只对带 preemptable 的 Pod 做时间窗驱逐，
+        // 也只有它们能上 revocable 节点。默认「否」，普通任务不会被时间窗误杀。
+        key: 'tidal', label: '是否支持潮汐调度', value: 'no',
+        options: [
+          { value: 'no', label: '否 · 普通任务（不参与分时，不会被窗口驱逐）' },
+          { value: 'yes', label: '是 · 潮汐负载（夜间训练，窗口外会被 TDM 驱逐）' }
+        ],
+        hint: '选「是」会写 volcano.sh/preemptable=true：只有这类作业能落到分时借用的 tcp 节点，也只有它们会在窗口关闭时被驱逐'
       }
     ], '提交', function (v, btn) {
       btn.disabled = true;
@@ -498,7 +588,9 @@
         duration: parseInt(v.duration, 10) || 120,
         // 软偏好 + 硬亲和分开传：前者进注解打分，后者落成 required nodeAffinity。
         networkPreference: v.networkPreference || '',
-        zoneHard: v.zoneHard || ''
+        zoneHard: v.zoneHard || '',
+        // 只有明确选「是」才带潮汐标记；默认不带，避免普通作业被窗口踢。
+        tidal: v.tidal === 'yes'
       }).then(function () {
         // 超额不再拒绝、也不弹窗提示：作业照常创建，会排队与否由调度器决定，
         // 页面上队列条的 queued 和事件时间线里那条 warn 记录足够说明情况。

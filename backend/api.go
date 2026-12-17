@@ -1586,6 +1586,11 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		// 演示 gang/排队要短（默认 120 秒，两分钟就该看到 Completed），
 		// 要观察长跑占卡效果再调大。
 		Duration int64 `json:"duration"`
+		// Tidal 表示这个任务**愿意做潮汐负载**：会被 TDM 按时间窗驱逐，也能上 revocable 节点。
+		// 落地方式是 Volcano 认识的 Pod 注解 volcano.sh/preemptable=true（TDM 只驱逐这类 Pod，
+		// 也只在窗口内放它们上 revocable 节点）。默认 false：普通任务上不了分时机器，
+		// 也不会被时间窗踢掉。
+		Tidal bool `json:"tidal"`
 	}{}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体必须是 JSON"})
@@ -1799,6 +1804,11 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	podLabels := map[string]interface{}{
 		"scheduling.volcano.sh/group-name": body.Name,
 	}
+	// 潮汐负载：Volcano 里「可被 TDM 驱逐 / 可上 revocable 节点」的唯一开关就是这个注解
+	// （内部翻译成 revocable-zone="*"）。挂在 Pod 模板上，PodGroup 也带一份便于查询与排障。
+	if body.Tidal {
+		podAnn["volcano.sh/preemptable"] = "true"
+	}
 
 	// minResources = 整组最小资源需求（minAvailable × 单 Pod 请求）。
 	// 这里**只写 cpu / memory，不写 nvidia.com/gpu**：
@@ -1834,6 +1844,9 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 			"queue":             body.Queue,
 			"priorityClassName": body.PriorityCls,
 		},
+	}
+	if body.Tidal {
+		pg["metadata"].(map[string]interface{})["annotations"].(map[string]interface{})["volcano.sh/preemptable"] = "true"
 	}
 	_, err = a.cluster.dyn.Resource(gvrPodGroup).Namespace(body.Namespace).
 		Create(ctx, &unstructured.Unstructured{Object: pg}, metav1.CreateOptions{})
@@ -1946,6 +1959,11 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		// 硬亲和是「作业自己的约束」，不只写偏好：页面要靠它把软硬两种落点意图分开显示。
 		jobAnn["console.zone-hard"] = zoneHard
 	}
+	// 潮汐标记也记一笔：页面上要能一眼看出「这个作业会被时间窗踢」，
+	// 否则它在窗口外被驱逐时，看起来就像调度器自己乱杀 Pod。
+	if body.Tidal {
+		jobAnn["console.tidal"] = "true"
+	}
 	jobObj, err := a.cluster.dyn.Resource(gvrBatchJob).Namespace(body.Namespace).
 		Create(ctx, &unstructured.Unstructured{Object: job}, metav1.CreateOptions{})
 	if err != nil {
@@ -1978,6 +1996,9 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if netPref != "" {
 		placeNote += "，网络偏好 " + netPref + "（软，打分）"
+	}
+	if body.Tidal {
+		placeNote += "，潮汐负载（preemptable，窗口外会被 TDM 驱逐）"
 	}
 	submitDetail := fmt.Sprintf("提交作业 %s：队列 %s，%d Pod × %d 卡（minAvailable=%d，%s，执行 %d 秒%s）",
 		body.Name, body.Queue, body.Replicas, body.GPUPerPod, body.MinAvailable, priorityLabel(body.PriorityCls), body.Duration, placeNote)

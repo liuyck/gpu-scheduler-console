@@ -120,7 +120,20 @@
 
 ### 3.4 演示与验证脚本
 
-- `scheduler-plugin/tdm/demo-tdm-real.sh`：**当前演示口径**——只动 `network.class=tcp` 的节点
+- **控制台口径（推荐，页面可配）**：`GET/POST /api/tdm` + 页面「潮汐设置」按钮。窗口直接写进
+  Volcano 调度器 ConfigMap（`tdm.revocable-zone.<zone>: "HH:MM-HH:MM"`），同时给匹配
+  `network.class=tcp` 的节点打 `volcano.sh/revocable-zone=<zone>` 标签，再滚动重启调度器
+  （配置不热加载，`restart:false` 时改完不生效）。提交任务时勾「是否支持潮汐调度=是」，
+  后端只给 Pod 模板和 PodGroup 加 `volcano.sh/preemptable: "true"`，准入仍走 Kueue。
+  实测（2026-12-17，`gpu-node-03`）：
+
+  | 场景 | 调度器给出的拒绝原因 | 结论 |
+  |---|---|---|
+  | 窗口外（10:55，窗口 20:00-08:00）+ 潮汐 Pod | `1 current time beyond revocable zone tcp-night:20:00-08:00` | 白天确实不可用 |
+  | 窗口内（10:00-23:00）+ 潮汐 Pod | 无，`Scheduled → gpu-node-03` | 窗口内只放潮汐负载 |
+  | 窗口内 + 普通 Pod | `1 not allow to dispatch to revocable node` | 普通任务上不了分时节点 |
+
+- `scheduler-plugin/tdm/demo-tdm-real.sh`：**脚本口径**——只动 `network.class=tcp` 的节点
   （本集群就 `gpu-node-03` 一台），窗口 `20:00-08:00`（起始>结束，自动跨夜），
   表达「白天推理优先、晚上训练优先」：
 
@@ -133,6 +146,12 @@
   「演示加速」——把窗口临时改成已过期 / 含当前时刻，语义与真实 08:00、20:00 一致，讲完用 `real` 回口径。
   **只装 `tdm`、不装 `shuffle`**：本场景靠 tdm 自己的 `victimsFn` 按窗口驱逐，不需要 shuffle
   （`shuffle` 曾在脏节点账本上触发 `Resource.Sub` 断言 panic，这里刻意不引入）。
+
+**一个必须讲清的实现事实（源码 `pkg/scheduler/plugins/tdm/tdm.go` + 实测）**：TDM 的窗口关闭驱逐
+挂在 `ssn.AddVictimTasksFns` 上，**只有 `preempt` 动作在找 victim 时才会被调用**，每轮每个作业最多
+`maxUnavailable/minAvailable` 推出来的数量（默认 1 个 Pod），并被 `tdm.evict.period`（演示值 20s）节流。
+所以「窗口一到点就把节点清空」并不会发生：**没有排队作业在抢资源时，窗口外节点上的潮汐 Pod 会继续跑**，
+只是新任务再也进不去。演示时要把这一条讲在前面，别承诺「到点自动清场」。
 - `scheduler-plugin/tdm/test-tdm.sh`：自包含 A→B→C（窗口内落地 / 越窗被驱逐并 Pending / 窗口重开
   自动恢复），窗口按当前 CST ±5 分钟自动算，退出时 trap 还原节点标签与调度器配置。
 - `scripts/tdm.sh on|close|off`：`close` 把该 zone 的窗口临时改成"已过期"并重启调度器，几十秒内

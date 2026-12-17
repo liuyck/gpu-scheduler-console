@@ -71,6 +71,9 @@ func routes(app *App) (*http.ServeMux, error) {
 	mux.HandleFunc("GET /api/meta", app.handleMeta)
 	mux.HandleFunc("GET /api/web", app.handleWeb)
 	mux.HandleFunc("GET /api/workloads", app.handleWorkloads)
+	// 潮汐调度（TDM）的可配置入口：窗口写进 Volcano 调度器配置，节点打 revocable 标签。
+	mux.HandleFunc("GET /api/tdm", app.handleTDMGet)
+	mux.HandleFunc("POST /api/tdm", app.handleTDMSet)
 	mux.HandleFunc("GET /api/jobs/{ns}/{name}", app.handleJobDetail)
 	mux.HandleFunc("POST /api/jobs", app.handleSubmitJob)
 	mux.HandleFunc("POST /api/jobs/{ns}/{name}/priority", app.handlePriority)
