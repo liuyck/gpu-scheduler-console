@@ -1,223 +1,183 @@
-# GPU 算力池调度控制台（K8s + Volcano + Kueue）
+# 算力池调度控制台 · 项目设计说明
 
-把 `Scheduler.zip` 里的原型（index.html + README）做成**数据全部来自真实集群**的调度控制台：
-Go 后端每 2 秒抓一次 K8s/Volcano 状态，前端只渲染后端给的数字；**原型 index.html 一行没改**。
+这套东西要回答的问题只有一个：原型上那些数字，在真实集群里到底从哪来、凭什么。所以交付物不是"照着原型画的页面"，而是一个**零侵入的观察者**——它不改集群对象，每 2 秒读一次 apiserver，页面上每一格都能用 kubectl 当场对上。
 
-> **实际在跑的环境不是 kind**：控制台已经部署到一台云主机的既有 k3s 集群（3 节点 × 8 张假卡、Volcano
-> v1.12.0、Kueue v0.21.1），`http://180.184.175.138:8080/` 直接可访问。真实拓扑与版本基线见
-> `docs/01-architecture.md` §2，部署过程见 `docs/08`，踩坑见 `docs/09`。
-> 下面 `make up` 是给**没有现成集群**的人准备的一键复现路径。
+线上入口：`http://180.184.175.138:8080/`。集群是同一台云主机上的 k3s 三节点，24 张假加速卡，Volcano v1.12.0 负责放置、Kueue v0.21.1 负责准入。
 
-配套一套可复现的演示环境：kind 起 3 个 worker + 自研假 GPU device plugin（每台 8 卡）+ Volcano（含自研
-`zoneaware` 调度插件）+ Kueue，跑完 `Scheduler/README.md`（原型）里的 A~J 十个模块。
+## 1. 环境：一台云主机上的三节点 k3s 与 24 张假卡
 
----
+| 组件 | 版本 | 说明 |
+|---|---|---|
+| K8s | k3s `v1.37.3+k3s1` | 1 server + 2 agent，containerd 2.3.7 |
+| 调度器 | Volcano `v1.12.0` | 自建镜像 `172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware2`，tiers 里带 `zoneaware` 插件 |
+| 准入层 | Kueue `v0.21.1` | CRD 只 served `v1beta2`，写 `v1beta1` 会 List 失败 |
+| 加速卡 | 24 张假卡 | 每节点 8 张 `nvidia.com/gpu`，由自写 device plugin 注册 |
+| 队列 | `dept-a/b/c/d` | 配额 8/4/6/4，合计 22，集群 24 卡，**留 2 卡应急余量** |
 
-## 1. 一分钟上手
+节点标签按题目要求铺开：`gpu-node-01`（az1 / rdma / 兼 control-plane）、`gpu-node-02`（az1 / rdma / gpu-type=a100）、`gpu-node-03`（az2 / tcp / gpu-type=t4），三台的 `instance-type` 都是 `Ascend-910B-64G`。
 
-前置：Linux/macOS + Docker + kind + kubectl + helm + go 1.22+（Windows 用 WSL2 亦可）。
+四个队列在集群里各对应三个对象：`ClusterQueue cq-dept-x`（配额真身）、`LocalQueue lq-dept-x`（命名空间入口）、Volcano `Queue dept-x`（影子对象，只写 `weight` / `reclaimable`）。
+
+> 现状提示：设计基线是 8/4/6/4、Σ=22；集群当前的 `cq-dept-c` 读数是 8（演示借用时放宽过），Σ=24 已经不留余量，改回 6 只需重新 apply `deploy/kueue/10-resource-flavor-and-cq.yaml`。
+
+**假卡为什么走 Device Plugin，而不是别的路子**：直接在 Node 上改 `status.allocatable` 会被 kubelet 下一轮上报覆盖，卡数就"漂移"了——这正好撞上模块 A 的红线。自写一个 DaemonSet，用 Device Plugin 协议向 kubelet 注册 8 个 `nvidia.com/gpu`，kubelet 自己把资源写进 Node 状态，数量稳定，Pod 也能真正拿到"卡"并在里面跑起来。代价是必须有一个能被 kubelet 拉起的镜像；服务器上没有 Docker，最后把 Go 单文件二进制切 11 片塞进 ConfigMap，initContainer 拼回再启动。
+
+另外两个环境坑记在这：kubeconfig 里的证书 SAN 只有 `127.0.0.1`，远程连要加 `tls-server-name`；Volcano 的 `spec.guarantee` 是对象不是平铺 ResourceList，写错会静默不生效。
+
+## 2. 架构：准入与放置分两层
+
+```
+业务作业(batch/v1 Job + PodGroup)
+        │
+        ├── Kueue：能不能进（ClusterQueue.nominalQuota / cohort 借用 / 冻结 / 抢占）
+        │      └─ 通过 → Job.suspend=false，Pod 才被创建
+        │
+        └── Volcano：落到哪（gang / proportion / predicates / zoneaware 打分 / TDM 时间窗）
+               └─ 通过 → Pod 绑定节点，kubelet 拉起容器
+```
+
+资源账本只有一处权威：**配额写在 Kueue 的 `ClusterQueue.nominalQuota`**，Volcano 的 Queue 只留 `weight` 与 `reclaimable`，不写 `capability`。原因是 Volcano 不理解 Kueue 的 cohort 借用语义，一旦给它写上限，已准入的作业会在落地上被自己的 Queue 卡死——这在第二轮联调里真实发生过。
+
+控制台侧的数据流：`kube.go` 每 2 秒拉一次 nodes / pods / ClusterQueue / Volcano Queue / batch Job / PodGroup / Workload，得到一份快照；`reason.go` 把每个作业折成一个原因码（12 个码收敛成页面 8 类），`events.go` 对前后快照做 diff 生成调度事件，`audit.go` 记录人对控制台做的写操作。前端 `index.html` 一行不改，`live.js` 覆盖原型的 `NODES/QUEUES/JOBS/EVENTS` 四个数组再调原型自己的 `render*()` 重画。
+
+「操作记录」与「调度事件」是两条独立时间线：前者是人做过什么（冻结、改配额、置顶、驱逐），后者是集群发生了什么（准入、落地、回收、配额不足）。混在一起会让"我点了驱逐"和"集群把我挤掉了"看起来是同一类事。
+
+## 3. 原型诊断：哪些数字在真实系统里根本拿不到
+
+这一节是评审最容易追问的地方，结论是"能给的都给真值，给不了的删掉，推导值必须标明推导"。
+
+| 原型里的东西 | 真实情况 | 处理 |
+|---|---|---|
+| 卡位 `reserved`（gang 待满足的预留位） | 不存在。gang 判定在作业级，`minMember` 不满足时整组 Pending，节点上不会留下任何占坑痕迹 | 只画 `used / free` 两态，gang 进度放进任务详情（minMember / 已绑定 Pod 数） |
+| 卡位 `fault`（单卡故障） | K8s 只知道节点 Ready/NotReady；单卡健康要靠厂商健康检查上报自定义 condition，假 device plugin 从不上报 | 2026-12-16 起整块删除，红格既不反映事实，还让"已分配 N/8"漏数 |
+| 队列"借出 N 张" | Volcano 没有 lend/borrow 字段，只有 `allocated` 与 `deserved`，且 v1.12 只回写 `root` 的 deserved，叶子队列常年为空 | 表头从「借出」改成「可借出」，值取 `max(cap − used, 0)`，并标注是推导值 |
+| 队列"借用 N 张" | 借用真实存在，但归属换了层（Kueue cohort 借入的卡记在本队列名下） | `borrow = max(used − cap, 0)`，占用条上这一段画斜纹 |
+| `Pending` 作业抢占别人（原型事件） | 不可能。抢占者必须先被 enqueue 且能拿到资源，连 session 都进不去的作业不可能是抢占方 | 这类事件不实现；真实抢占只认 Kueue 的 `Workload` 条件 |
+| `JOBS[].gpu` 与 `JOBS[].min` | 原型里 `gpu:8 pods:1` 是"每 Pod 8 卡"，`gpu:4 pods:4` 是"总 4 卡"，语义混用；`min` 没有对应实体 | 拆成 `gpuPerPod` + 整组需求，`min` 映射到 `PodGroup.spec.minMember` |
+
+连"卡位 #N"也不是编的：kubelet 的 PodResources API 会返回每个 Pod 拿到哪几个 deviceID，`fake-gpu` 每 5 秒把结果写进节点注解 `gpu-pool.fake/alloc`，控制台按 deviceID 落位。所以卡位号可能不连续——真实集群本来也不保证从 #1 开始。
+
+由此定下三条铁律：不显示拿不到的数字；不为好看编状态；每个告警都能下钻到证据（`Queue.status` / `PodGroup.conditions` / `Node.allocatable` 三者之一）。
+
+## 4. 关键设计决策
+
+| 决策 | 选择 | 为什么不是另一条路 |
+|---|---|---|
+| 控制台形态 | 独立 Go 进程 + 一份 kubeconfig | 做成 Operator 就得往集群里装东西，评审时说不清"这些数字是集群本来就有，还是你的 Operator 生成的" |
+| 集群形态 | 真 k3s 三节点 | 服务器上有既有 k3s 但没 Docker/Go/git，`make up`（kind）跑不起来；真集群还能暴露假卡、SAN、版本差异这些真问题 |
+| 配额落点 | 只写 Kueue `nominalQuota` | 两边都写会双记；Volcano `capability` 不认 cohort 借用，会挡死已准入作业 |
+| 跨队列回收 | `reclaimWithinCohort=Any`，不设 `borrowingLimit` | 加 `borrowingLimit` 会让"借入以集群上限为准"变成"以某个人为上限"，演示 D 段借不满 |
+| 手动驱逐 | `Job.suspend=true` + `Workload.spec.active=false` | 只挂 suspend 的话，Kueue 立刻重新准入，Pod 又被重建——用户看到"驱逐没生效" |
+| 准入超时 | `waitForPodsReady{timeout:3m, blockAdmission:false, recoveryTimeout:0s}` | `blockAdmission:true` 会让一个卡在 gang 的作业把整条队列堵死 |
+| 失败额度 | `backoffLimit: 20`（原 0） | 0 意味着抢占/越窗一次就终态，演示时作业"莫名其妙就 Failed" |
+| 潮汐范围 | 只动 `network.class=tcp` 的 `gpu-node-03` | 动 az1 整组会在窗口外把整个环境打瘫（早期 demo 就这么干过） |
+| 调度器插件 | 只装 `tdm`，不装 `shuffle` | `shuffle` 在脏节点账本上触发过 `Resource.Sub` 断言 panic |
+
+## 5. 模块 A–J：实现、证据、边界
+
+| 模块 | 做法 | 证据 | 已知边界 |
+|---|---|---|---|
+| A 环境 | 3 节点 × 8 假卡，device plugin 注册 | 控制台读数 24 张、`kubectl get node` 一致，任务真实 Running | 假卡无算力，只有资源语义 |
+| B 调度器 | Pod 指定 `schedulerName: volcano` | `kubectl get pods` 的 SCHEDULER 列全为 volcano，调度器日志有 allocate | — |
+| C 硬配额 | 4 个 ClusterQueue，配额 8/4/6/4 | 超额作业进 Pending、原因码 `quota`，其他队列照跑 | 配额在 Kueue 层，Volcano 侧无上限 |
+| D 借用回收 | cohort + `reclaimWithinCohort=Any` | dept-b 借入 4 卡跑起来；dept-a 提交后 dept-b 被回收，`lender` 作业重新 Running | Volcano 不记录"谁借给谁"，只能给余量 |
+| E gang | PodGroup `minMember` + gang 插件 | 22/24 占用时提 4 Pod 作业 → 4 个 Pod 全 Pending，PodGroup 条件写明 minMember 不满足 | gang 不要求卡物理连续 |
+| F 排队原因 | `reason.go` 单一判定入口 | 四类原因各有独立证据链：配额缺口 / 亲和性 / gang / 队列冻结 | 亲和性只覆盖 nodeSelector / nodeAffinity 路径 |
+| G 手动干预 | 置顶写 `Workload.spec.priority`，驱逐见上，冻结 patch `Queue.status.state` | 置顶后真发生一次抢占（6 卡作业被赶走）；冻结后提交被拒、已在跑的不受影响 | 冻结的拦截点在准入层 |
+| H 自定义插件 | `zoneaware` 打分钩子：`topology.zone` + `network.class` 两个标签，annotation 声明偏好 | 四用例全过：偏好 az2 落 node-03、偏好不存在的 az9 仍能调度（只打分不过滤）、偏好 rdma 落 rdma 节点、nodeSelector 锁 az2 | 权重固定 100/100，未做多维打分 |
+| I 潮汐 | TDM 窗口写进调度器配置，只对 tcp 节点生效；提交侧 `volcano.sh/preemptable` 标记潮汐负载 | 窗口外：`current time beyond revocable zone`；窗口内潮汐 Pod 正常落地；窗口内普通 Pod：`not allow to dispatch to revocable node` | TDM 的驱逐挂在 preempt 的 victim 收集上，**不会到点自动清场** |
+| J Kueue × Volcano | 准入与放置分层 | 见下节三个问题的实测结论 | 非生产可用 |
+
+模块 J 的三个问题，实测结论：
+
+1. **Kueue 准入通过但 Volcano 因 gang 放不下**：Pod 会创建出来并停在 Pending，PodGroup 给出 `Unschedulable`；Kueue 的配额**会被占用**，因为配额在准入时就扣了。靠 `waitForPodsReady(3m)` 兜底：超时撤准入、Job 回到 suspend、配额退回。
+2. **配额扣了但 Pod 没起来会不会泄漏**：会，但可回收。回收路径就是上面那条超时退回；`blockAdmission:false` 保证退回期间队列不被堵死，`requeue` backoff 10s→120s 避免反复准入又反复退回。
+3. **两边都有队列**：命名上 Volcano Queue 与 LocalQueue 同名（`dept-a` 与 `lq-dept-a`），对应同一个 ClusterQueue `cq-dept-a`，但**只有 Kueue 的配额算数**；优先级上以 `Workload.spec.priority` 为准，PodGroup 的 `priorityClassName` 只是提交侧的声明，两者冲突时页面显示前者。
+
+## 6. 潮汐调度：讲清"切换时正在跑的实例"怎么处理
+
+窗口写在 Volcano 调度器配置的 `tdm.revocable-zone.<zone>: "HH:MM-HH:MM"` 里，节点靠 `volcano.sh/revocable-zone` 标签加入借用区，任务靠 `volcano.sh/preemptable: "true"` 才有资格进去。语义是单向的：窗口内该节点只收潮汐负载，窗口外对所有人关闭。
+
+正在跑的实例怎么办，分三种情况，不能一句"会被驱逐"带过：
+
+| 情形 | 结果 |
+|---|---|
+| 窗口关闭，且有作业抢不到资源触发 preempt | 潮汐 Pod 作为 victim 被驱逐，一轮每作业最多 1 个 Pod，受 `tdm.evict.period`（演示值 20s）节流 |
+| 窗口关闭，但没人抢资源 | 潮汐 Pod 继续跑完。TDM 的驱逐逻辑挂在 `ssn.AddVictimTasksFns` 上，preempt 不跑就没人来收 |
+| 非潮汐作业占着已关闭的节点 | 永远清不掉，TDM 只认 preemptable |
+
+这条边界是实测出来的，也写进了文档，避免现场被问"为什么 8 点过了机器还满着"。要立刻腾空只有两条路：人工驱逐该作业，或提交一个需要卡的作业把它挤走。
+
+## 7. 一键拉起、部署与复现
+
+两条路径，按手上有没有集群选。
+
+**有 Linux + Docker（kind 路线，从零起环境）**：
 
 ```bash
-make up          # 起集群、装组件、编译并启动控制台（首次约 6~10 分钟）
-# 浏览器打开 http://127.0.0.1:8080/
+make up          # 起集群、装 Volcano/Kueue、投送假卡、编译并启动控制台
 make demo        # 按 A~J 顺序跑演示（交互式，每段可停）
 make down        # 销毁集群
 ```
 
-不想用 make：
+不用 make 时等价于 `bash scripts/up.sh && bash scripts/demo.sh all && bash scripts/down.sh`；单段跑用 `bash scripts/demo.sh c`（配额）、`bash scripts/tdm.sh on`（潮汐）。
 
-```bash
-bash scripts/up.sh && bash scripts/demo.sh all && bash scripts/down.sh
-```
-
-单独跑某一段：`bash scripts/demo.sh c`（c=配额）、`bash scripts/tdm.sh on`（TDM 借出）、`bash scripts/demo.sh status`。
-
----
-
-## 2. 目录
-
-```
-backend/                    Go 后端（单二进制，内嵌前端）
-  kube.go                   客户端 + 快照采集（nodes/pods/queues/vcjobs/podgroups/batch jobs/workloads/clusterqueues）
-  api.go                    视图模型 + HTTP handler（置顶/驱逐/冻结 + 新建队列/改配额/提交作业；提交=PodGroup+batch Job）
-  reason.go                 12 个原因码的排队分类器（带证据链，含 Kueue 准入/落地区分与终态）
-  events.go                 事件时间线（快照 diff + 原生 Event 归并）
-  audit.go                  操作记录（人做了什么）：环形缓冲 + JSON Lines 落盘 → GET /api/audit
-  webapi.go                 GET /api/web：把快照翻译成原型页面的字段形状
-  static.go                 静态服务：页面与 live.js 原样出去（已并入 main.go）
-  web/index.html            原型页面（结构/配色/注释原样；仅两处改动：<title> 去掉「· 原型」、末尾加一行 <script src="/live.js">）
-  web/audit.html            操作记录页（独立页面，不入原型五页；侧栏入口由 live.js append）
-  web/live.js               数据层：轮询 /api/web → 覆盖原型数组 → 调原型 render* 重画
-deploy/
-  kind/cluster.yaml         1 control-plane + 3 worker，打 topology.zone / network.class 标签
-  fake-gpu/                 假加速卡 device plugin（DaemonSet，每节点 8 个 nvidia.com/gpu），
-                            同时把 kubelet PodResources 的分配账本写成节点注解 gpu-pool.fake/alloc
-  volcano/                  scheduler 配置（含 zoneaware + tdm）+ PriorityClass
-  kueue/                    ResourceFlavor / 4 个 ClusterQueue（配额真身）/ 4 个 LocalQueue / 演示作业
-  queues.yaml               4 个 Volcano 部门队列（只留 weight/reclaimable，配额只在 Kueue）
-  demo/                     A~J 各段用的作业清单
-  tdm/                      可撤销（preemptable）训练作业
-scheduler-plugin/zoneaware/ 自定义 Volcano 插件（nodeOrderFn 打分）+ 构建脚本 + Dockerfile
-scripts/                    up.sh / down.sh / demo.sh / tdm.sh / lib.sh
-docs/                       设计文档（架构、原型诊断、A~J 逐模块、Kueue 与 TDM、运维手册、评审修复记录、云部署手册与踩坑）
-Scheduler/                  原始作业包（index.html + README.md），只读参考
-```
-
----
-
-## 3. A~J 怎么被覆盖的
-
-| 模块 | 要求 | 实现位置 | 一键验证 |
-|---|---|---|---|
-| A | ≥2 工作节点、加速卡、任务真跑、数量不漂移 | kind 3 worker + `deploy/fake-gpu`（device plugin 注册 8 卡/节点） | `demo.sh a` |
-| B | 业务负载由 Volcano 而非默认调度器调度 | 所有作业 `schedulerName: volcano`，Pod 由 PodGroup 承载 gang | `demo.sh b` |
-| C | 4 队列 8/4/6/4（Σ=22，集群 24 卡，留 2 卡余量），超额由 Kueue 准入拦（`nominalQuota`） | `deploy/kueue/10-resource-flavor-and-cq.yaml` + `deploy/queues.yaml` | `demo.sh c` |
-| D | 借用与回收完整往返 | `demo/06-d-borrow-base.yaml`（借满 24 卡）→ `demo/07-reclaim.yaml`（触发 reclaim） | `demo.sh d` |
-| E | minMember=4 仅 2 卡空闲时全 Pending | `demo/09-fill-22.yaml` + `demo/03-gang-pending.yaml` | `demo.sh e` |
-| F | 4 类排队原因区分 | `backend/reason.go` + 控制台任务「任务详情」弹窗（附证据） | `demo.sh f` |
-| G | 置顶 / 驱逐 / 冻结真实生效 | `backend/api.go` 三个写接口，直接 patch PodGroup / 删 Pod / patch Queue | `demo.sh g` |
-| H | 自定义插件一个打分钩子生效（✅ 2026-12-16 真集群四用例通过） | `scheduler-plugin/zoneaware`（zone 70 + network 30，可撤销节点 -50）；提交表单把「偏好」（只写注解、走打分）与「硬约束」（`nodeSelector`）拆成两栏 | `REG=172.31.11.166:5000 bash scheduler-plugin/zoneaware/test-h.sh` |
-| I | TDM 白天推理优先 / 夜间训练优先 | `deploy/volcano/scheduler-configmap.yaml` 的 tdm 段 + `scripts/tdm.sh` | `bash scripts/tdm.sh on/close/off` |
-| J | Kueue + Volcano 共存，准入与放置分离 | `deploy/kueue/*`：Kueue 管准入，Pod 交给 `schedulerName: volcano` | `demo.sh j` |
-
-实现细节与每段的预期输出见 `docs/03-modules-a-to-j.md`。
-
----
-
-## 4. 三个关键设计（面试重点）
-
-1. **加速卡怎么伪造**：不用 `patch node.status`（kubelet 每 10s 上报会覆盖，卡数会漂移，正是作业里
-   「数量不漂移」要考的点），而是写了一个最小 device plugin：向 kubelet 的 `Registration` 服务注册
-   `nvidia.com/gpu`，`ListAndWatch` 回复 8 个 healthy device，`Allocate` 返回空设备列表。kubelet 认账后
-   把卡数写进 `node.status.allocatable`，从此**调度器看到的是真资源**，Pod 也能真的起来（容器不需要 GPU 设备文件）。
-2. **自定义插件必须编译进 scheduler**：Volcano 的插件表是 `pkg/scheduler/plugins/factory.go` 里编译期
-   `RegisterPluginBuilder` 注册的，且 volcano 依赖 `k8s.io/kubernetes` 的 staging 包（`v0.0.0`），
-   **无法作为独立 module 引入**。所以 `scheduler-plugin/zoneaware/build.sh` 的做法是：拉对应版本源码 →
-   注入插件目录 → 幂等 patch factory.go → 编译 → 覆盖官方镜像里的 `/vc-scheduler`。
-3. **准入与放置分离**：Kueue 只在「准入时刻」算账（ClusterQueue 配额），Volcano 在「放置时刻」算账
-   （PodGroup gang + 节点空闲卡）。作业被 Kueue 准入不代表能跑起来——Pod 创建后可能长期 Pending；
-   反过来，Volcano 队列满了 Kueue 也不会知道。两者的错位、以及在什么场景该用谁，见
-   `docs/04-kueue-and-tdm.md`。
-
-**页面与数据的分界**：`backend/web/index.html` 就是原型的 `index.html`——结构、布局、配色、注释全是原型原样，
-改动只有两处：`<title>` 去掉「· 原型」（线上这页就是控制台），以及在原型自己的脚本之后加一行
-`<script src="/live.js"></script>`。后端不改写任何 HTML，`go:embed` 打包进去原样发出。
-`live.js` 轮询 `GET /api/web`，整体替换原型用 `var` 声明的 `NODES/QUEUES/JOBS/EVENTS`，再调原型自己的
-`renderBars/renderQueues/renderJobs/renderNodes/renderTimeline` 重画，并把原型里 `alert('原型示意：…')`
-的占位按钮接到真实接口上。后端 `webapi.go` 负责把集群快照翻译成原型自己的字段形状，页面不需要知道
-K8s 对象长什么样。细节见 `docs/01-architecture.md` §9。
-
-**操作记录是另一条线**：原型「调度事件」只放 **PodGroup 层**的事实（PodGroup 相位变化 / PodGroup 被抢占回收 /
-PodGroup 的 k8s 原生 Event / gang 无法满足的结论）。Job 与 Pod 的状态变化（Completed、Failed、Pod 绑定到节点、
-容器启停）都不进这条时间线——作业行已有状态与原因，Pod 流水属于 `kubectl describe`。
-每条 PodGroup 事件都写清**落在哪几张卡位**并带卡数：`at6 绑定至 gpu-node-01 卡位 #1、#3-#4、gpu-node-02 卡位 #6，占用 4 张卡`；整组结束时用上一次的真实卡位写回收：`at7 整组结束，回收 2 张卡（原占 gpu-node-02 卡位 #1-#2）`。卡位号来自节点注解 `gpu-pool.fake/alloc` 里 kubelet 认账的 deviceID，与页面卡位图同源。注解还没回写时**不猜格号**，先发一条只带节点和卡数的落地事件（`at11 绑定至 gpu-node-01、gpu-node-02，占用 2 张卡`），真值到齐后再补一条 `at11 卡位落定：gpu-node-01 卡位 #1、gpu-node-02 卡位 #6，占用 2 张卡`。
-节点卡位变化、队列数字跳动同样不进：节点看「节点与卡位」页，队列动作看「操作记录」。
-控制台上的动作（冻结、改配额、提交、置顶、驱逐）不进事件流，改记到 `audit.go`，由独立页面
-`/audit.html`（接口 `GET /api/audit`）查看，同时以 JSON Lines 追加到 `-audit-log` 指定的文件。
-分开的直接原因：一次冻结原来会出现两条事件（动作一条、下一轮快照 diff 一条），看着像点了两下。
-
----
-
-## 5. 环境与限制（如实说明）
-
-- **已经在真集群上实机验证过**：用一台真实的 k3s 三节点集群（3 × 2C/8G，原生 0 张卡）装了 Volcano
-  1.12.0、投送 24 张假 `nvidia.com/gpu`，把 A/B/C/D/E/F/G/J 逐段跑通，并抓到 4 个只在真 apiserver 面前
-  才会暴露的 bug（label 中文取值、`deserved` 在 `spec` 且叶子队列不回写、队列关闭从 `spec.state`
-  搬到 `status.state`、`spec.guarantee` 的嵌套写法）。完整记录见 **`docs/06-live-cluster-verification.md`**。
-  注：`spec.guarantee` 最终没有进设计——配额只保留一个数字，改造后它是 Kueue 的 `nominalQuota`，
-  Volcano 队列不写 `capability`（它不理解 cohort 借用，会挡死已准入作业），见 `docs/01` §4。
-  本轮按「Kueue 管准入、Volcano 管落地」重构后，提交链路已在真集群复测：控制台提交 → Workload
-  `RESERVED IN cq-dept-b` → Job resumed → PodGroup `Running` → Pod Running；超额作业走 cohort 借用。
-- **两个模块只在设计层面成立、没有实机证据**：H（`zoneaware` 需要自建 scheduler 镜像，验证环境没有
-  Docker/镜像仓库）和 I（TDM，启用时的时间窗会与演示时刻冲突，会把 az1 两台直接关掉）。
-  这两块有代码、有构建脚本、有本地逻辑自测，但汇报时不应说成"已验证"。
-- 本机（Windows，无 Docker、未启用虚拟化）起不了 kind，因此**集群侧一键复现**仍需在 Linux 机器上
-  `make up`；真集群复现步骤见 `docs/06` 第 6 节（含 `tls-server-name` 绕过证书 SAN 不匹配的写法、
-  无 Docker 时用 ConfigMap 分片投送 device plugin 二进制的做法）。
-- **本机自测（不需要集群、不需要 Docker）**：`make check` 会跑 `backend/localtest_test.go`——用 client-go
-  的 fake apiserver 把 `deploy/` 里的真实清单灌进去，再跑真实后端（真实 YAML 解析 → 真实快照聚合 →
-  真实 HTTP 路由 → 真实原因分类器），断言「4 台节点 / 24 卡 / 已用 22 卡 / 4 队列配额 8·4·6·4 /
-  12 个原因码中可触达的各类各自命中 / 全部接口 200」，并把一份真实响应落到 `_build/local-test/overview.json`。
-  这条自测抓出过两个真 bug：Queue 的 `capability/allocated/deserved` 之前用 `unstructured.NestedInt64`
-  直读（apiserver 存的是 Quantity 字符串，真集群里静默读成 0）；`explain()` 把"冻结"判定放在"已调度"
-  之前，导致冻结队列里已运行的任务被标成"队列冻结"，与"冻结不影响已运行任务"自相矛盾。
-  它验证的是**控制台这一侧**的代码，不能替代集群侧实测。
-- 版本锁定：Volcano `v1.12.0`（源码 + 镜像 + chart 三者对齐），Kueue 清单按 **`v1beta2`** 写
-  （版本线：`v1beta2` 自 v0.16 起作为存储版本，v0.20 停止 serving `v1beta1`，v0.21 移除；
-  本项目集群 v0.21.1 只有 `v1beta2`。老集群若只有 `v1beta1` 需回改，字段结构一致），
-  K8s 由 kind 决定（1.31）。插件与 scheduler 版本强耦合，升级要走 `VOLCANO_VERSION=x.y.z make plugin` 重新编译验证。
-
----
-
-## 5.1 云服务器部署（控制台接入既有 k3s 集群）
-
-控制台已部署到 `180.184.175.138`（k3s 3 节点 / 24 张假卡 / Volcano 1.12.0 / Kueue 0.21.1），
-入口 `http://180.184.175.138:8080/`，systemd 托管，二进制 `/opt/gpu-console/bin/console`。
-这条路不走 `make up`（目标机没有 docker/go，且集群已存在），只部署控制台本体：
+**有既有集群（云主机路线，只部署控制台本体）**：
 
 ```powershell
 pwsh -File deploy/server/deploy-to-server.ps1 -Server 180.184.175.138 -Key C:\Users\24410\Downloads\gpu.pem
 ```
 
-完整步骤、验证清单、运维命令见 **`docs/08-cloud-deploy-guide.md`**，部署期踩坑记录见 **`docs/09-deploy-issues.md`**，
-调度语义与判断依据类踩坑（含「插件明明在跑却被判成不存在」「minResources 带 GPU 被 proportion 拦」）见 **`docs/10-recent-pitfalls.md`**。
-目标机的 docker / go / git / kind 已补齐（docker 29.10.2、go 1.23.4、kind 0.31.0，含 `FORWARD` 策略修复），
-细节见手册 §9，可以直接在服务器上编译后端或构建 `zoneaware` 调度器镜像。
-另有一个内网私有镜像仓库 `172.31.11.166:5000`（无鉴权 HTTP，三节点已信任，`deploy/server/push-image.sh` 一键推送），
-见手册 §10。
+服务器上没有 Docker/Go/git，集群也已经存在，所以这条不走 `make up`。控制台由 systemd 托管（`gpu-console.service`），二进制在 `/opt/gpu-console/bin/console`，`web/` 是 `//go:embed`，改前端必须重编译再 `systemctl restart gpu-console`。完整步骤与踩坑见 `docs/08-cloud-deploy-guide.md`、`docs/09-deploy-issues.md`。
 
-**模块 H 已在真集群上线**：`volcano-scheduler` 跑自建镜像
-`172.31.11.166:5000/gpu-console/volcano-scheduler:v1.12.0-zoneaware2`，`zoneaware` 插件权重 70/30。
-最近一次复核（2026-12-16，三节点 `gpu-node-01/02=az1·rdma`、`gpu-node-03=az2·tcp`）：
-四用例全过 —— 偏好 az2 落 `gpu-node-03`、偏好不存在的 `az9` 仍能调度（证明只打分不过滤）、
-偏好 rdma 落 rdma 节点、`nodeSelector` 锁 az2 落 `gpu-node-03`。
-一键体检：`sudo bash deploy/server/health-check.sh`；打分验证：`bash scheduler-plugin/zoneaware/test-h.sh`。
+| 目的 | 命令 |
+|---|---|
+| 演示前清场 | `bash scripts/cleanup-demo.sh`（默认只体检，`--yes` 才真删） |
+| 验证自定义插件 | `REG=172.31.11.166:5000 bash scheduler-plugin/zoneaware/test-h.sh` |
+| 验证潮汐 | `bash scheduler-plugin/tdm/test-tdm.sh` |
+| 无集群自测 | `go test ./...`（fake clientset，覆盖原因码、事件去误报、状态折叠） |
 
----
+现场演示建议按这个顺序走，每条都能落到一个 kubectl：清场 → 看空账本 → 提交超额作业看 `quota` → 提交 4 Pod 作业看 `gang` → 打开潮汐设置把窗口挪到当前时刻 → 提交潮汐作业看它落到 tcp 节点 → 把窗口改回去看节点关闭。
 
+**目录结构**：
 
-## 6. 第三方评审报告的 15 项缺陷与修复
+```
+backend/                    Go 后端（单二进制，内嵌前端）
+  kube.go                   客户端 + 快照采集（nodes/pods/queues/podgroups/batch jobs/workloads/clusterqueues）
+  api.go                    视图模型 + 写接口（置顶/驱逐/冻结 + 新建队列/改配额/提交作业）
+  reason.go                 12 个原因码的排队分类器（带证据链，含 Kueue 准入/落地区分与终态）
+  events.go                 事件时间线（快照 diff + 原生 Event 归并）
+  audit.go                  操作记录（环形缓冲 + JSON Lines 落盘 → GET /api/audit）
+  tdm.go                    潮汐窗口读写（GET/POST /api/tdm，改配置 + 滚动重启调度器）
+  webapi.go                 GET /api/web：把快照翻译成原型页面的字段形状
+  web/index.html            原型页面（结构/配色/注释原样，仅加一行 <script src="/live.js">）
+  web/live.js               数据层：轮询 /api/web → 覆盖原型数组 → 调原型 render* 重画
+  web/audit.html            操作记录页（侧栏入口由 live.js 追加）
+deploy/
+  kind/cluster.yaml         1 control-plane + 3 worker，打 topology.zone / network.class 标签
+  fake-gpu/                 假卡 device plugin（DaemonSet，每节点 8 卡）+ 节点注解账本 gpu-pool.fake/alloc
+  volcano/                  调度器配置（zoneaware + tdm）+ PriorityClass
+  kueue/                    ResourceFlavor / 4 个 ClusterQueue（配额真身）/ 4 个 LocalQueue / 演示作业
+  queues.yaml               4 个 Volcano 部门队列（只留 weight/reclaimable）
+  demo/  tdm/               A~J 各段清单、可撤销（preemptable）作业
+  server/                   云主机部署脚本（deploy-to-server.ps1 / health-check.sh / push-image.sh）
+scheduler-plugin/zoneaware/ 自定义 Volcano 插件（nodeOrderFn 打分）+ 构建与切换脚本
+scripts/                    up.sh / down.sh / demo.sh / tdm.sh / cleanup-demo.sh / lib.sh
+docs/                       分模块详档（架构、原型诊断、A~J、Kueue 与 TDM、运维、修复记录、踩坑）
+Scheduler/                  原始作业包（index.html + README.md），只读参考
+```
 
-一份独立用户视角的测试报告（`算力池调度控制台-用户测试报告.md`）指出「集群侧是真的，任务侧是错的」。
-结论成立，已全部修掉，逐条对照见 **`docs/07-review-fixes.md`**。根因是三层的同一个缺口：
+## 8. 已知限制
 
-1. 只加载 `VolcanoJob` 与 `PodGroup`，**从未加载 `batch/v1 Job`** → Kueue 准入的作业没有宿主记录，
-   其 PodGroup（名 `podgroup-<uid>`）被当成独立任务输出，出现 UUID 名 / `replicas=0` / `pending=-3` / 0 卡；
-2. 字段靠 Pod 标签单路归属，Kueue 的 Pod 只有 `job-name` 标签 → 全部绑不上；
-3. `gvrWorkload` 写死 `v1beta1`，真集群只 served `v1beta2` → Workload 静默为空。
+- 控制台的写接口**没有鉴权**（内网演示环境），暴露公网时必须在前面加一层。
+- 手动驱逐只写「操作记录」，调度事件里看不到——因为驱逐走的是 `Workload.spec.active=false`，Kueue 记成 `Evicted(Deactivated)`，而事件链只认 `Preempted`。这是已知缺口，不是 bug 掩盖。
+- TDM 不主动清场，理由见第 6 节。
+- 队列"借出"是推导值，Volcano 不记录借用关系。
+- 假卡只提供资源语义，不提供算力与健康状态。
+- 集群是单机 k3s，没有高可用；控制台是单进程，重启期间页面不可用。
 
-修复后：任务 = 宿主作业（VolcanoJob / batch Job），PodGroup 只提供 gang 与优先级；
-`replicas / gpuPerPod / gpuTotal / nodes / pending` 全部从 Pod 实算；队列状态、驱逐、置顶、配额改动
-按 400/404/409 语义返回；事件按时间倒序且不再出现零值时间；Kueue Workload 有独立面板；
-原型里的「新建队列 / 提交任务 / 改配额」入口恢复并接真实写接口。
+## 9. 结论
 
-顺带发现的部署侧问题（不属于控制台）：Kueue 准入的 Pod 没有带队列信息，作业落进 Volcano 的 `default`
-队列，**部门配额对它完全失效**。改造后控制台提交时直接把队列写进 PodGroup，`default`/`root` 不再参与业务，
-队列视图也只展示 `dept-a/b/c/d`。
+这套实现把原型上"看起来合理"的每个数字都追到了真实对象：配额来自 ClusterQueue，占用来自 Pod，卡位来自 deviceID，原因来自条件与事件的组合。期间删掉了三个原型里有、集群里没有的东西（reserved 卡位、fault 卡位、Pending 作业的抢占事件），因为保留它们只能靠编。
 
-## 7. 第二轮测试（真实任务）的 14 项缺陷
-
-`算力池调度控制台-测试用例记录（真实任务）.md`（TC-01 ~ TC-20）里 D1 ~ D14 的定性、修复与实机验证
-见 **`docs/10-third-round-fixes.md`**。要点：
-
-- 9 条是真 bug（终态作业被误报「资源等待」、事件英文原文 / 重复 / 缺因果、Workload 与 KPI 同名不同义等），已修；
-- D1「capability 是硬上限」是**界面文案错**，Volcano 的 proportion 不拦超配作业：改正文案，并在提交口按 capability 做 409 前置校验；
-- D2「置顶不触发抢占」是**用例不可能通过**：置顶只改排队顺序与抢占资格，接口改为回显缺口与可抢占/可回收卡数；
-- D3「回收打散 gang」根因在 Volcano（preempt 以 Pod 为单位），控制台只如实解释、不掩盖；
-- 报告漏掉的一条更严重：**Σcapability > 总卡数时界面无告警**，现已写入 `warnings` 并常驻告警条。
-
----
-
-## 8. 常见问题
-
-- **控制台打开是空白/接口 503**：`.run/console.log` 看后端有没有拿到快照；`kubectl get nodes` 是否可用。
-- **节点没有 nvidia.com/gpu**：`kubectl -n kube-system logs ds/fake-gpu-plugin`，确认挂了
-  `/var/lib/kubelet/device-plugins` 且 kubelet 未开启 `DevicePlugins=false`。
-- **卡位从 #1 连续亮**：节点注解 `gpu-pool.fake/alloc` 没写进来（缺 RBAC、缺 `NODE_NAME`、
-  没挂 `/var/lib/kubelet/pod-resources`），控制台退回顺序填充；排查见 `docs/05`。
-- **卡位上没有"故障"色**：卡位只有 used / free 两态。早期用 `gpu-pool.fake/unhealthy` 注解模拟过单卡故障（红一格），
-  但假 device plugin 从没真报 `Unhealthy`、调度照常分 Pod，红格既不反映事实又让「已分配 N/8」漏数，2026-12-16 已整体删除；
-  残留注解被忽略。取舍见 `docs/10`「故障卡标记：做了又删」。
-- **调度器起不来说 plugin not found**：用了官方 scheduler 镜像。必须 `make plugin` 后用
-  `gpu-console/volcano-scheduler:v1.12.0-zoneaware` 覆盖 deployment 镜像（`up.sh` 会自动做）。
-- 更多见 `docs/05-runbook.md`。
+准入与放置分层的代价是排障链路变长——一个作业卡住可能卡在 Kueue 也可能卡在 Volcano；收益是每一步都有独立的、可验证的事实来源。这也是这个控制台存在的意义：它不生产状态，只把两层状态拼成一句人能读懂的话。
