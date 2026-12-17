@@ -133,6 +133,11 @@
   | 窗口内（10:00-23:00）+ 潮汐 Pod | 无，`Scheduled → gpu-node-03` | 窗口内只放潮汐负载 |
   | 窗口内 + 普通 Pod | `1 not allow to dispatch to revocable node` | 普通任务上不了分时节点 |
 
+- `scripts/cleanup-demo.sh`：**演示前清场**。默认只体检（列作业/配额/孤儿对象/TDM 现状），
+  `--yes` 才真删；`--keep aat1,aat2` 保留指定作业（连它们的 Pod 一起留着）；
+  `--tdm 20:00-08:00` 顺带把潮汐窗口改回演示口径，`--tdm off` 关掉潮汐。
+  注意它删的是 Job（终态，比控制台的「驱逐」更彻底）——控制台驱逐只把人停在「已驱逐」，
+  作业对象仍在，演示时新会话一进来还是十几条历史状态，所以清场要走这个脚本。
 - `scheduler-plugin/tdm/demo-tdm-real.sh`：**脚本口径**——只动 `network.class=tcp` 的节点
   （本集群就 `gpu-node-03` 一台），窗口 `20:00-08:00`（起始>结束，自动跨夜），
   表达「白天推理优先、晚上训练优先」：
