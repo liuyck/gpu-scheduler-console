@@ -139,6 +139,8 @@ pwsh -File deploy/server/deploy-to-server.ps1 -Server 180.184.175.138 -Key C:\Us
 
 现场演示建议按这个顺序走，每条都能落到一个 kubectl：清场 → 看空账本 → 提交超额作业看 `quota` → 提交 4 Pod 作业看 `gang` → 打开潮汐设置把窗口挪到当前时刻 → 提交潮汐作业看它落到 tcp 节点 → 把窗口改回去看节点关闭。
 
+逐文件的代码解析（数据流、判定顺序、每个函数在防什么）见 `docs/12-code-walkthrough.md`。
+
 **目录结构**：
 
 ```
