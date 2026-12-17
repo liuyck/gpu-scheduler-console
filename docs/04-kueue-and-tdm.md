@@ -23,9 +23,10 @@
 1. **窗口内**：该 zone 的节点只接受"声明了 revocable 语义"的任务（即 preemptable），普通任务会被
    `UnschedulableAndUnresolvable` 拒掉；**窗口外**：该 zone 的节点对**所有任务**都不可调度
    （包括 preemptable 任务），因为在 `availableRevocableZone` 里就直接返回错误。
-2. **窗口关闭时**：`victimsFn` 把该 zone 上所有 `Running` 且 `Preemptable` 的任务列为 victim，
-   按 job budget（`maxUnavailable` 优先，其次 `minAvailable`，都没有则每个 job 每轮 1 个 Pod）
-   决定驱逐几个，并用 `tdm.evict.period`（本项目 1m）节流。
+2. **窗口关闭时**：`victimsFn` 会把该 zone 上 `Running` 且 `Preemptable` 的任务列成候选，
+   但它只是"报候选"。上游真正执行删除的是 `shuffle` action，而本项目**不启用 `shuffle`**
+   （它在 v1.12.0 上会撞 `Resource.Sub` panic，见 §5.1），改由控制台 `backend/tidewatch.go`
+   每 10 秒自己扫、自己删。所以第 1 条是调度器行为，第 2 条在本项目里是控制台行为。
 
 ## 2. 本项目的潮汐设计：白天推理优先，夜间训练优先
 
@@ -64,8 +65,8 @@
 
 | 实例类型 | 越窗时会发生什么 | 谁在做 |
 |---|---|---|
-| `preemptable: true`（可让位） | 被分批删除 → Job 重建 → 新窗口有容量就继续跑，凑不齐就 Pending 等下一个窗口 | `tdm.victimsFn` 报候选 + `shuffle` action 执行 |
-| `preemptable: false`（不让位，本项目选型） | **不驱逐，Pod 跑完为止**；窗口外只是不再接受新 Pod | `victimsFn` 只挑 `Preemptable=true`，挑不到它 |
+| `preemptable: true`（可让位） | 被分批删除 → Job 重建 → 新窗口有容量就继续跑，凑不齐就 Pending 等下一个窗口 | 控制台 `tidewatch`（上游是 `tdm.victimsFn` 报候选 + `shuffle` 执行，本项目不用 `shuffle`） |
+| `preemptable: false`（不让位，本项目选型） | **不驱逐，Pod 跑完为止**；窗口外只是不再接受新 Pod | `tidewatch` 只挑注解为 `true` 的 Pod，挑不到它 |
 | 非 preemptable 的普通任务 | 从来上不了 revocable 节点（窗口内也拒），所以切窗不会误伤 | predicate 直接 `UnschedulableAndUnresolvable` |
 
 下面把前两类分别走一遍时间线。
@@ -76,22 +77,20 @@
 
 1. **08:00 整**，该 zone 的时间窗变成过期，`availableRevocableZone` 直接返回错误——注意这一步只是
    "关闸"，它不会自己动手删任何东西。
-2. **挑 victim**：下一次调度 session 里，`victimsFn` 把该 zone 上所有 `Preemptable && Running` 的任务
-   列出来，按 job 预算决定每轮删几个（有 `maxUnavailable` 用它，否则 `minAvailable`，都没有则每 job
-   每轮 1 个），再用 `tdm.evict.period`（本项目 1m）节流。8 个 Pod 大约 8 轮、8 分钟清空。
-   **分批的意义**就是给业务留出存 checkpoint、优雅退出的时间，不是一次性拔电。
-3. **真正执行删除的是 `shuffle` action**（`ssn.VictimTasks()` → `ssn.Evict()` → `Pods.Delete`）。
-   actions 里没有 `shuffle` 的话，第 2 步挑出来的 victim 没有任何人处理，Pod 会一直 Running、
-   日志里一条驱逐记录都没有——这是配置只加一半的静默失效。
-4. **Job 重建**：Pod 被删后由 batch/v1 Job controller 重新建 Pod（我们的作业是 `batch/Job` +
+2. **挑 Pod 并删除**：控制台 `tidewatch` 10 秒一轮，发现"已启用 + 窗口外 + 节点带 revocable 标签"
+   就列出该节点上注解为 `volcano.sh/preemptable: "true"`、非 Terminating 的 Pod，每轮最多 2 个、
+   每个作业 1 个，`Pods.Delete`（grace 0）后写一条 `tdm-evict` 审计。8 卡 gang 的 8 个 Pod
+   约 4 轮清完（被驱逐一次后 Job 按 `PodEvicted → RestartJob` 整组重建，实际轮次更少）。
+   **分批的意义**就是给业务留出存 checkpoint 的时间，不是一次性拔电。
+3. **Job 重建**：Pod 被删后由 batch/v1 Job controller 重新建 Pod（我们的作业是 `batch/Job` +
    `PodGroup`，不是 VolcanoJob）。Kueue 的 quota reservation 没释放，作业不需要重新准入。
-5. **落到哪**：此时 az2 已关闸，az1（`gpu-train-pool`，08:00 起窗口打开）有 16 卡——8 卡 gang
+4. **落到哪**：此时 az2 已关闸，az1（`gpu-train-pool`，08:00 起窗口打开）有 16 卡——8 卡 gang
    凑得齐，直接搬过去继续跑（占了 8 卡，不会因为节点有 16 卡就自动扩容，规模由 Job 的
    `parallelism/completions` 决定）；凑不齐就停在 Pending 等下一个窗口。
    实测事件原文（`gpu-node-03`，窗口设成 `06:00-07:00` 后越窗）：
    `0/3 nodes are unavailable: 1 current time beyond revocable zone testrz:06:00-07:00,`
    `2 node(s) didn't match Pod's node affinity/selector`
-6. **窗口重开**：Pod 不需要人工干预，下一次调度就自动恢复 Running（实测 C 段）。
+5. **窗口重开**：Pod 不需要人工干预，下一次调度就自动恢复 Running（实测 C 段；2026-12-17 控制台侧驱逐版复测同样恢复，见 §5.1）。
 
 **这一步有个硬前提**：`backoffLimit` 不能是 0。驱逐是被删 Pod、Job controller 记一次失败，
 `backoffLimit: 0` 会直接判 `BackoffLimitExceeded`，之后窗口再开也没有 Pod 回来——实测 delete 后
@@ -100,7 +99,7 @@
 
 ### 3.2 不让位实例：本项目选的是这条路
 
-给作业加 `volcano.sh/preemptable: "false"`（`victimsFn` 的门槛只有 `task.Preemptable` 一个条件），
+给作业加 `volcano.sh/preemptable: "false"`（`tidewatch` 只挑注解为 `"true"` 的 Pod），
 越窗时它根本不在候选池里：
 
 - Pod **继续跑，跑完为止**，不消耗任何重试额度，也不会被判 Failed；

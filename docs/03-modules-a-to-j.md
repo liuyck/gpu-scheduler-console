@@ -296,8 +296,11 @@ REG=172.31.11.166:5000 bash scheduler-plugin/zoneaware/test-h.sh
 ## I · TDM：白天推理优先 / 夜间训练优先 【✅ 实机（2026-12-16）】
 
 > **已实测**：`scheduler-plugin/tdm/test-tdm.sh` 在真集群跑通 A→B→C 三段（窗口内落 revocable 节点 →
-> 越窗被 `shuffle` 驱逐并回 Pending → 窗口重开自动恢复），事件原文见 `docs/04` §3.1。
+> 越窗被驱逐并回 Pending → 窗口重开自动恢复），事件原文见 `docs/04` §3.1。
 > 早期"仅设计"的标注作废；实测中踩到的三个静默失效坑见 `docs/10` 第 13 条。
+>
+> **2026-12-17 更新**：越窗驱逐已从 Volcano 的 `shuffle` action 改为控制台 `backend/tidewatch.go`
+> 每 10 秒自行执行（shuffle 在 v1.12.0 上会撞 `Resource.Sub` panic）。见 `docs/04` §5.1。
 
 机制与完整回答见 `docs/04-kueue-and-tdm.md`，这里只给演示口径：
 
@@ -307,8 +310,8 @@ bash scheduler-plugin/tdm/test-tdm.sh   # 自包含 A→B→C，窗口按当前 
 
 **核心结论**（也是面试要问的"切换时运行实例如何处理"）：
 1. 只有带 `volcano.sh/preemptable: "true"` 的作业会被放到 revocable 节点，**线上不可中断业务根本不会落上去**；
-2. 窗口关闭时 TDM 的 `victimsFn` **分批**驱逐（受 `tdm.evict.period` 节流、受 job budget 限制每次最多几个），
-   不是整作业 kill；真正执行删除的是 `shuffle` action（actions 里缺它会静默不驱逐）；
+2. 窗口关闭时由控制台 `tidewatch` **分批**驱逐（10 秒一轮、每轮最多 2 个、每作业 1 个），
+   不是整作业 kill；删完写一条 `tdm-evict` 审计，页面上能对账；
 3. 被驱逐的 Pod 由 **batch Job controller** 重建 → 重新入队 → 窗口外拿不到原节点，只能等下个窗口或换节点；
    **每次驱逐都消耗 `backoffLimit`**（`podFailurePolicy` 对这条路径无效，见 `docs/10` 第 15 条）；
 4. 结果是"进度暂停 + 自动续跑"；本项目选的是**不自动驱逐**路线（`preemptable: "false"` 跑完为止），

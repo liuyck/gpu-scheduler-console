@@ -58,7 +58,7 @@
 └────────────────────────────────────────────────────────────────────┘
 ```
 
-调度器配置见 `deploy/volcano/scheduler-configmap.yaml:21-51`：`actions: enqueue, allocate, backfill, preempt, reclaim`，插件链包含 `proportion`、`zoneaware`（zone 60 / net 40）与 `tdm`（两个 zone 的借用时间窗 + `evict.period: 1m`）。
+调度器配置见 `deploy/volcano/scheduler-configmap.yaml`：`actions: enqueue, allocate, backfill, preempt, reclaim`（**不带 `shuffle`**，越窗驱逐由控制台 `backend/tidewatch.go` 执行），插件链包含 `proportion`、`zoneaware`（zone 100 / net 100）与 `tdm`（两个 zone 的借用时间窗 + `evict.period: 1m`）。
 
 ---
 

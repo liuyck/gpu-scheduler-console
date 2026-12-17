@@ -143,7 +143,7 @@ tier2 `overcommit(1.0)/drf/predicates/proportion/nodeorder`）。
 | G | 手动干预 | 控制台「置顶」把 `ocr-batch-01` 提到 `gpu-urgent` → Volcano 下一轮真的抢占：`train-llm-01`（6 卡）被驱逐并回到 Pending |
 | J | Kueue 准入 | `kueue-infer-4p`（4×2=8 卡 = 配额上限）被准入，4 个 Pod 交给 Volcano 放置成功；`kueue-overquota`（16 卡）Workload 拿不到 flavor 分配、Job 一直 `suspend: true`、**集群里连 Pod 都不存在** |
 | H | zoneaware 打分 | **2026-12-16 已验证**：`test-h.sh` 四用例（软偏好 az2 / 软偏好不存在的 az9 仍调度成功 / 偏好 rdma / `nodeSelector` 锁 az2）全部符合期望，日志有 `zoneaware: task … placed on node …` 打点。旧 kind 集群那次记录见 `09` §7 |
-| I | TDM 借出/驱逐 | **未实机验证**（见下节） |
+| I | TDM 借出/驱逐 | **2026-12-17 已实机**：`test-tdm.sh` A→B→C 全绿；越窗驱逐改由控制台 `tidewatch` 执行后复测，关窗 ≤10 秒删 Pod、作业回 Pending、重开自动 Running，调度器零重启（见 `04` §5.1；本文下方 §5 是 12-16 的旧快照） |
 
 模块 G 那次抢占是这次验证里最有说服力的一条：控制台点一下 → 改 `priorityClassName` → Volcano 触发抢占 →
 一个 6 卡的 `train-llm-01` 真的被赶走。这不是前端画的动画，是集群里 Pod 真的换了。
@@ -159,7 +159,7 @@ tier2 `overcommit(1.0)/drf/predicates/proportion/nodeorder`）。
 
 ---
 
-## 5. 两个没能实机跑通的模块（H 已补齐，I 仍未验证）
+## 5. 两个当时没能实机跑通的模块（H、I 均已补齐）
 
 ### H · zoneaware 自定义插件 → **2026-12-16 已补齐实机证据**
 
@@ -173,14 +173,20 @@ tier2 `overcommit(1.0)/drf/predicates/proportion/nodeorder`）。
 - 每次放置有 `zoneaware: task <ns>/<pod> placed on node <node>` 日志（`zoneaware.go:109`）；
 - 完整记录见 `03` 模块 H 与 `09` §7。
 
-### I · TDM（借出可撤销 zone）
+### I · TDM（借出可撤销 zone）→ **2026-12-16/17 已补齐实机证据**
+
+> 下面的段落是 12-16 当天的原始记录，保留以说明当时的阻塞原因；结论已被后续实测覆盖：
+> 12-16 用 `test-tdm.sh` 跑通单区 A→B→C；12-17 又发现"越窗不驱逐"的根因（TDM 的 victimsFn
+> 只报候选，执行者 `shuffle` 不在 actions 里），最终把驱逐挪到控制台 `backend/tidewatch.go`，
+> 关窗 ≤10 秒删 Pod、作业回 Pending、窗口重开自动恢复，调度器 `restartCount` 全程为 0。
+> 详见 `04` §5.1 与 `10` 坑二。
 
 - 现场配置也没启用 `tdm` 插件，原因是时间窗口与演示时刻冲突：
   设计里 `gpu-infer-pool: 20:00-08:00`，而验证发生在 16~17 点，
   一旦启用，az1 的两台机器会立刻对所有任务关闭，把整个演示环境打瘫；
 - 复现路径是现成的：`bash scripts/tdm.sh on`（按当前时刻借出）→ `bash scripts/tdm.sh close`（模拟窗口关闭看驱逐）；
   真集群上需要额外给节点打 `volcano.sh/revocable-zone` 标签；
-- 这块目前只有本地逻辑自测覆盖，**没有真集群证据**，汇报时不应该说成"已验证"。
+- 这块当天的状态是只有本地逻辑自测、**没有真集群证据**；12-16/17 的实测已补齐（见本节开头与 `04` §5.1）。
 
 ---
 

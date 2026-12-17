@@ -90,7 +90,7 @@
 | F | 亲和性 / 冻结 | ✅ 实机（仅 `nodeSelector` 路径） | `docs/06` §3 |
 | G | 置顶 / 驱逐 / 冻结三项手动干预 | ✅ 实机（含一次真实抢占） | `docs/06` §3、§4 |
 | H | `zoneaware` 自定义插件打分 | ✅ 实机（2026-12-16 四用例） | `docs/03` H 章节、`09` §7 |
-| I | TDM 时间窗内借出 / 越窗驱逐 / 窗口重开恢复 | ✅ 实机（2026-12-16 单区 A→B→C 全绿） | `docs/04` §3.1 实测事件原文、`scheduler-plugin/tdm/test-tdm.sh` |
+| I | TDM 时间窗内借出 / 越窗驱逐 / 窗口重开恢复 | ✅ 实机（2026-12-16 A→B→C 全绿；2026-12-17 改控制台驱逐后复测通过） | `docs/04` §3.1、§5.1，`backend/tidewatch.go` |
 | J | Kueue 准入（admitted / suspend） | ✅ 实机 | `evidence/live-after-fix.json`（`/api/workloads`） |
 | 控制台全链路 | 接口语义、事件链、写操作 | 🟡 本地自测 + ✅ 实机复测 | `localtest_test.go`、`docs/07` §4 |
 
@@ -375,7 +375,7 @@ conditions 只是被解析进结构体、在详情弹窗里展示给用户自己
 | `Inqueue` → `Running` | volcano-scheduler session | PodGroup `phase=Running`，Pod 全部 `Running` 且有 `nodeName` |
 | `Running` → `Completed` | **batch Job controller** | `Job.status.conditions[Complete]=True`，`succeeded=replicas` |
 | 任意 → `Failed` | **batch Job controller**（`backoffLimit` 用尽） | `Job.status.conditions[Failed]=True`，reason `BackoffLimitExceeded` |
-| `Pending` ↔ `Inqueue`（被驱逐） | volcano-scheduler 抢占 / TDM `shuffle` | Pod 被删、PodGroup 回 `Inqueue`，Event 里有 `preempt` |
+| `Pending` ↔ `Inqueue`（被驱逐） | volcano-scheduler 抢占 / 控制台 `tidewatch`（潮汐越窗） | Pod 被删、PodGroup 回 `Inqueue`，Event 里有 `preempt` 或审计里有 `tdm-evict` |
 | batch Job `Suspended=true` | Kueue | `Job.spec.suspend=true`、`status.active=0`、无 Pod |
 
 早期表里写的"VolcanoJob controller 推 `Restarting` / `Aborted`"随 vcjob 采集删除一并作废：

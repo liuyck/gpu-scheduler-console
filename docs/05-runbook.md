@@ -53,7 +53,7 @@ Windows 也行，是新环境「先确认代码没问题」的第一道关口。
 | 队列全 Pending，`kubectl get queue` 看不到 allocated | `kubectl -n volcano-system logs deploy/volcano-scheduler \| grep -i error` | 常见是 scheduler 配置里 actions 缺 `enqueue`，或 Queue 处于 Closed；控制台 F 段会直接告诉你原因 |
 | 控制台 503 / 白屏 | `.run/console.log`、`curl -s localhost:8080/api/meta` | 后端拿不到快照：kubeconfig 路径错或 RBAC 不足；后端会保留上一次快照并在页面顶部报错 |
 | `demo.sh d` 没看到 reclaim | `kubectl -n gpu-pool get vcjob d-reclaim -o yaml \| grep -A3 status` | 确认 `d-reclaim` 确实是 starving（PodGroup 有 `Unschedulable`，且集群没有物理空闲卡）；再看被回收队列是否 `reclaimable: true` |
-| TDM 段驱逐不动 | `kubectl -n volcano-system logs deploy/volcano-scheduler \| grep -i tdm` | 检查窗口是否真的过期（改 configmap 后必须重启 scheduler）、`tdm.evict.period` 是否过大、Pod 是否带 `preemptable` |
+| TDM 段驱逐不动 | `journalctl -u gpu-console -n 100`、`curl -s localhost:8080/api/audit \| grep tdm-evict` | 分两层看：①准入层——窗口是否真的过期（改 configmap 后必须重启 scheduler）、Pod 是否带 `preemptable: "true"`；②驱逐层——控制台进程是否在跑（驱逐由 `backend/tidewatch.go` 执行，进程停掉就只剩关闸），再看该节点是否带 `volcano.sh/revocable-zone` 标签 |
 | Kueue 作业一直 suspend | `kubectl -n gpu-pool describe workload <name>` | 配额不足（正常排队）或 `LocalQueue` 名字写错；`kubectl get clusterqueue cq-gpu-platform -o yaml` 看 `status` |
 
 ## 4. 改参数
@@ -153,4 +153,4 @@ Windows 也行，是新环境「先确认代码没问题」的第一道关口。
 **待补证据（现在勾不上，别在汇报里说成已完成）**
 
 - [ ] 插件日志能看到 `zoneaware`，落点符合 annotation 偏好（H 段）——需先构建自建调度器镜像，见 `09` §7
-- [ ] TDM 窗口切换时能观察到分批驱逐 + 重建（I 段）——受时间窗限制，见 `06` §5
+- [x] TDM 窗口切换时能观察到分批驱逐 + 重建（I 段）——2026-12-17 控制台侧驱逐版复测：关窗后 ≤10 秒删 Pod、作业回 Pending、重开自动 Running，调度器零重启；见 `04` §5.1

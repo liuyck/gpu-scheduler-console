@@ -311,7 +311,7 @@ func (de *defaultEvictor) Evict(p *v1.Pod, reason string) error {
 	de.kubeclient.CoreV1().Pods(p.Namespace).Delete(ctx, p.Name, metav1.DeleteOptions{})
 ```
 
-`shuffle → ssn.Evict → SchedulerCache.Evict → defaultEvictor.Evict → Pods.Delete`。要让它走 Eviction 子资源得改 Volcano 源码，且每个 Job 还得自带策略，不值。
+`shuffle → ssn.Evict → SchedulerCache.Evict → defaultEvictor.Evict → Pods.Delete`。要让它走 Eviction 子资源得改 Volcano 源码，且每个 Job 还得自带策略，不值。（本项目 2026-12-17 起已不用 `shuffle`，驱逐由控制台 `tidewatch` 直接 `Pods.Delete`，同一个结论：走的是删除、不是 Eviction 子资源。）
 
 **推论**：TDM 场景下「Pod 被驱逐」与「Job 不失败」只能二选一，没有第三条路。
 
@@ -327,11 +327,11 @@ for _, task := range node.Tasks {
 
 `Preemptable` 来自 `volcano.sh/preemptable` 注解，**无注解时默认 true**。所以给训练作业加 `volcano.sh/preemptable: "false"`：
 
-- 越窗时不会被 `shuffle` 选中，Pod 继续跑到自己结束
+- 越窗时不会被选中（控制台 `tidewatch` 只挑注解为 `"true"` 的 Pod），Pod 继续跑到自己结束
 - 窗口外只是该节点不再接受新 Pod（predicate 仍返回 `current time beyond revocable zone`）
 - 不消耗任何重试额度，作业不会因为切窗被判死
 
-副作用要知道：加了 `false` 之后演示里「驱逐 → Pending → 窗口重开自动恢复」那条链**不会出现**，因为 `victimsFn` 根本挑不到它。要复现那条链，得临时把注解设回 `true`（或去掉）。
+副作用要知道：加了 `false` 之后演示里「驱逐 → Pending → 窗口重开自动恢复」那条链**不会出现**，因为根本没人挑它。要复现那条链，得临时把注解设回 `true`（或去掉）。
 
 ### 两个值的含义（若要演示驱逐）
 
