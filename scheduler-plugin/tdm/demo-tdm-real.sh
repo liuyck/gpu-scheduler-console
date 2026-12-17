@@ -1,35 +1,44 @@
 #!/usr/bin/env bash
-# TDM（分时复用 / 潮汐调度）真集群演示脚本 —— 每一步都能停下来讲，不依赖时间窗巧合。
+# TDM 潮汐调度演示 —— "tcp 节点白天关、晚上开"，用节点分时可用性表达
+# 「白天推理优先、晚上训练优先」。
 #
-# 与 test-tdm.sh 的区别：test-tdm.sh 是「一次性跑完的自测」，这个脚本是「讲解节奏」：
-#   setup   备份调度器配置 + 装 tdm 插件 + 补 shuffle action + 给 az2 节点打 revocable 标签
-#   land    提交一个 4 卡可撤销训练作业，看它落在「借来的」节点上
-#   plain   提交一个不带 preemptable 的对照作业，验证普通作业上不了借用机
-#   close   把窗口改成已过期，观察 TDM 分批驱逐 + 作业回到等待
-#   reopen  把窗口改回打开，观察 Pod 自动回来
+# 与本目录 test-tdm.sh 的区别：那个是自测（一次性 A→B→C），这个按讲解节奏分段，
+# 每一步都能停下来讲，且只动一台机器（network.class=tcp 的 gpu-node-03）。
+#
+#   setup   备份调度器配置 + 装 tdm 插件（窗口 20:00-08:00，跨夜）+ 给 tcp 节点打 revocable 标签
+#   day     演示加速：把窗口改成"已过期"，等价于白天 08:00 之后的状态
+#   night   演示加速：把窗口改成"含当前时刻"，等价于 20:00 之后的状态
+#   real    恢复真实口径窗口 20:00-08:00（演示完记得回到这个状态）
+#   train   提交夜间训练作业（preemptable，2 Pod × 4 卡 = 8 卡，必须整组落在 tcp 节点）
+#   infer   提交白天推理作业（不带 preemptable，落 az1 的 rdma 节点）
+#   status  现状：节点标签 / 调度器插件 / 窗口 / 作业落点 / 空余卡
 #   restore 还原：原配置、摘标签、删演示作业
 #
-# 用法：bash demo-tdm-real.sh setup|land|plain|close|reopen|restore|status
+# 用法：bash demo-tdm-real.sh setup|day|night|real|train|infer|status|restore
 # 依赖：kubectl 能直连集群（服务器上 root 直接可用）
+#
+# 只装 tdm、**不装 shuffle**：本场景靠 tdm 自己的 victimsFn 按窗口驱逐，
+# 不需要 shuffle 参与。之前那版加 shuffle 后曾在 9 卡脏账本上触发
+# Resource.Sub 断言 panic，这里刻意不引入。
 set -uo pipefail
 NS=gpu-pool
-NODE_REVOCABLE_ZONE="az2-borrow"          # 借出方视角的 zone 名（= 推理机房）
-TARGET_NODE_LABEL="topology.zone=az2"
+ZONE=tcp-night                             # 借用方视角：夜间训练机房
+NODE_SELECTOR="network.class=tcp"          # 只动 tcp 节点（本集群 = gpu-node-03）
+NIGHT_WIN="20:00-08:00"                    # 真实口径：20:00 到次日 08:00（跨夜自动顺延）
 WORK=/root/tdm-demo
 CONF_CM=volcano-scheduler-configmap
 ORIG="$WORK/scheduler.conf.orig"
-JOB=tdm-demo-train
-PLAIN=tdm-demo-plain
-EVICT_PERIOD=20s                          # 演示用节流（生产建议 1m）
+TRAIN=tdm-tide-train
+INFER=tdm-tide-infer
+EVICT_PERIOD=20s                           # 演示用节流（生产建议 1m）
 
 mkdir -p "$WORK"
-
 conf_file() { echo "$WORK/scheduler.conf"; }
 
-write_conf() { # write_conf <zone-window>
+write_conf() { # write_conf <window>
   local win="$1"
   cat >"$(conf_file)" <<EOF
-actions: "enqueue, allocate, backfill, preempt, reclaim, shuffle"
+actions: "enqueue, allocate, backfill, preempt, reclaim"
 tiers:
   - plugins:
       - name: priority
@@ -49,7 +58,7 @@ tiers:
       - name: nodeorder
       - name: tdm
         arguments:
-          tdm.revocable-zone.$NODE_REVOCABLE_ZONE: "$win"
+          tdm.revocable-zone.$ZONE: "$win"
           tdm.evict.period: "$EVICT_PERIOD"
 EOF
   kubectl -n volcano-system create configmap $CONF_CM \
@@ -58,21 +67,15 @@ EOF
   kubectl -n volcano-system rollout status deploy/volcano-scheduler --timeout=180s >/dev/null
 }
 
-apply_job() { # apply_job <job-name> <with-annotation>
-  local name="$1" ann="$2"
-  if [ "$ann" = "yes" ]; then
-    local pre='volcano.sh/preemptable: "true"'
-  else
-    local pre='volcano.sh/placeholder: "1"'
-  fi
+apply_train() { # 夜间训练：必须 preemptable 才允许上 revocable 节点，整组 8 卡
   cat <<EOF | kubectl apply -f - >/dev/null
 apiVersion: batch.volcano.sh/v1alpha1
 kind: Job
 metadata:
-  name: $name
+  name: $TRAIN
   namespace: $NS
   annotations:
-    ${pre}
+    volcano.sh/preemptable: "true"
 spec:
   minAvailable: 2
   maxRetry: 3
@@ -88,16 +91,51 @@ spec:
       template:
         metadata:
           annotations:
-            ${pre}
+            volcano.sh/preemptable: "true"
         spec:
           schedulerName: volcano
           restartPolicy: Never
           nodeSelector:
-            topology.zone: az2
+            network.class: tcp
           containers:
             - name: worker
               image: busybox:1.36
-              command: ["sh", "-c", "echo tdm-pod-start; sleep 100000"]
+              command: ["sh", "-c", "echo tdm-train-start; sleep 100000"]
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                  nvidia.com/gpu: "4"
+                limits:
+                  nvidia.com/gpu: "4"
+EOF
+}
+
+apply_infer() { # 白天推理：不带 preemptable，天生上不了 revocable 节点，落 az1 的 rdma
+  cat <<EOF | kubectl apply -f - >/dev/null
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: $INFER
+  namespace: $NS
+spec:
+  minAvailable: 1
+  schedulerName: volcano
+  priorityClassName: gpu-high
+  queue: dept-a
+  tasks:
+    - name: worker
+      replicas: 1
+      template:
+        spec:
+          schedulerName: volcano
+          restartPolicy: Never
+          nodeSelector:
+            network.class: rdma
+          containers:
+            - name: worker
+              image: busybox:1.36
+              command: ["sh", "-c", "echo tdm-infer-start; sleep 100000"]
               resources:
                 requests:
                   cpu: 100m
@@ -110,6 +148,11 @@ EOF
 
 pods_of() { kubectl -n $NS get pods -l volcano.sh/job-name=$1 -o wide --no-headers 2>/dev/null; }
 count_running() { pods_of "$1" | awk '$3=="Running"' | wc -l; }
+nodes_of() { pods_of "$1" | awk '$3=="Running"{print $7}' | sort -u | tr '\n' ' '; }
+cur_win() {
+  kubectl -n volcano-system get cm $CONF_CM -o jsonpath='{.data.volcano-scheduler\.conf}' \
+    | grep -o "tdm.revocable-zone.$ZONE: \"[^\"]*\"" | sed 's/.*: //'
+}
 
 case "${1:-status}" in
 setup)
@@ -117,76 +160,84 @@ setup)
     kubectl -n volcano-system get cm $CONF_CM -o jsonpath='{.data.volcano-scheduler\.conf}' >"$ORIG"
     echo "已备份原配置 → $ORIG"
   else
-    echo "原配置已存在备份（$ORIG），不覆盖"
+    echo "原配置已有备份（$ORIG），不覆盖"
   fi
-  NOW_H=$(date +%H); NOW_M=$(date +%M)
-  # 窗口：从 5 分钟前开到 4 小时后（演示期间一直打开）
-  WIN="$(date -d '-5 min' +%H:%M)-$(date -d '+4 hour' +%H:%M)"
-  echo "1) 给 $TARGET_NODE_LABEL 的节点打 volcano.sh/revocable-zone=$NODE_REVOCABLE_ZONE"
-  for n in $(kubectl get nodes -l "$TARGET_NODE_LABEL" -o jsonpath='{.items[*].metadata.name}'); do
-    kubectl label node "$n" volcano.sh/revocable-zone=$NODE_REVOCABLE_ZONE --overwrite >/dev/null
+  echo "1) 只给 tcp 节点打标签 volcano.sh/revocable-zone=$ZONE"
+  for n in $(kubectl get nodes -l "$NODE_SELECTOR" -o jsonpath='{.items[*].metadata.name}'); do
+    kubectl label node "$n" volcano.sh/revocable-zone=$ZONE --overwrite >/dev/null
     echo "   labeled $n"
   done
-  echo "2) 装 tdm 插件（窗口 $WIN，evict.period=$EVICT_PERIOD）+ 补 shuffle action，重启调度器"
-  write_conf "$WIN"
-  echo "   已重启：$(kubectl -n volcano-system get pods -l name=volcano-scheduler -o jsonpath='{.items[0].status.phase}')"
-  echo "3) 调度器是否真的加载了 tdm："
-  kubectl -n volcano-system logs deploy/volcano-scheduler --tail=200 | grep -i -m3 'tdm' || echo "   （日志里暂未出现 tdm 字样，下面 land 段能落地即说明生效）"
+  echo "2) 装 tdm 插件，窗口 $NIGHT_WIN（起始>结束 → 自动跨夜到次日），evict.period=$EVICT_PERIOD"
+  write_conf "$NIGHT_WIN"
+  echo "   调度器：$(kubectl -n volcano-system get pods -l name=volcano-scheduler -o jsonpath='{.items[0].status.phase}')"
+  echo "3) 目录核对（窗口外该 zone 对所有任务不可调度，窗口内只收 preemptable）："
+  kubectl -n volcano-system logs deploy/volcano-scheduler --tail=200 | grep -i 'revocable zone' | tail -3 || true
   ;;
-land)
-  echo "提交可撤销训练作业 $JOB（2 Pod × 2 卡 = 4 卡，preemptable=true，要求 az2）"
-  kubectl -n $NS delete vcjob $JOB --ignore-not-found >/dev/null 2>&1
-  apply_job "$JOB" yes
-  for i in $(seq 1 24); do
-    n=$(count_running "$JOB"); [ "$n" = "2" ] && break; sleep 5
-  done
-  pods_of "$JOB"
-  echo "落地节点：$(pods_of "$JOB" | awk '{print $7}' | sort -u | tr '\n' ' ')"
-  echo "作业状态：$(kubectl -n $NS get vcjob $JOB -o jsonpath='{.status.state.phase}')"
-  ;;
-plain)
-  echo "提交对照作业 $PLAIN（同样要求 az2 与 4 卡，但**没有** preemptable 标注）"
-  kubectl -n $NS delete vcjob $PLAIN --ignore-not-found >/dev/null 2>&1
-  apply_job "$PLAIN" no
-  sleep 25
-  pods_of "$PLAIN" || echo "  （没有 Pod：Volcano 在 PodGroup 层就拒了）"
-  echo "PodGroup 事件 / 调度器理由："
-  kubectl -n $NS get podgroup $PLAIN -o jsonpath='{.status.conditions}{"\n"}' 2>/dev/null
-  kubectl -n volcano-system logs deploy/volcano-scheduler --tail=400 | grep -i "$PLAIN" | tail -5
-  kubectl -n volcano-system logs deploy/volcano-scheduler --tail=400 | grep -i 'revocable zone' | tail -3
-  ;;
-close)
-  echo "模拟窗口关闭：把 $NODE_REVOCABLE_ZONE 的窗口改成 $(date -d '-40 min' +%H:%M)-$(date -d '-30 min' +%H:%M)（已过期）"
+day)
   WIN="$(date -d '-40 min' +%H:%M)-$(date -d '-30 min' +%H:%M)"
+  echo "模拟白天：窗口 $NIGHT_WIN → $WIN（已过期），等价于 08:00 之后 tcp 节点关闭"
   write_conf "$WIN"
-  echo "调度器已重启，开始观察（tdm.evict.period=$EVICT_PERIOD，job budget 按 minAvailable=2 → 每轮最多 2 个 Pod）"
-  for i in $(seq 1 20); do
-    printf '  t+%02ds running=%s pods:\n' $((i*6)) "$(count_running "$JOB")"
-    pods_of "$JOB" | sed 's/^/    /'
-    [ "$(count_running "$JOB")" = "0" ] && break
-    sleep 6
-  done
-  echo "调度器日志（TDM / shuffle）："
-  kubectl -n volcano-system logs deploy/volcano-scheduler --tail=300 | grep -i -E 'tdm|shuffle|revocable' | tail -8
-  echo "作业状态：$(kubectl -n $NS get vcjob $JOB -o jsonpath='{.status.state.phase}')"
+  echo "   tcp 节点对训练已关闭；上面跑着的 preemptable Pod 会在 tdm.evict.period 内被分批驱逐"
   ;;
-reopen)
-  echo "窗口重开：$(date -d '-10 min' +%H:%M)-$(date -d '+5 hour' +%H:%M)"
-  WIN="$(date -d '-10 min' +%H:%M)-$(date -d '+5 hour' +%H:%M)"
+night)
+  WIN="$(date -d '-5 min' +%H:%M)-$(date -d '+5 hour' +%H:%M)"
+  echo "模拟晚上：窗口 → $WIN（含当前时刻），等价于 20:00 之后 tcp 节点开放"
   write_conf "$WIN"
+  ;;
+real)
+  echo "恢复真实口径窗口 $NIGHT_WIN"
+  write_conf "$NIGHT_WIN"
+  echo "   当前窗口：$(cur_win)"
+  ;;
+train)
+  kubectl -n $NS delete vcjob $TRAIN --ignore-not-found >/dev/null 2>&1
+  echo "提交夜间训练作业 $TRAIN（preemptable，2 Pod × 4 卡 = 8 卡，整组必须落在 tcp 节点）"
+  apply_train
   for i in $(seq 1 24); do
-    n=$(count_running "$JOB"); echo "  t+$((i*5))s running=$n"; [ "$n" = "2" ] && break; sleep 5
+    n=$(count_running "$TRAIN"); [ "$n" = "2" ] && break; sleep 5
   done
-  pods_of "$JOB"
-  echo "作业状态：$(kubectl -n $NS get vcjob $JOB -o jsonpath='{.status.state.phase}')"
+  pods_of "$TRAIN" | sed 's/^/   /'
+  echo "   落地节点：$(nodes_of "$TRAIN")"
+  if [ "$(count_running "$TRAIN")" = "0" ]; then
+    echo "   0 个 Running —— 预期行为（窗口关闭：tcp 节点对训练关闭）"
+    kubectl -n $NS get podgroup $TRAIN -o jsonpath='   PodGroup conditions: {.status.conditions}{"\n"}' 2>/dev/null
+    kubectl -n volcano-system logs deploy/volcano-scheduler --tail=300 | grep -i "$TRAIN" | tail -3 | sed 's/^/   /'
+  fi
+  ;;
+infer)
+  kubectl -n $NS delete vcjob $INFER --ignore-not-found >/dev/null 2>&1
+  echo "提交白天推理作业 $INFER（不带 preemptable，只允许 rdma 节点）"
+  apply_infer
+  for i in $(seq 1 12); do
+    n=$(count_running "$INFER"); [ "$n" = "1" ] && break; sleep 5
+  done
+  pods_of "$INFER" | sed 's/^/   /'
+  echo "   落地节点：$(nodes_of "$INFER")（应为 gpu-node-01/02，与 tcp 窗口无关）"
+  ;;
+status)
+  echo "--- 节点标签 ---"
+  kubectl get nodes -o custom-columns='NAME:.metadata.name,ZONE:.metadata.labels.topology\.zone,NET:.metadata.labels.network\.class,REVOCABLE:.metadata.labels.volcano\.sh/revocable-zone'
+  echo "--- 调度器插件与窗口 ---"
+  kubectl -n volcano-system get cm $CONF_CM -o jsonpath='{.data.volcano-scheduler\.conf}' | grep -E 'name: tdm|revocable-zone|actions' || true
+  echo "--- 演示作业 ---"
+  kubectl -n $NS get vcjob 2>/dev/null | grep -E "NAME|$TRAIN|$INFER" || true
+  echo "--- 坏 Pod（必须为 0）---"
+  kubectl -n $NS get pods --no-headers | grep -c UnexpectedAdmissionError || true
+  echo "--- 每节点空余 GPU ---"
+  for n in gpu-node-01 gpu-node-02 gpu-node-03; do
+    used=$(kubectl -n $NS get pods --field-selector spec.nodeName=$n,status.phase=Running \
+      -o jsonpath='{range .items[*]}{.spec.containers[*].resources.requests.nvidia\.com/gpu}{"\n"}{end}' \
+      | awk '{s+=$1} END{print s+0}')
+    echo "   $n used=$used free=$((8-used))"
+  done
   ;;
 restore)
-  echo "1) 摘掉 revocable 标签"
-  for n in $(kubectl get nodes -l "volcano.sh/revocable-zone=$NODE_REVOCABLE_ZONE" -o jsonpath='{.items[*].metadata.name}'); do
+  echo "1) 摘掉 tcp 节点的 revocable 标签"
+  for n in $(kubectl get nodes -l "volcano.sh/revocable-zone=$ZONE" -o jsonpath='{.items[*].metadata.name}'); do
     kubectl label node "$n" volcano.sh/revocable-zone- >/dev/null
     echo "   unlabeled $n"
   done
-  echo "2) 还原调度器配置（去掉 tdm 与 shuffle）"
+  echo "2) 还原调度器配置（去掉 tdm）"
   if [ -f "$ORIG" ]; then
     kubectl -n volcano-system create configmap $CONF_CM --from-file=volcano-scheduler.conf="$ORIG" \
       --dry-run=client -o yaml | kubectl apply -f - >/dev/null
@@ -197,25 +248,10 @@ restore)
     echo "   ！找不到备份 $ORIG"
   fi
   echo "3) 删除演示作业"
-  kubectl -n $NS delete vcjob $JOB $PLAIN --ignore-not-found >/dev/null 2>&1
+  kubectl -n $NS delete vcjob $TRAIN $INFER --ignore-not-found >/dev/null 2>&1
   echo "4) 现状"
   bash "$0" status
   ;;
-status)
-  echo "--- 节点标签 ---"
-  kubectl get nodes -o custom-columns='NAME:.metadata.name,ZONE:.metadata.labels.topology\.zone,REVOCABLE:.metadata.labels.volcano\.sh/revocable-zone'
-  echo "--- 调度器插件 ---"
-  kubectl -n volcano-system get cm $CONF_CM -o jsonpath='{.data.volcano-scheduler\.conf}' | grep -E 'name: (tdm|shuffle)|actions' || true
-  echo "--- 演示作业 ---"
-  kubectl -n $NS get vcjob 2>/dev/null | head -5
-  echo "--- 坏 Pod（必须为 0，否则先清洗：UnexpectedAdmissionError 会污染节点账本，TDM 驱逐时会 panic）---"
-  kubectl -n $NS get pods --no-headers | grep -c UnexpectedAdmissionError || true
-  echo "--- 每节点空余 GPU ---"
-  for n in gpu-node-01 gpu-node-02 gpu-node-03; do
-    used=$(kubectl -n $NS get pods --field-selector spec.nodeName=$n,status.phase=Running -o jsonpath='{range .items[*]}{.spec.containers[*].resources.requests.nvidia\.com/gpu}{"\n"}{end}' | awk '{s+=$1} END{print s+0}')
-    echo "   $n used=$used free=$((8-used))"
-  done
-  ;;
 *)
-  echo "用法：bash $0 setup|land|plain|close|reopen|restore|status"; exit 1;;
+  echo "用法：bash $0 setup|day|night|real|train|infer|status|restore"; exit 1;;
 esac

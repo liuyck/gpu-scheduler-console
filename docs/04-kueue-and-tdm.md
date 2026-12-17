@@ -120,6 +120,19 @@
 
 ### 3.4 演示与验证脚本
 
+- `scheduler-plugin/tdm/demo-tdm-real.sh`：**当前演示口径**——只动 `network.class=tcp` 的节点
+  （本集群就 `gpu-node-03` 一台），窗口 `20:00-08:00`（起始>结束，自动跨夜），
+  表达「白天推理优先、晚上训练优先」：
+
+  | 时段 | tcp 节点 | 谁在用 |
+  |---|---|---|
+  | 20:00–08:00 窗口内 | 可调度，但**只接受 `volcano.sh/preemptable: "true"` 的作业** | 夜间训练整组铺满 8 卡 |
+  | 08:00–20:00 窗口外 | 对**所有**作业不可调度，上面跑着的 preemptable Pod 被分批驱逐 | 训练让位，推理走 az1 的 rdma 节点 |
+
+  子命令 `setup / day / night / real / train / infer / status / restore`；`day`、`night` 是
+  「演示加速」——把窗口临时改成已过期 / 含当前时刻，语义与真实 08:00、20:00 一致，讲完用 `real` 回口径。
+  **只装 `tdm`、不装 `shuffle`**：本场景靠 tdm 自己的 `victimsFn` 按窗口驱逐，不需要 shuffle
+  （`shuffle` 曾在脏节点账本上触发 `Resource.Sub` 断言 panic，这里刻意不引入）。
 - `scheduler-plugin/tdm/test-tdm.sh`：自包含 A→B→C（窗口内落地 / 越窗被驱逐并 Pending / 窗口重开
   自动恢复），窗口按当前 CST ±5 分钟自动算，退出时 trap 还原节点标签与调度器配置。
 - `scripts/tdm.sh on|close|off`：`close` 把该 zone 的窗口临时改成"已过期"并重启调度器，几十秒内
