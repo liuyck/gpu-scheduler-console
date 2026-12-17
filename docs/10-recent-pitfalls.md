@@ -732,11 +732,14 @@ t+3m    Evicted=True/PodsReadyTimeout  Admitted=False/NoReservation  suspend=tru
 修法（方案 A）：事件不再自己判，直接采信 `reason.go`。
 
 - 新增 `reasonsOf(s)` 作为「作业为什么没跑起来」的唯一入口，`refresh`、`diff`、`ingestKubeEvents` 共用；
-- gang 事件只在 `Admitted=true && len(Pods)>0 && Running<MinMember` 时成立，这才是「已准入、Pod 真建出来了、
-  整组落不下」；`preempted / ready-timeout / suspend / quota / frozen / orphan` 一律不报 gang；
+- gang 事件只在作业**此刻真的在落地**时才成立：新增 `notLanding(j, r)` —— 真实 Job 只要
+  `suspend=true`（Kueue 还押着、Pod 不存在）或结论是 `preempted / ready-timeout / frozen` 就一律不报 gang；
+  孤儿 PodGroup、VolcanoJob 不受这条限制（它们没有 Kueue 准入这一层，PodGroup 条件就是唯一事实）；
 - 事件时间改用条件的 `lastTransitionTime`，历史条件不会冒充当下；
-- 原生 `Unschedulable` 事件保留（它是唯一能拿去和 `kubectl` 对照的原文），但正文加「（上一轮遗留）」、
-  级别从 `warn` 降到 `info`，meta 里写明「作业当前未在落地：被抢占后重新排队」。
+- 原生 `Unschedulable` 事件：`staleGangEvent` 判为上一轮遗留的**直接不入时间线**（不是加前缀、也不是降级显示）。
+  理由是用户看的是「现在为什么没跑起来」，抢占 / 退回各有专门事件在讲，再挂一条「gang 没凑齐」
+  只会让人以为多了一个新故障。留痕交给 `kubectl get events`，控制器只负责讲现状。
 
-验收：`dt2` 时间线只剩「被抢占」一条 + 标注过来源的遗留条目；`TestGangEventOnlyWhileLanding` 同时断言
-「被抢的作业不报 gang」和「已准入且 Pod 已建的作业必须照旧报 gang」——只挡误报，不连带把真故障也过滤掉。
+验收：`dt2` 时间线上只剩「被抢占」一条，遗留条目彻底不再出现；`TestGangEventOnlyWhileLanding` 同时断言
+「被抢的作业不报 gang」和「真在落地的作业必须照旧报 gang」，`TestStaleGangEventFiltering` 顾住
+「孤儿 PodGroup 的条件不能被一起过滤掉」——只挡误报，不连带把真故障也过滤了。

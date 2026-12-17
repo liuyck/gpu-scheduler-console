@@ -747,12 +747,7 @@ func (a *App) diff(s *snapshot) {
 		if j.Running > 0 {
 			continue
 		}
-		if r, ok := reasons[j.Namespace+"/"+j.Name]; ok && gangNotApplicable(r.Code) {
-			continue
-		}
-		// 准入都没拿到（或者 Pod 还没建出来）时，Pod 侧根本没有「等卡」这回事：
-		// 此刻真相是「在 Kueue 队列里等配额 / 被退回 / 已暂停」，由抢占与退回事件负责讲。
-		if !j.Admitted || len(j.Pods) == 0 {
+		if r, ok := reasons[j.Namespace+"/"+j.Name]; ok && notLanding(j, r) {
 			continue
 		}
 		for _, c := range j.Conditions {
@@ -820,38 +815,49 @@ func (a *App) diff(s *snapshot) {
 // 的事。这里保留 PodGroup 原文是为了能拿去和 kubectl 对照（中文进正文、原文进 meta）。
 // gangNotApplicable：这些结论下，「整组放不下」不是当前要解释的事。
 //
-// 被抢占 / 准入超时退回 / 待准入 / 配额不足 / 队列冻结——问题都发生在 Kueue 那一层，
+// 被抢占 / 准入超时退回 / 队列冻结——问题都发生在 Kueue 那一层，
 // 结论各自有专门的事件和任务行原因，再补一句「gang 无法满足」只会把两件事混成一件。
 func gangNotApplicable(code string) bool {
 	switch code {
-	case ReasonPreempted, ReasonReadyTimeout, ReasonSuspend, ReasonQuota, ReasonFrozen, ReasonOrphan:
+	case ReasonPreempted, ReasonReadyTimeout, ReasonFrozen:
 		return true
 	}
 	return false
 }
 
+// notLanding 判断作业此刻是不是根本不在「落地」阶段：Kueue 还押着它（suspend=true，Pod 不存在）、
+// 刚被抢走、或被准入超时退回。这几种情况下 PodGroup 上的 Unschedulable 都是上一轮留下的。
+//
+// 只看真实 Job：孤儿 PodGroup 与 VolcanoJob 没有 Kueue 准入这一层，PodGroup 条件就是唯一事实。
+func notLanding(j jobInfo, r reasonResult) bool {
+	if j.Kind != "Job" {
+		return false
+	}
+	return j.Suspended || gangNotApplicable(r.Code)
+}
+
 // staleGangEvent 判断一条 PodGroup 原生「gang 未就绪」事件是不是上一轮遗留。
 //
-// 原生事件是按 UID 去重入库的，历史事件会一直留在时间线上；但作业此刻若已经不在落地阶段
-// （没准入 / 被抢 / 被退回），这句话描述的是过去，中文结论必须标明来源，不能说成现状。
-func staleGangEvent(s *snapshot, reasons map[string]reasonResult, pgName string) (bool, string) {
+// 原生事件按 UID 去重入库，历史条目会一直重放；但作业此刻若已经不在落地阶段
+// （没准入 / 被抢 / 被退回），这句话描述的是过去。这类条目**默认不进时间线**：
+// 用户看的是「现在为什么没跑起来」，被抢占/退回自有专门的事件来讲，
+// 再挂一条「gang 没凑齐」只会让人以为是当下的新故障。
+func staleGangEvent(s *snapshot, reasons map[string]reasonResult, pgName string) bool {
 	if s == nil {
-		return false, ""
+		return false
 	}
 	for _, j := range s.Jobs {
-		if j.PodGroup != pgName {
+		// 孤儿 PodGroup 没有宿主作业，它的作业名就是 PodGroup 名，两个都要认。
+		if j.PodGroup != pgName && j.Name != pgName {
 			continue
 		}
-		r, ok := reasons[j.Namespace+"/"+j.Name]
-		if ok && gangNotApplicable(r.Code) {
-			return true, "上一轮遗留（作业当前未在落地：" + r.Label + "）"
+		if r, ok := reasons[j.Namespace+"/"+j.Name]; ok && notLanding(j, r) {
+			return true
 		}
-		if !j.Admitted || len(j.Pods) == 0 {
-			return true, "上一轮遗留（作业当前不在落地阶段）"
-		}
-		return false, ""
+		return false
 	}
-	return false, ""
+	// 找不到宿主作业：更没资格说「此刻整组放不下」。
+	return true
 }
 
 func (a *App) ingestKubeEvents(ctx context.Context) {
@@ -883,17 +889,12 @@ func (a *App) ingestKubeEvents(ctx context.Context) {
 			lv = "ok"
 		}
 		// gang 未就绪的原生事件：作业此刻若已经不在落地阶段（被抢占 / 被超时退回 / 还在等配额），
-		// 这句话描述的是上一轮，正文必须标出来，否则会和抢占事件排在一起、互相矛盾。
-		staleNote := ""
-		if strings.Contains(ev.Reason, "Unschedulable") {
-			if stale, note := staleGangEvent(s, reasons, ev.InvolvedObject.Name); stale {
-				staleNote = note
-			}
+		// 这条是上一轮重放出来的旧账，直接不进时间线——抢占、退回各有专门的事件在讲，
+		// 再挂一条「gang 没凑齐」只会让人以为现在又多了一个故障。
+		if strings.Contains(ev.Reason, "Unschedulable") && staleGangEvent(s, reasons, ev.InvolvedObject.Name) {
+			continue
 		}
 		meta := fmt.Sprintf("%s/%s · reason=%s · source=%s · 原文：%s", kind, ev.InvolvedObject.Name, ev.Reason, comp, oneLine(ev.Message))
-		if staleNote != "" {
-			meta = staleNote + " · " + meta
-		}
 		msg, ok := zhKubeEvent(kind, ev.Reason, ev.Message)
 		if !ok {
 			// 没有把握翻译的就不硬翻，保留原文但仍然加上中文主语，避免整屏英文
@@ -903,10 +904,6 @@ func (a *App) ingestKubeEvents(ctx context.Context) {
 		// 否则会看到「容器已启动（Admitted by clusterQueue cq-dept-b）」这种不知道在说谁的句子。
 		if !strings.Contains(msg, ev.InvolvedObject.Name) {
 			msg = fmt.Sprintf("<b>%s</b> %s", ev.InvolvedObject.Name, msg)
-		}
-		if staleNote != "" {
-			msg = "（上一轮遗留）" + msg
-			lv = "info" // 陈述历史，不再是当下的告警
 		}
 		a.events.add(Event{
 			ID:      "k8s-" + string(ev.UID),

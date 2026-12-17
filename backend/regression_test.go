@@ -374,6 +374,24 @@ func TestGangEventOnlyWhileLanding(t *testing.T) {
 	}
 }
 
+// 原生 Unschedulable 事件被重放时，只有「作业此刻真在落地」才允许进时间线。
+func TestStaleGangEventFiltering(t *testing.T) {
+	s := &snapshot{Jobs: []jobInfo{
+		{Name: "dt2", Namespace: "gpu-pool", Kind: "Job", PodGroup: "dt2", Suspended: true},
+		{Name: "ocr", Namespace: "gpu-pool", Kind: "PodGroup"},
+	}}
+	rs := reasonsOf(s)
+	if !staleGangEvent(s, rs, "dt2") {
+		t.Fatalf("被抢占/待准入的作业，原生事件应判为遗留")
+	}
+	if staleGangEvent(s, rs, "ocr") {
+		t.Fatalf("孤儿 PodGroup 没有准入这一层，条件是唯一事实，不应被过滤")
+	}
+	if !staleGangEvent(s, rs, "not-exist") {
+		t.Fatalf("找不到宿主作业的 PodGroup 事件应判为遗留")
+	}
+}
+
 func TestJobSlotTextRanges(t *testing.T) {
 	s := &snapshot{
 		Nodes: []nodeInfo{{
