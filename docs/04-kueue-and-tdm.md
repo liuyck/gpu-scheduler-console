@@ -295,9 +295,10 @@ kubectl -n gpu-pool get pods -l job-name=kueue-infer-4p                    # 4 �
 ```
 缓解手段（三选一，按需）：
 - 打开 Kueue 的 `waitForPodsReady`：这是**控制器级**配置（`kueue-system/kueue-manager-config` 的
-  `waitForPodsReady` 段），不是队列级开关。做法是把 `waitForPodsReady.enable` 置 true 并设
-  `timeout`（Go duration，如 `10m`；旧文档写成 `timeoutSeconds` 是错的，那个字段名不存在），
-  超时未就绪则 Workload 被驱逐并 requeue，配额回收、Job 重新排队；
+  `waitForPodsReady` 段），不是队列级开关。v1beta2 里**没有 `enable` 字段**（写了会 strict decoding 失败、
+  控制器 CrashLoopBackOff），只要这一段存在就是启用，必填只有 `timeout`（Go duration，如 `3m`；
+  旧文档写成 `timeoutSeconds` 是错的，那个字段名不存在）。超时未就绪则 Workload 被驱逐并 requeue，
+  配额回收、Job 重新排队；
 - 让 Volcano 先把"能跑"的作业跑完（`preempt/reclaim` action），缩短占用时间；
 - 业务侧把 `minAvailable` 设小（先起部分 Pod 跑起来），把大规模 gang 拆成多个小 gang。
 

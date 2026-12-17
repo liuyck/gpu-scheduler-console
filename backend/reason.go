@@ -19,10 +19,13 @@ const (
 	ReasonRunning   = "running"
 	ReasonSuspend   = "suspend"   // Kueue 侧未准入 / 作业 suspend，Pod 还没被创建
 	ReasonPreempted = "preempted" // 曾经在跑，被抢占/回收后回到 suspend 重新排队（不是一开始就没配额）
-	ReasonAdmitted  = "admitted"  // Kueue 已准入、Pod 已创建，卡在 Volcano 落地（gang 凑不齐）
-	ReasonOrphan    = "orphan"    // 只有 PodGroup，找不到宿主 Job，字段无法反算
-	ReasonFailed    = "failed"    // 终态：作业已失败，不该再按「资源等待」解释
-	ReasonSucceeded = "succeeded" // 终态：作业已完成
+	// ReasonReadyTimeout 是 Kueue waitForPodsReady 的驱逐：准入过了但 Pod 在 timeout 内没跑起来，
+	// Kueue 撤准入、Job 重新 suspend、配额退回。和「被抢占」不同——没人抢，是落不下去。
+	ReasonReadyTimeout = "ready-timeout"
+	ReasonAdmitted     = "admitted"  // Kueue 已准入、Pod 已创建，卡在 Volcano 落地（gang 凑不齐）
+	ReasonOrphan       = "orphan"    // 只有 PodGroup，找不到宿主 Job，字段无法反算
+	ReasonFailed       = "failed"    // 终态：作业已失败，不该再按「资源等待」解释
+	ReasonSucceeded    = "succeeded" // 终态：作业已完成
 )
 
 type reasonResult struct {
@@ -33,18 +36,19 @@ type reasonResult struct {
 }
 
 var reasonLabels = map[string]string{
-	ReasonQuota:     "配额不足",
-	ReasonAffinity:  "亲和性不满足",
-	ReasonGang:      "Gang 无法满足",
-	ReasonFrozen:    "队列冻结",
-	ReasonWaiting:   "资源等待",
-	ReasonRunning:   "已调度",
-	ReasonSuspend:   "Kueue 准入等待",
-	ReasonPreempted: "被抢占后重新排队",
-	ReasonAdmitted:  "已准入待落地",
-	ReasonOrphan:    "无宿主 PodGroup",
-	ReasonFailed:    "已失败",
-	ReasonSucceeded: "已完成",
+	ReasonQuota:        "配额不足",
+	ReasonAffinity:     "亲和性不满足",
+	ReasonGang:         "Gang 无法满足",
+	ReasonFrozen:       "队列冻结",
+	ReasonWaiting:      "资源等待",
+	ReasonRunning:      "已调度",
+	ReasonSuspend:      "Kueue 准入等待",
+	ReasonPreempted:    "被抢占后重新排队",
+	ReasonReadyTimeout: "准入超时退回",
+	ReasonAdmitted:     "已准入待落地",
+	ReasonOrphan:       "无宿主 PodGroup",
+	ReasonFailed:       "已失败",
+	ReasonSucceeded:    "已完成",
 }
 
 // explain 对单个任务给出排队/调度原因。
@@ -108,6 +112,21 @@ func explainInner(job jobInfo, s *snapshot) reasonResult {
 			)
 			return res
 		}
+		// 准入后没跑起来、被 Kueue 的 waitForPodsReady 退回：这不是「等配额」，
+		// 配额给过又被还回去了。混成一句「等准入」会让用户以为队列从没批过。
+		// 取「最近一次」两种驱逐里更晚的那个，避免旧账盖新账。
+		if !job.PodsReadyTimeoutAt.IsZero() && job.PodsReadyTimeoutAt.After(job.LastPreemptAt) {
+			res.Code = ReasonReadyTimeout
+			res.Detail = fmt.Sprintf("作业 %s 于 %s 准入后 Pod 没能就绪（整组落不下），Kueue 已撤销准入、把配额退回队列：Pod 已删除、作业回到 suspend，按退避重新排队",
+				job.Name, job.PodsReadyTimeoutAt.Local().Format("01-02 15:04"))
+			res.Evidence = append(res.Evidence,
+				"Workload condition Evicted/True（reason=PodsReadyTimeout），Kueue waitForPodsReady timeout 到期",
+				"退回原因不是配额不够，而是准入后落不下：节点碎片（凑不齐整组卡位）或 gang 组不齐",
+				fmt.Sprintf("本次落地情况：running=%d / pending=%d / minMember=%d", job.Running, job.Pending, job.MinMember),
+			)
+			return res
+		}
+
 		// 被抢占 / 被 cohort 回收：作业**曾经在跑**，Pod 被删掉后回到 suspend 重新排队。
 		// 这一条必须排在「配额不足」之前说：用户在 kubectl describe 里读到的是 Preempted，
 		// 页面若只报「配额不足」，等于把因果链第一环丢了——两边看起来在说两件不同的事。

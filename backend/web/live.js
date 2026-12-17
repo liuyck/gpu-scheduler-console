@@ -27,14 +27,19 @@
   function $(sel, root) { return (root || document).querySelector(sel); }
   function $$(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
 
-  // 原型 stateTag 只认识 Running/Pending/Preempted/正常/冻结，没有「已驱逐」这一态。
-  // 包一层补上它（用 preempted 的橙色，语义相近：不在跑，也没在排队等资源），index.html 不动。
+  // 原型 stateTag 只认识 Running/Pending/Preempted/正常/冻结，没有「已驱逐」「待准入」两态。
+  // 包一层补上它们（index.html 不动）：
+  //   已驱逐 → 橙色：不在跑，也没在排队等资源，等人点恢复；
+  //   待准入 → 原型 pending 的黄：Job 还挂着 suspend，Pod 一个都没建，等 Kueue 准入。
   (function patchStateTag() {
     var protoStateTag = window.stateTag;
     if (typeof protoStateTag !== 'function') return;
     window.stateTag = function (s) {
       if (s === '已驱逐') {
         return '<span class="tag preempted"><span class="dot"></span>已驱逐</span>';
+      }
+      if (s === '待准入') {
+        return '<span class="tag pending"><span class="dot"></span>待准入</span>';
       }
       return protoStateTag(s);
     };

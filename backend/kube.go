@@ -171,6 +171,12 @@ type jobInfo struct {
 	Preemptor     string // 抢占方队列：从 condition message 的 preemptor path 抠（/gpu-cohort/cq-dept-b → dept-b）
 	PreemptReason string // condition 的 reason 原文：InCohortReclamation 等
 	PreemptMsg    string
+
+	// PodsReadyTimeout 是 Kueue waitForPodsReady 的驱逐：准入成功了，但 Pod 在 timeout 内
+	// 没变 Ready（典型是 gang 组不齐 / 节点碎片），Kueue 撤准入、Job 重新 suspend、配额退回。
+	// 它和「被抢占」是两回事（没人抢你，是准入后落不下去），所以单独记一份。
+	PodsReadyTimeoutAt  time.Time
+	PodsReadyTimeoutMsg string
 }
 
 type queueInfo struct {
@@ -1000,6 +1006,14 @@ func (c *cluster) loadWorkloads(ctx context.Context, s *snapshot) {
 // 两条取最近一次的时间与原文即可。
 func applyPreemption(j *jobInfo, w *workloadInfo) {
 	for _, c := range w.Conditions {
+		// waitForPodsReady 的驱逐先单独记一笔，别混进「被抢占」的账本里。
+		if c.Status == "True" && c.Type == "Evicted" && c.Reason == "PodsReadyTimeout" {
+			if c.Since.After(j.PodsReadyTimeoutAt) {
+				j.PodsReadyTimeoutAt = c.Since
+				j.PodsReadyTimeoutMsg = c.Message
+			}
+			continue
+		}
 		if c.Status != "True" || (c.Type != "Evicted" && c.Type != "Preempted") {
 			continue
 		}

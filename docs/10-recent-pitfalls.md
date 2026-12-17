@@ -662,3 +662,46 @@ job-dt3-4a0ee  Evicted=True Preempted=True Requeued=True
 **教训**：Kueue 里「Job 被挂起」和「Workload 退出调度」是两件事，前者会被 `Requeued` 自动撤销。
 凡是要「人明确按下才算退出」的操作，必须落到 `Workload.spec.active`，并且同时提供一个显式的恢复入口——
 只做 suspend 的半套实现，会在下一轮准入里被默默回滚，现象就是「点了驱逐没用」。
+
+## 准入成功却永远起不来：`waitForPodsReady` 才是回收手段（2026-12-17）
+
+现象：`dt1`（2 Pod × 2 卡、`minMember=2`）状态一路是「准入通过、配额已预留」，但 Pod 全 Pending。
+集群 20 卡在跑、空闲 4 张却碎成 node-01 1 / node-02 2 / node-03 1，整组要「两个节点各 2 卡」，
+**碎片永远凑不出来**。Kueue 侧却是 `QuotaReserved=True / Admitted=True / PodsReady=False`——
+配额被一个永远跑不起来的作业空占，后面的作业排队等它。
+
+**这类占用不是泄漏，Kueue 也不会自己超时**（默认没有 pods-ready 超时）。打开 `waitForPodsReady` 后才变成
+「准入后 N 分钟没就绪 → 撤销准入、退回配额、Job 重新 suspend 排队」。
+
+v1beta2 的正确写法（`kueue-system/kueue-manager-config` → key `controller_manager_config.yaml`）：
+
+```yaml
+waitForPodsReady:
+  timeout: 3m                 # 必填，Go duration
+  blockAdmission: false       # 超时后不回退到「准入前先等 Pod 就绪」的阻塞模式
+  recoveryTimeout: 0s
+  requeuingStrategy:
+    timestamp: Eviction
+    backoffBaseSeconds: 10
+    backoffMaxSeconds: 120
+```
+
+**坑**：v1beta2 **没有 `enable` 字段**。按旧版本文档写 `waitForPodsReady.enable: true`，控制器直接
+`CrashLoopBackOff`，日志是 `strict decoding error: unknown field "waitForPodsReady.enable"`。
+这一段出现即启用，去掉 `enable` 就正常。改完记得重启 `deploy/kueue-controller-manager`。
+
+真机验证（dt1，timeout=3m）：
+
+```
+t+0     QuotaReserved=True Admitted=True  pods=2(Pending) suspend=false dept-d used=8
+t+3m    Evicted=True/PodsReadyTimeout  Admitted=False/NoReservation  suspend=true  pods=0
+        dept-d used 8→0；dt2/dt3 随即拿到 4 张卡跑起来
+```
+
+**页面上的口径**：这条被驱逐的原因不能说成「等配额」——配额给过又被退回，处置方向相反。
+新增 `ReasonReadyTimeout`（标签「准入超时退回」），判定条件是
+`Workload Evicted=True && reason=PodsReadyTimeout`，并与 `LastPreemptAt` 比新旧：谁更晚谁说话。
+同时 `Evicted=True` 的通用「被抢占」分支不再吞掉它，否则页面会报成「被 dept-d 抢占」。
+
+**残留问题**：这条路只是「及时止损」，不解决碎片。`dt1` 会在退避后重新准入、再等 3 分钟、再被退回，循环往复；
+真正的解要么提交前做形状预检（量节点侧整组可放），要么调度侧做 bin-pack 减少碎片。

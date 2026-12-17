@@ -289,6 +289,11 @@ func (a *App) jobViews(s *snapshot, reasons map[string]reasonResult) []apiJob {
 		// 已驱逐（暂停）必须盖过 Pending/Preempted：它不在队列里等，而是在等人工恢复。
 		if j.Paused {
 			state = "已驱逐"
+		} else if j.Suspended && state != "Preempted" {
+			// Job 还挂着 suspend 时 Pod 一个都没被创建，显示成 Pending 会让人以为
+			// 「Pod 已经起来了、在等节点或等卡」。真实含义是「还没被 Kueue 准入」，
+			// 所以单独给一态；已被抢占的作业保留 Preempted，别把这个信息冲掉。
+			state = "待准入"
 		}
 		minMember := j.MinMember
 		if minMember == 0 {
@@ -1852,10 +1857,15 @@ func (a *App) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		},
 		"spec": map[string]interface{}{
 			// suspend=true 是准入闸门的开关：Kueue 准入前 Job 控制器不创建任何 Pod。
-			"suspend":      true,
-			"parallelism":  body.Replicas,
-			"completions":  body.Replicas,
-			"backoffLimit": int64(0),
+			"suspend":     true,
+			"parallelism": body.Replicas,
+			"completions": body.Replicas,
+			// backoffLimit 给 20 而不是 0：被抢占（Volcano preempt）/被 TDM 越窗驱逐的 Pod 会让
+			// Job 控制器记失败次数，0 意味着一次就判定 BackoffLimitExceeded，作业再也回不来
+			// （终态不可逆）。额度按「累计失败 Pod 数」算，一次批量抢占就烧掉 4~8 次，
+			// 20 大约够挨两三轮抢占后还有机会自己爬起来，同时也不至于在页面里长期「偷偷重试」
+			// 而看不出发生过事故。详见 docs/10 第 15 条。
+			"backoffLimit": int64(20),
 			"template": map[string]interface{}{
 				"metadata": map[string]interface{}{
 					"labels":      podLabels,

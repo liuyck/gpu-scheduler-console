@@ -2,6 +2,7 @@ package main
 
 import (
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -115,6 +116,27 @@ func TestExplainGangRespectsPerNodeCapacity(t *testing.T) {
 	job := jobInfo{Name: "j", Queue: "dept-c", MinMember: 4, Replicas: 4, GPUPerPod: 1, Phase: "Pending"}
 	if got := explain(job, s); got.Code != ReasonGang {
 		t.Fatalf("期望 gang，实际 %s", got.Code)
+	}
+}
+
+// waitForPodsReady 把「准入后落不下」的作业退回队列时，原因不能再说成「等配额」——
+// 配额给过又还回去了，两种处置方向完全相反。
+func TestExplainPodsReadyTimeout(t *testing.T) {
+	s := testSnapshot()
+	job := jobInfo{Name: "j", Namespace: "gpu-pool", Kind: "Job", Queue: "dept-c", MinMember: 2, Replicas: 2, GPUPerPod: 2, Phase: "Pending",
+		Suspended: true, PodsReadyTimeoutAt: time.Now().Add(-time.Minute)}
+	res := explain(job, s)
+	if res.Code != ReasonReadyTimeout {
+		t.Fatalf("期望 %s，实际 %s（label=%s）", ReasonReadyTimeout, res.Code, res.Label)
+	}
+	if res.Label != "准入超时退回" {
+		t.Fatalf("标签应为「准入超时退回」，实际 %q", res.Label)
+	}
+
+	// 后来又被人抢了一次：抢占更新，判定应该翻回 preempted。
+	job.LastPreemptAt = time.Now()
+	if got := explain(job, s); got.Code != ReasonPreempted {
+		t.Fatalf("较新的抢占应盖过更早的超时退回，实际 %s", got.Code)
 	}
 }
 

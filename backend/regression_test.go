@@ -795,9 +795,16 @@ func TestPausedJobShowsEvictedState(t *testing.T) {
 		t.Fatalf("暂停作业的状态应为「已驱逐」，实际 %q（会把「退出调度」误显示成「排队等配额」）", views[0].State)
 	}
 
-	// 只挂 suspend、Workload 仍然 active：这是正常的排队态，不能被标成已驱逐。
+	// 只挂 suspend、Workload 仍然 active：这是「等 Kueue 准入」，既不是已驱逐，
+	// 也不该显示成 Pending——那时 Pod 一个都没建，Pending 会被读成「Pod 在等节点」。
 	s.Jobs[0].Paused = false
-	if got := a.jobViews(s, map[string]reasonResult{})[0].State; got != "Pending" {
-		t.Fatalf("仅 suspend 的作业应显示 Pending，实际 %q", got)
+	if got := a.jobViews(s, map[string]reasonResult{})[0].State; got != "待准入" {
+		t.Fatalf("仅 suspend 的作业应显示「待准入」，实际 %q（会把「等准入」误显示成「Pod 在等节点」）", got)
+	}
+
+	// 被抢占的作业即使 suspend 也跟着变 true，也要保留 Preempted，别被「待准入」冲掉。
+	s.Jobs[0].Phase = "Preempted"
+	if got := a.jobViews(s, map[string]reasonResult{})[0].State; got != "Preempted" {
+		t.Fatalf("被抢占的作业应保留 Preempted，实际 %q", got)
 	}
 }
